@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.25.2] — 2026-11-27
+
+Patch. No migration, no consumer edit.
+
+- **`GET /subscription` no longer answers 500 to parallel first reads.** Two
+  requests could both find no row and both insert the free-plan one; the
+  loser hit `billing_subscription_user_id_key`. The view now uses
+  `get_or_create`.
+
 ## [0.25.1] — 2026-11-20
 
 Patch. No migration, no consumer edit. Requires stapel-core 0.99.2.

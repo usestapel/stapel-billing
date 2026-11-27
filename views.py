@@ -467,9 +467,9 @@ class SubscriptionView(SerializerSeamMixin, GuestDeniedMixin, APIView):
 
     @extend_schema(responses={200: SubscriptionResponseSerializer})
     def get(self, request):  # noqa: R007
-        sub = Subscription.objects.filter(user=request.user).first()
-        if not sub:
-            sub = Subscription.objects.create(user=request.user)
+        # Parallel first reads race to create the row; get_or_create reads
+        # the winner's row when its own insert hits the unique constraint.
+        sub, _ = Subscription.objects.get_or_create(user=request.user)
         response_cls = self.get_response_serializer_class()
         return StapelResponse(response_cls(_sub_to_dto(sub)))
 
