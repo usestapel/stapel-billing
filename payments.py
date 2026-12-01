@@ -58,6 +58,7 @@ from .providers.base import (
     ProviderUnavailable,
     ReferencePaymentsUnsupported,
 )
+from .providers.registry import provider_class, provider_table, supports_reference_payments
 from .references import Quote, QuoteUnavailable, UnknownReferenceType, allows_repeat_payments, quote
 
 logger = logging.getLogger(__name__)
@@ -70,16 +71,10 @@ EVENT_REFUNDED = "payment.refunded"
 #: How many references one payment may carry.
 MAX_ITEMS = 50
 
-#: Provider idempotence keys are honoured for this long (YooKassa: 24 h).
+#: Provider idempotence keys are honoured for this long (typically 24 h).
 #: A payment that never got a provider answer is re-submitted with its key
 #: only inside this window; after it a re-submit could create a second one.
 RESUBMIT_WINDOW = timedelta(hours=23)
-
-#: Built-in providers; ``REFERENCE_PROVIDERS`` merges over them.
-BUILTIN_PROVIDERS = {
-    "mock": "stapel_billing.providers.mock.MockProvider",
-    "yookassa": "stapel_billing.providers.yookassa.YooKassaProvider",
-}
 
 #: Review reasons (``Payment.review_reason`` and the event's ``reason``).
 REVIEW_LATE_SUCCESS = "late_success"
@@ -151,22 +146,13 @@ class PaymentError(Exception):
 
 
 def provider_names() -> tuple[str, ...]:
-    from .conf import billing_settings
-
-    return tuple(sorted({**BUILTIN_PROVIDERS, **(billing_settings.REFERENCE_PROVIDERS or {})}))
+    """Every provider name the registry resolves (``providers/registry.py``)."""
+    return tuple(sorted(provider_table()))
 
 
 def get_reference_provider(name: str) -> PaymentProvider:
-    """The provider registered under *name* (``REFERENCE_PROVIDERS`` over built-ins)."""
-    from django.utils.module_loading import import_string
-
-    from .conf import billing_settings
-
-    table = {**BUILTIN_PROVIDERS, **(billing_settings.REFERENCE_PROVIDERS or {})}
-    target = table.get(name)
-    if not target:
-        raise LookupError(f"no reference payment provider named {name!r}")
-    cls = import_string(target) if isinstance(target, str) else target
+    """The provider registered under *name* (settings > adapters > built-ins)."""
+    cls = provider_class(name)
     provider = cls() if isinstance(cls, type) else cls
     if not isinstance(provider, PaymentProvider):
         raise TypeError(f"REFERENCE_PROVIDERS[{name!r}] is not a PaymentProvider")
@@ -181,6 +167,8 @@ def merchant_unavailable_reason(merchant: Optional[Merchant]) -> str:
         return merchant.reason or "disabled"
     if merchant.provider not in provider_names():
         return "unknown_provider"
+    if not supports_reference_payments(merchant.provider):
+        return "provider_unsupported"
     if merchant.provider == "mock":
         from .providers.mock import mock_allowed
 
@@ -787,7 +775,7 @@ def _decide_held(payment, snapshot: ProviderPayment, source: str) -> tuple[str, 
         if _flag_review(payment, REVIEW_HELD_MISMATCH, source, pstatus, "pending"):
             return "review", [EVENT_NEEDS_REVIEW]
         return "review", []
-    policy = str(billing_settings.YOOKASSA_WAITING_FOR_CAPTURE or "capture")
+    policy = str(billing_settings.HELD_PAYMENT_POLICY or "capture")
     if policy == "capture":
         return "capture", []
     return "duplicate", []

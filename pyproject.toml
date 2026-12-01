@@ -49,14 +49,11 @@ Issues = "https://github.com/usestapel/stapel-billing/issues"
 
 [project.optional-dependencies]
 stripe = ["stripe>=8.0,<12"]
-# Reference payments through YooKassa: plain HTTP (requests, already a
-# stapel-core dependency) and pydantic for the untrusted provider answers.
-yookassa = ["requests>=2.31", "pydantic>=2.5"]
 # tasks.py imports celery lazily and works without it (the three workers are
 # plain callables a cron can drive), but get_billing_beat_schedule() builds
 # celery crontab entries — the extra is for hosts that want that factory.
 celery = ["celery>=5.3"]
-all = ["stapel-billing[stripe,celery,yookassa]"]
+all = ["stapel-billing[stripe,celery]"]
 
 [tool.setuptools]
 package-dir = {"stapel_billing" = "."}

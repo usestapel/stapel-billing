@@ -153,7 +153,8 @@ DEFAULTS = {
     # allow_repeat_payments?}}. A type not declared here cannot be paid for.
     "REFERENCE_TYPES": {},
     # MERGE registry {name: dotted path to a PaymentProvider} over the
-    # built-ins "mock" and "yookassa"; a merchant names its provider by key.
+    # registered adapters and the built-in "mock"; a merchant names its
+    # provider by key (providers/registry.py).
     "REFERENCE_PROVIDERS": {},
     # callable(scope_key) -> Merchant | mapping | None. The default reads
     # MERCHANTS below; secrets come from the environment per call.
@@ -182,25 +183,11 @@ DEFAULTS = {
     "PAYMENT_POLL_BUDGET_SECONDS": 50,
     # A payer's "refresh status" asks the provider at most this often.
     "PAYMENT_REFRESH_MIN_SECONDS": 10,
-    # YooKassa: API root, timeout, callback source networks, and what to do
-    # with a payment the provider holds for capture although it was created
-    # with capture=true: "capture" (take it — the payer already paid) or
-    # "wait" (leave pending; the provider cancels it at its deadline).
-    "YOOKASSA_API_URL": "https://api.yookassa.ru/v3",
-    "YOOKASSA_TIMEOUT_SECONDS": 15,
-    "YOOKASSA_CALLBACK_NETWORKS": [
-        "185.71.76.0/27",
-        "185.71.77.0/27",
-        "77.75.153.0/25",
-        "77.75.156.11/32",
-        "77.75.156.35/32",
-        "77.75.154.128/25",
-        "2a02:5180::/32",
-    ],
-    "YOOKASSA_WAITING_FOR_CAPTURE": "capture",
-    # Optional callable(payment, merchant) -> dict | None: the fiscal receipt
-    # object sent with a create, for merchants whose account requires one.
-    "YOOKASSA_RECEIPT_BUILDER": "",
+    # A payment the provider HOLDS for capture although it was created to be
+    # taken at once: "capture" (take it when the amount matches — the payer
+    # already paid) or "wait" (leave it pending; the provider releases it at
+    # its own deadline). Provider adapters map their held status onto this.
+    "HELD_PAYMENT_POLICY": "capture",
 }
 
 billing_settings = AppSettings(
@@ -238,8 +225,6 @@ billing_settings = AppSettings(
         "REFERENCE_TYPES",
         "REFERENCE_PROVIDERS",
         "PAYMENT_SCOPE_PROVIDER",
-        "YOOKASSA_API_URL",
-        "YOOKASSA_CALLBACK_NETWORKS",
     ),
 )
 

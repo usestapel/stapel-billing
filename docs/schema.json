@@ -494,7 +494,7 @@
     "/billing/api/v1/payments/callbacks/{provider}": {
       "post": {
         "operationId": "billing_api_v1_payments_callbacks_create",
-        "description": "A provider's payment callback (YooKassa: HTTP notifications).\n\nNot a user surface: the provider authenticates nobody. The provider's\ntransport check runs first (YooKassa: the source address), then the\npayment is re-fetched with the recipient's credentials; the body is\nnever believed for money. 200 = processed, 403 = not from the provider,\n503 = could not measure now (the provider redelivers).\n\n**Permissions:** `AllowAny`",
+        "description": "A provider's payment callback, dispatched by registry name.\n\nNot a user surface: the provider authenticates nobody. The provider's\ntransport check runs first (a signature or a source address — the\nadapter's ``verify_callback``), then the\npayment is re-fetched with the recipient's credentials; the body is\nnever believed for money. 200 = processed, 403 = not from the provider,\n503 = could not measure now (the provider redelivers).\n\n**Permissions:** `AllowAny`",
         "parameters": [
           {
             "in": "path",

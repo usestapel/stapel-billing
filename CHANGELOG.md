@@ -4,9 +4,10 @@
 
 Minor: reference payments — one payment for N host-owned references, through a
 per-scope merchant. New tables (migration `0011`, expand-only), new endpoints,
-new events, two new providers. Nothing changes for credit-package, plan or
-Stripe consumers: the Stripe provider, its webhook and its journal are
-untouched. Optional extra `[yookassa]` (requests + pydantic).
+new events, a provider registry and the prototype `mock` provider. Nothing
+changes for credit-package, plan or Stripe consumers: the Stripe provider, its
+webhook and its journal are untouched. Real providers are separate adapter
+distributions (`stapel-billing-<name>`); none ships in this package.
 
 ### Added — reference payments (`payments.py`)
 
@@ -45,11 +46,21 @@ untouched. Optional extra `[yookassa]` (requests + pydantic).
   with a tester page at the confirmation URL and `POST
   payments/{id}/mock` (succeeded, failed, cancelled, expired, pending,
   late_success, amount_mismatch, succeeded_silently).
-- **`YooKassaProvider`** (`providers/yookassa.py`, extra `[yookassa]`): API v3
-  payments (SBP, bank card, SberPay), `Idempotence-Key`, redirect or QR
-  confirmation, callbacks checked against the provider's published source
-  networks AND re-fetched, `waiting_for_capture` policy
-  (`YOOKASSA_WAITING_FOR_CAPTURE`), refunds, optional fiscal receipt builder.
+- **Provider registry** (`providers/registry.py`):
+  `register_payment_provider(name, target)` from an adapter app's `ready()`;
+  names resolve `REFERENCE_PROVIDERS` > registered adapters > built-ins
+  (`mock`, `stripe`). Adapters bring their own settings namespace, checks and
+  callback verification; `PaymentProvider.reference_payments` marks a
+  provider that takes reference payments (`E109` / `provider_unsupported`
+  otherwise). `HELD_PAYMENT_POLICY` (`capture` | `wait`) decides what happens
+  to a payment the provider holds for capture.
+
+### Deprecation notice — Stripe moves to its own distribution
+
+The Stripe provider is now the registry's built-in `stripe`. It will move to
+`stapel-billing-stripe` (this package keeps a re-export shim with a
+`DeprecationWarning` for one minor; the `[stripe]` extra moves with it). See
+MODULE.md, **Stripe: planned extraction**, for what the move touches.
 - **Per-scope merchant**: `MERCHANT_RESOLVER(scope_key)` → `Merchant`
   (default reads `MERCHANTS`, secrets from the environment per call; never in
   the database, never in `repr`). Journal `PaymentProviderEvent` without

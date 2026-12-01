@@ -47,7 +47,7 @@ only for `1` / `true` / `yes` / `on`, and the default-on
 | INTERNAL_ACCOUNT_POLICY | env | what happens when one of the deployment's OWN people uses the product: `charge` (billed like anybody else) or `meter_only` (the ledger row is still written, with its type, description and metadata, at `credits_delta = 0` and `metadata.waived_credits` = what it would have cost). `meter_only` keeps the charge path under test and internal usage countable without inventing a `CreditDebt` nobody intends to collect. Off by default: "staff" is not a synonym for "ours" in every deployment. An unrecognised spelling reads as `charge`. | no | charge |
 | INTERNAL_ACCOUNT_RESOLVER | env | seam: dotted path to `callable(user) -> bool` — who counts as internal. Never read from the environment: it decides who is served without being charged. A resolver that raises answers False (the account is charged). | no | stapel_billing.internal.staff_is_internal |
 | REFERENCE_TYPES | settings | seam (merge registry, never from the environment): `{reference_type: {quote_function \| quote_callable, allow_repeat_payments}}` — what a reference payment may pay for and how billing quotes it server-side. | no | {} |
-| REFERENCE_PROVIDERS | settings | seam (merge registry, never from the environment): `{name: dotted PaymentProvider}` over the built-in `mock` and `yookassa`. | no | {} |
+| REFERENCE_PROVIDERS | settings | seam (merge registry, never from the environment): `{name: dotted PaymentProvider}` over the registered adapters and the built-ins (`mock`, `stripe`). | no | {} |
 | MERCHANT_RESOLVER | settings | seam: dotted `callable(scope_key) -> Merchant \| mapping \| None` — whose account a scope's payments go to. Never read from the environment. | no | stapel_billing.merchants.settings_merchant_resolver |
 | MERCHANTS | settings | per-scope merchants for the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options}}`. Never read from the environment as a whole; each `secret_env` names a variable read per call — that variable is the merchant's API secret (vault): never stored in the database, never logged. | no | {} |
 | PAYMENT_SCOPE_PROVIDER | settings | seam: dotted path to a `PaymentScopeProvider` (`has_capability(request, scope_key, capability)`) — who sees a scope's payments and refunds them. Default: staff only. | no | stapel_billing.payments.StaffPaymentScopeProvider |
@@ -61,11 +61,7 @@ only for `1` / `true` / `yes` / `on`, and the default-on
 | PAYMENT_POLL_BATCH | env | payments one poll run checks at most. | no | 100 |
 | PAYMENT_POLL_BUDGET_SECONDS | env | seconds one poll run may take before it stops (`truncated`). | no | 50 |
 | PAYMENT_REFRESH_MIN_SECONDS | env | how often a payer's `?refresh=true` may ask the provider. | no | 10 |
-| YOOKASSA_API_URL | settings | YooKassa API root. Never read from the environment. | no | https://api.yookassa.ru/v3 |
-| YOOKASSA_TIMEOUT_SECONDS | env | per-request timeout. | no | 15 |
-| YOOKASSA_CALLBACK_NETWORKS | settings | networks YooKassa callbacks may come from (the provider's published list). Never read from the environment. | no | the published list |
-| YOOKASSA_WAITING_FOR_CAPTURE | env | a payment held for capture: `capture` (take it when the amount matches) or `wait` (let the provider cancel it at its deadline). | no | capture |
-| YOOKASSA_RECEIPT_BUILDER | env | dotted `callable(request, merchant) -> dict \| None`: the fiscal receipt sent with a create, for shops that require one. | no | (empty) |
+| HELD_PAYMENT_POLICY | env | a payment the provider holds for capture: `capture` (take it when the amount matches) or `wait` (let the provider release it at its deadline). | no | capture |
 
 ## Scheduling (not a settings key, but required configuration)
 

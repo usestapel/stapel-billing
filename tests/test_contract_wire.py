@@ -667,7 +667,7 @@ def _webhook_duplicate(call):
 #
 # The host side is ``tests/payment_host.py`` (a quote callable and two
 # merchants); scope A runs on the mock provider in the prototype posture,
-# the callback is driven against the YooKassa fake from a provider address.
+# the callback is driven against the provider-neutral fake.
 
 
 @contextmanager
@@ -684,16 +684,14 @@ def payments_conf():
 
 
 @contextmanager
-def yookassa_fake():
-    from stapel_billing.providers.yookassa import YooKassaProvider
-    from stapel_billing.tests.yookassa_fake import FakeYooKassa
+def provider_fake():
+    from stapel_billing.tests.fake_provider import STATE
 
-    fake = FakeYooKassa()
-    YooKassaProvider.session_factory = fake
+    STATE.reset()
     try:
-        yield fake
+        yield STATE
     finally:
-        YooKassaProvider.session_factory = None
+        STATE.reset()
 
 
 def _pay_body(*keys, key=None, **extra):
@@ -767,7 +765,7 @@ def _payments_create_repeat_finished(call):
 
 @recipe("POST", "/payments/callbacks/{provider}")
 def _payments_callback(call):
-    with payments_conf(), yookassa_fake() as fake:
+    with payments_conf(), provider_fake() as fake:
         client = client_for(make_user())
         pid = client.post(V1 + "/payments", _pay_body("inv-b"), format="json").json()["id"]
         from stapel_billing.models import Payment
@@ -775,20 +773,19 @@ def _payments_callback(call):
         ref = Payment.objects.get(pk=pid).provider_ref
         fake.set_status(ref, "succeeded")
         return anonymous().post(
-            f"{V1}/payments/callbacks/yookassa", fake.notification(ref, "payment.succeeded"),
-            content_type="application/json", REMOTE_ADDR="185.71.76.20",
+            f"{V1}/payments/callbacks/fake", fake.notification(ref),
+            content_type="application/json", HTTP_X_FAKE_SIGNATURE="valid",
         )
 
 
 @empty_state("POST", "/payments/callbacks/{provider}")
 def _payments_callback_unmatched(call):
     """A notification about an object this deployment never created."""
-    with payments_conf(), yookassa_fake():
-        body = json.dumps({"type": "notification", "event": "payment.succeeded",
-                           "object": {"id": "2b9bffff-000f-5000-8000-00000000ffff"}})
+    with payments_conf(), provider_fake():
+        body = json.dumps({"id": "2b9bffff-000f-5000-8000-00000000ffff"})
         return anonymous().post(
-            f"{V1}/payments/callbacks/yookassa", body,
-            content_type="application/json", REMOTE_ADDR="185.71.76.20",
+            f"{V1}/payments/callbacks/fake", body,
+            content_type="application/json", HTTP_X_FAKE_SIGNATURE="valid",
         )
 
 
@@ -844,7 +841,7 @@ def _payment_detail(call):
 @empty_state("GET", "/payments/{payment_id}")
 def _payment_detail_unsubmitted(call):
     """A payment whose provider never answered: no provider id, no confirmation."""
-    with payments_conf(), yookassa_fake() as fake:
+    with payments_conf(), provider_fake() as fake:
         user = make_user()
         client = client_for(user)
         fake.fail_next = ["transport"]

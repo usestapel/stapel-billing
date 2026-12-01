@@ -142,6 +142,12 @@ class PaymentProvider(ABC):
     #: Short human-readable provider name ("stripe", "paddle", ...).
     name: str = ""
 
+    #: True when the provider implements the reference-payment calls
+    #: (``create_payment`` … ``verify_callback``). A merchant naming a
+    #: provider without them is reported unavailable instead of failing at
+    #: the first create.
+    reference_payments: bool = False
+
     def is_configured(self) -> bool:
         """Whether this provider can actually reach its payment system.
 

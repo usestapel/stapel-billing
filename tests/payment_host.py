@@ -14,7 +14,7 @@ INVOICES: dict = {}
 SCOPE_A = "ws-0b6f1c9e-3d2a-4e8f-9a71-2c4d5e6f7a80"
 SCOPE_B = "ws-7d1e2f3a-4b5c-4d6e-8f90-a1b2c3d4e5f6"
 
-#: Realistic YooKassa shop ids (numeric strings) and secret keys (live_/test_ prefixed).
+#: Realistic merchant account ids (numeric strings) and secret keys (live_/test_ prefixed).
 SHOP_A = "100500"
 SHOP_B = "100777"
 SECRET_A = "test_Fh8hUAVVBGUGbjmlzba6TB0iyUbos_lueTHE-axOwM0"
@@ -59,9 +59,10 @@ def quote_returning_none(payload):
     return {"payable": True, "amount_minor": None, "currency": "RUB", "scope_key": SCOPE_A}
 
 
-def billing_settings(base: dict, *, provider_a="mock", provider_b="yookassa") -> dict:
+def billing_settings(base: dict, *, provider_a="mock", provider_b="fake") -> dict:
     return {
         **base,
+        "REFERENCE_PROVIDERS": {"fake": "stapel_billing.tests.fake_provider.FakeProvider"},
         "REFERENCE_TYPES": {
             REFERENCE_TYPE: {"quote_callable": "stapel_billing.tests.payment_host.quote"},
         },

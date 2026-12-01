@@ -67,6 +67,9 @@ class FakeState:
         if amount_minor is not None:
             obj["amount_minor"] = amount_minor
 
+    def ops(self, op):
+        return [c for c in self.calls if c["op"] == op]
+
     def notification(self, ref, *, payment_id=None) -> bytes:
         body = {"id": ref}
         if payment_id is not None:
@@ -93,8 +96,9 @@ class FakeProvider(PaymentProvider):
     def verify_webhook(self, payload: bytes, signature: str) -> dict:  # pragma: no cover
         raise ValueError("not a webhook provider")
 
-    def _inject(self, op):
-        STATE.calls.append(op)
+    def _inject(self, op, merchant=None, key=None):
+        STATE.calls.append({"op": op, "account": getattr(merchant, "account_id", None),
+                            "secret": getattr(merchant, "secret", None), "key": key})
         if STATE.fail_next:
             failure = STATE.fail_next.pop(0)
             if failure == "transport":
@@ -124,7 +128,7 @@ class FakeProvider(PaymentProvider):
         )
 
     def create_payment(self, *, merchant, request: ProviderPaymentRequest) -> ProviderPayment:
-        lost = self._inject("create")
+        lost = self._inject("create", merchant, request.idempotence_key)
         key = ("create", merchant.account_id, request.idempotence_key)
         ref = STATE.by_key.get(key)
         if ref is None:
@@ -139,21 +143,21 @@ class FakeProvider(PaymentProvider):
         return self._snapshot(ref)
 
     def fetch_payment(self, *, merchant, provider_ref: str) -> ProviderPayment:
-        self._inject("fetch")
+        self._inject("fetch", merchant)
         obj = STATE.objects.get(provider_ref)
         if obj is None or obj["account_id"] != merchant.account_id:
             raise ProviderUnavailable("fake fetch: not found for these credentials")
         return self._snapshot(provider_ref)
 
     def capture_payment(self, *, merchant, provider_ref, amount_minor, currency, idempotence_key):
-        self._inject("capture")
+        self._inject("capture", merchant, idempotence_key)
         obj = STATE.objects[provider_ref]
         obj.update({"status": "succeeded", "held": False})
         return self._snapshot(provider_ref)
 
     def refund_payment(self, *, merchant, provider_ref: str, amount_minor: int,
                        currency: str, idempotence_key: str) -> ProviderRefund:
-        lost = self._inject("refund")
+        lost = self._inject("refund", merchant, idempotence_key)
         key = ("refund", merchant.account_id, idempotence_key)
         rid = STATE.by_key.get(key)
         if rid is None:

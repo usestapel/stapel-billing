@@ -8,9 +8,8 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from stapel_billing.models import Payment
-from stapel_billing.providers.yookassa import YooKassaProvider
 from stapel_billing.tests import payment_host as host
-from stapel_billing.tests.yookassa_fake import FakeYooKassa
+from stapel_billing.tests.fake_provider import SIGNATURE_OK, STATE
 
 BASE = "/billing/api/v1/payments"
 
@@ -24,10 +23,9 @@ def setup(settings, db):
 
 
 @pytest.fixture
-def fake(monkeypatch):
-    f = FakeYooKassa()
-    monkeypatch.setattr(YooKassaProvider, "session_factory", f)
-    return f
+def fake():
+    STATE.reset()
+    return STATE
 
 
 def _client(username, *, staff=False):
@@ -136,22 +134,22 @@ def test_refund_needs_the_capability(setup, fake):
     assert resp.json()["status"] == "succeeded" and resp.json()["amount_minor"] == 450000
 
 
-def test_callback_endpoint_answers_by_source(setup, fake):
+def test_callback_endpoint_dispatches_to_the_provider_check(setup, fake):
     host.add_invoice("inv-1", scope=host.SCOPE_B)
     payer, _ = _client("payer")
     pid = payer.post(BASE, _body("inv-1"), format="json").json()["id"]
     ref = Payment.objects.get(pk=pid).provider_ref
     fake.set_status(ref, "succeeded")
     anon = APIClient()
-    url = f"{BASE}/callbacks/yookassa"
-    body = fake.notification(ref, "payment.succeeded")
-    denied = anon.post(url, body, content_type="application/json", REMOTE_ADDR="198.51.100.7")
+    url = f"{BASE}/callbacks/fake"
+    body = fake.notification(ref)
+    denied = anon.post(url, body, content_type="application/json", HTTP_X_FAKE_SIGNATURE="forged")
     assert denied.status_code == 403
-    ok = anon.post(url, body, content_type="application/json", REMOTE_ADDR="77.75.153.12")
+    ok = anon.post(url, body, content_type="application/json", HTTP_X_FAKE_SIGNATURE=SIGNATURE_OK)
     assert ok.status_code == 200
     assert Payment.objects.get(pk=pid).status == "succeeded"
     assert anon.post(f"{BASE}/callbacks/unknown", body, content_type="application/json",
-                     REMOTE_ADDR="77.75.153.12").status_code == 404
+                     HTTP_X_FAKE_SIGNATURE=SIGNATURE_OK).status_code == 404
 
 
 def test_mock_page_and_driver(setup):

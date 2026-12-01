@@ -1,8 +1,8 @@
 """Reference payments: quotes, the state machine, callbacks, polling, refunds.
 
 The provider side is either the MockProvider (prototype posture) or the
-YooKassa fake (``yookassa_fake.py``), which replays the provider's published
-contract — ids, widths, idempotence — not the live provider.
+provider-neutral fake (``fake_provider.py``). Concrete provider adapters are
+separate distributions and test their own wire format.
 """
 
 import logging
@@ -21,11 +21,15 @@ from stapel_billing.models import (
     PaymentStatusChange,
 )
 from stapel_billing.providers.base import ProviderPayment
-from stapel_billing.providers.yookassa import YooKassaProvider
 from stapel_billing.tests import payment_host as host
-from stapel_billing.tests.yookassa_fake import FakeYooKassa
+from stapel_billing.tests.fake_provider import SIGNATURE_HEADER, SIGNATURE_OK, STATE
 
-YK_IP = "185.71.76.17"
+CALLBACK_IP = "192.0.2.10"
+FAKE = {"fake": "stapel_billing.tests.fake_provider.FakeProvider"}
+
+
+def _with_fake(conf):
+    return {**conf, "REFERENCE_PROVIDERS": FAKE}
 
 _SEEN: list = []
 _SUBSCRIBED = False
@@ -56,16 +60,15 @@ def _ref_events(seen):
 @pytest.fixture
 def setup(settings, db):
     host.reset()
-    settings.STAPEL_BILLING = host.billing_settings(settings.STAPEL_BILLING)
+    settings.STAPEL_BILLING = _with_fake(host.billing_settings(settings.STAPEL_BILLING))
     settings.STAPEL_POSTURE = host.PROTOTYPE
     return settings
 
 
 @pytest.fixture
-def fake(monkeypatch):
-    f = FakeYooKassa()
-    monkeypatch.setattr(YooKassaProvider, "session_factory", f)
-    return f
+def fake():
+    STATE.reset()
+    return STATE
 
 
 def _create(payer="u-1", keys=("inv-1",), method="sbp", key="k-1", **kw):
@@ -78,9 +81,10 @@ def _create(payer="u-1", keys=("inv-1",), method="sbp", key="k-1", **kw):
     )
 
 
-def _callback(fake, pid, event="payment.succeeded", ip=YK_IP):
+def _callback(fake, pid, payment_id=None, signature=SIGNATURE_OK):
     return payments.handle_callback(
-        "yookassa", body=fake.notification(pid, event), headers={}, source_ip=ip,
+        "fake", body=fake.notification(pid, payment_id=payment_id),
+        headers={SIGNATURE_HEADER: signature}, source_ip=CALLBACK_IP,
     )
 
 
@@ -291,29 +295,24 @@ class TestCreate:
         assert exc.value.key == "error.400.redirect_url_not_allowed"
 
 
-# ─── YooKassa end to end over the fake ───────────────────────────────
+# ─── A provider end to end (the provider-neutral fake) ───────────────
 
 
-class TestYooKassaFlow:
-    def test_create_sends_the_documented_request(self, setup, fake):
+class TestProviderFlow:
+    def test_create_sends_the_request_once_with_the_payment_id_as_key(self, setup, fake):
         host.add_invoice("inv-1", scope=host.SCOPE_B, amount=450000)
-        p, _ = _create(key="k-yk")
-        call = fake.calls[0]
-        assert call["method"] == "POST" and call["url"] == "https://api.yookassa.ru/v3/payments"
-        assert call["headers"]["Idempotence-Key"] == str(p.id)
-        assert call["auth"] == (host.SHOP_B, host.SECRET_B)
-        body = call["json"]
-        assert body["amount"] == {"value": "4500.00", "currency": "RUB"}
-        assert body["capture"] is True
-        assert body["payment_method_data"] == {"type": "sbp"}
-        assert body["confirmation"]["type"] == "redirect"
-        assert body["metadata"] == {"payment_id": str(p.id)}
+        p, _ = _create(key="k-fk")
+        (call,) = fake.ops("create")
+        assert call["key"] == str(p.id)
+        assert (call["account"], call["secret"]) == (host.SHOP_B, host.SECRET_B)
+        obj = fake.objects[p.provider_ref]
+        assert (obj["amount_minor"], obj["currency"], obj["payment_id"]) == (450000, "RUB", str(p.id))
         assert len(p.provider_ref) == 36 and p.status == "pending"
-        assert p.confirmation["url"].startswith("https://yoomoney.ru/checkout/")
+        assert p.confirmation["url"].endswith(p.provider_ref)
 
     def test_callback_refetches_and_completes_once(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
-        p, _ = _create(key="k-yk")
+        p, _ = _create(key="k-fk")
         fake.set_status(p.provider_ref, "succeeded")
         assert _callback(fake, p.provider_ref) == (200, "applied")
         assert _callback(fake, p.provider_ref) == (200, "duplicate")
@@ -323,26 +322,27 @@ class TestYooKassaFlow:
         assert len(completed) == 1
         assert completed[0]["reference_type"] == host.REFERENCE_TYPE
         assert completed[0]["amount"] == "4500.00"
-        gets = [c for c in fake.calls if c["method"] == "GET"]
-        assert len(gets) == 2  # every callback is verified by a fetch
+        assert len(fake.ops("fetch")) == 2  # every callback is verified by a fetch
 
-    def test_the_body_is_never_believed(self, setup, fake, events):
+    def test_the_callback_is_only_a_pointer(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
-        p, _ = _create(key="k-yk")
-        forged = fake.notification(p.provider_ref, "payment.succeeded").replace(
-            b'"status": "pending"', b'"status": "succeeded"')
-        status, outcome = payments.handle_callback("yookassa", body=forged, headers={}, source_ip=YK_IP)
+        p, _ = _create(key="k-fk")
+        status, outcome = _callback(fake, p.provider_ref)
         p.refresh_from_db()
+        assert (status, outcome) == (200, "duplicate")
         assert p.status == "pending" and not _ref_events(events)
 
-    def test_a_callback_from_outside_the_provider_networks_is_rejected(self, setup, fake, events):
+    def test_a_callback_failing_the_transport_check_is_rejected(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
-        p, _ = _create(key="k-yk")
+        p, _ = _create(key="k-fk")
         fake.set_status(p.provider_ref, "succeeded")
-        assert _callback(fake, p.provider_ref, ip="203.0.113.9") == (403, "rejected")
+        assert _callback(fake, p.provider_ref, signature="forged") == (403, "rejected")
         p.refresh_from_db()
         assert p.status == "pending"
-        assert PaymentProviderEvent.objects.filter(outcome="rejected", source_ip="203.0.113.9").exists()
+        assert PaymentProviderEvent.objects.filter(outcome="rejected", source_ip=CALLBACK_IP).exists()
+
+    def test_an_unknown_provider_name_is_404(self, setup):
+        assert payments.handle_callback("nope", body=b"{}", headers={}, source_ip=CALLBACK_IP)[0] == 404
 
     def test_callback_before_the_create_answer_and_a_retry_create_nothing_twice(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
@@ -352,20 +352,20 @@ class TestYooKassaFlow:
         assert exc.value.status == 502
         p = Payment.objects.get()
         assert p.status == "created" and not p.provider_ref and p.last_error
-        (pid,) = fake.payments
+        (pid,) = fake.objects
         fake.set_status(pid, "succeeded")
-        assert _callback(fake, pid) == (200, "applied")
+        assert _callback(fake, pid, payment_id=str(p.id)) == (200, "applied")
         p.refresh_from_db()
         assert p.provider_ref == pid and p.status == "succeeded"
         again, created = _create(key="k-lost")
-        assert not created and again.pk == p.pk and len(fake.payments) == 1
+        assert not created and again.pk == p.pk and len(fake.objects) == 1
         assert [n for n, _ in _ref_events(events)] == ["payment.completed"]
 
     def test_late_success_after_expiry(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
         p, _ = _create(key="k-late")
-        fake.set_status(p.provider_ref, "canceled", reason="expired_on_confirmation")
-        _callback(fake, p.provider_ref, "payment.canceled")
+        fake.set_status(p.provider_ref, "expired", reason="expired_on_confirmation")
+        _callback(fake, p.provider_ref)
         p.refresh_from_db()
         assert p.status == "expired" and p.status_reason == "expired_on_confirmation"
         fake.set_status(p.provider_ref, "succeeded")
@@ -373,14 +373,6 @@ class TestYooKassaFlow:
         p.refresh_from_db()
         assert (p.status, p.needs_review, p.review_reason) == ("succeeded", True, "late_success")
         assert [n for n, _ in _ref_events(events)] == ["payment.failed", "payment.needs_review"]
-
-    def test_decline_reason_maps_to_failed(self, setup, fake, events):
-        host.add_invoice("inv-1", scope=host.SCOPE_B)
-        p, _ = _create(key="k-decl")
-        fake.set_status(p.provider_ref, "canceled", reason="insufficient_funds")
-        _callback(fake, p.provider_ref, "payment.canceled")
-        p.refresh_from_db()
-        assert (p.status, p.status_reason) == ("failed", "insufficient_funds")
 
     def test_polling_recovers_a_lost_callback(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
@@ -397,11 +389,11 @@ class TestYooKassaFlow:
         host.add_invoice("inv-1", scope=host.SCOPE_B)
         p, _ = _create(key="k-down")
         Payment.objects.filter(pk=p.pk).update(next_check_at=timezone.now() - timedelta(seconds=1))
-        fake.fail_next = [500]
+        fake.fail_next = ["transport"]
         report = payments.poll_payments()
         assert report["unavailable"] == 1
         p.refresh_from_db()
-        assert p.status == "pending" and "HTTP 500" in p.last_error
+        assert p.status == "pending" and "connection reset" in p.last_error
         assert p.next_check_at > timezone.now()
         assert not _ref_events(events)
 
@@ -413,47 +405,46 @@ class TestYooKassaFlow:
         Payment.objects.update(next_check_at=timezone.now() - timedelta(seconds=1))
         payments.poll_payments()
         p = Payment.objects.get()
-        assert p.provider_ref and p.status == "pending" and len(fake.payments) == 1
+        assert p.provider_ref and p.status == "pending" and len(fake.objects) == 1
 
     def test_a_provider_refusal_is_a_failed_payment(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
-        fake.fail_next = [400]
+        fake.fail_next = ["reject"]
         p, _ = _create(key="k-400")
         assert p.status == "failed" and p.status_reason == "provider_rejected:invalid_request"
 
-    def test_waiting_for_capture_is_captured_by_default(self, setup, fake, events):
+    def test_a_held_payment_is_captured_by_default(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
         p, _ = _create(key="k-cap")
-        fake.set_status(p.provider_ref, "waiting_for_capture")
-        _callback(fake, p.provider_ref, "payment.waiting_for_capture")
+        fake.set_status(p.provider_ref, "pending", held=True)
+        _callback(fake, p.provider_ref)
         p.refresh_from_db()
         assert p.status == "succeeded"
-        capture = [c for c in fake.calls if c["url"].endswith("/capture")]
-        assert capture[0]["headers"]["Idempotence-Key"] == f"{p.id}.capture"
+        assert fake.ops("capture")[0]["key"] == f"{p.id}.capture"
 
-    def test_waiting_for_capture_can_be_left_to_expire(self, setup, fake, settings, events):
-        settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "YOOKASSA_WAITING_FOR_CAPTURE": "wait"}
+    def test_a_held_payment_can_be_left_to_expire(self, setup, fake, settings, events):
+        settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "HELD_PAYMENT_POLICY": "wait"}
         host.add_invoice("inv-1", scope=host.SCOPE_B)
         p, _ = _create(key="k-wait")
-        fake.set_status(p.provider_ref, "waiting_for_capture")
-        _callback(fake, p.provider_ref, "payment.waiting_for_capture")
+        fake.set_status(p.provider_ref, "pending", held=True)
+        _callback(fake, p.provider_ref)
         p.refresh_from_db()
         assert p.status == "pending"
-        assert not [c for c in fake.calls if c["url"].endswith("/capture")]
+        assert not fake.ops("capture")
 
     def test_a_held_payment_for_another_amount_is_not_captured(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
         p, _ = _create(key="k-heldmm")
-        fake.set_status(p.provider_ref, "waiting_for_capture", value="4400.00")
-        _callback(fake, p.provider_ref, "payment.waiting_for_capture")
+        fake.set_status(p.provider_ref, "pending", held=True, amount_minor=440000)
+        _callback(fake, p.provider_ref)
         p.refresh_from_db()
         assert p.needs_review and p.review_reason == "held_amount_mismatch"
-        assert not [c for c in fake.calls if c["url"].endswith("/capture")]
+        assert not fake.ops("capture")
 
     def test_amount_mismatch_from_the_provider(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
         p, _ = _create(key="k-mm")
-        fake.set_status(p.provider_ref, "succeeded", value="4400.00")
+        fake.set_status(p.provider_ref, "succeeded", amount_minor=440000)
         assert _callback(fake, p.provider_ref) == (200, "review")
         p.refresh_from_db()
         assert p.review_reason == "amount_mismatch" and p.provider_amount_minor == 440000
@@ -464,23 +455,38 @@ class TestYooKassaFlow:
 
 class TestMerchants:
     def test_each_scope_is_served_with_its_own_credentials(self, setup, fake, settings):
-        settings.STAPEL_BILLING = host.billing_settings(
-            settings.STAPEL_BILLING, provider_a="yookassa", provider_b="yookassa")
+        settings.STAPEL_BILLING = _with_fake(host.billing_settings(
+            settings.STAPEL_BILLING, provider_a="fake", provider_b="fake"))
         host.add_invoice("inv-a", scope=host.SCOPE_A)
         host.add_invoice("inv-b", scope=host.SCOPE_B)
         pa, _ = _create(keys=("inv-a",), key="ka")
         pb, _ = _create(keys=("inv-b",), key="kb")
-        auths = [c["auth"] for c in fake.calls if c["method"] == "POST"]
-        assert auths == [(host.SHOP_A, host.SECRET_A), (host.SHOP_B, host.SECRET_B)]
+        creds = [(c["account"], c["secret"]) for c in fake.ops("create")]
+        assert creds == [(host.SHOP_A, host.SECRET_A), (host.SHOP_B, host.SECRET_B)]
         fake.set_status(pb.provider_ref, "succeeded")
         _callback(fake, pb.provider_ref)
-        assert fake.calls[-1]["auth"] == (host.SHOP_B, host.SECRET_B)
+        assert fake.ops("fetch")[-1]["account"] == host.SHOP_B
         assert (pa.merchant_account_id, pb.merchant_account_id) == (host.SHOP_A, host.SHOP_B)
 
-    def test_money_received_by_another_shop_is_flagged(self, setup, fake, events):
+    def test_a_callback_for_another_merchants_object_settles_nothing(self, setup, fake, settings, events):
+        settings.STAPEL_BILLING = _with_fake(host.billing_settings(
+            settings.STAPEL_BILLING, provider_a="fake", provider_b="fake"))
+        host.add_invoice("inv-a", scope=host.SCOPE_A)
+        host.add_invoice("inv-b", scope=host.SCOPE_B)
+        pa, _ = _create(keys=("inv-a",), key="ka")
+        pb, _ = _create(keys=("inv-b",), key="kb")
+        fake.set_status(pa.provider_ref, "succeeded")
+        # A pointer to A's object that claims to be B's payment.
+        assert _callback(fake, pa.provider_ref, payment_id=str(pb.id)) == (200, "applied")
+        pa.refresh_from_db()
+        pb.refresh_from_db()
+        assert (pa.status, pb.status) == ("succeeded", "pending")
+        assert [p["payment_id"] for _, p in _ref_events(events)] == [str(pa.id)]
+
+    def test_money_received_by_another_account_is_flagged(self, setup, fake, events):
         host.add_invoice("inv-1", scope=host.SCOPE_B)
         p, _ = _create(key="k-other-shop")
-        fake.payments[p.provider_ref]["recipient"]["account_id"] = host.SHOP_A
+        Payment.objects.filter(pk=p.pk).update(merchant_account_id=host.SHOP_A)
         fake.set_status(p.provider_ref, "succeeded")
         _callback(fake, p.provider_ref)
         p.refresh_from_db()
@@ -489,7 +495,7 @@ class TestMerchants:
     def test_secrets_reach_neither_the_database_nor_the_log(self, setup, fake, caplog):
         caplog.set_level(logging.DEBUG)
         host.add_invoice("inv-1", scope=host.SCOPE_B)
-        fake.fail_next = [401]
+        fake.fail_next = ["transport"]
         with pytest.raises(payments.PaymentError):
             _create(key="k-sec")
         _create(key="k-sec")
@@ -504,7 +510,7 @@ class TestMerchants:
 
     def test_secret_env_is_read_per_call(self, settings, monkeypatch):
         settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "MERCHANTS": {
-            "*": {"provider": "yookassa", "account_id": "100500", "secret_env": "ACME_SHOP_SECRET"}}}
+            "*": {"provider": "fake", "account_id": "100500", "secret_env": "ACME_SHOP_SECRET"}}}
         monkeypatch.setenv("ACME_SHOP_SECRET", "live_one")
         assert resolve_merchant("any").secret == "live_one"
         monkeypatch.setenv("ACME_SHOP_SECRET", "live_two")
@@ -533,8 +539,8 @@ class TestRefundsAndSettlement:
         r1 = payments.refund_payment(p.id, idempotency_key="r-1", amount_minor=100000)
         r2 = payments.refund_payment(p.id, idempotency_key="r-1", amount_minor=100000)
         assert r1.pk == r2.pk and r1.status == "succeeded"
-        assert len([c for c in fake.calls if c["url"].endswith("/refunds")]) == 1
-        assert fake.calls[-1]["headers"]["Idempotence-Key"] == str(r1.id)
+        assert len(fake.ops("refund")) == 1
+        assert fake.ops("refund")[0]["key"] == str(r1.id)
         p.refresh_from_db()
         assert p.refunded_minor == 100000
         assert [n for n, _ in _ref_events(events)][-1] == "payment.refunded"
@@ -653,5 +659,5 @@ def test_an_unsubmitted_payment_is_not_resubmitted_after_the_key_window(setup, f
     calls_before = len(fake.calls)
     payments.poll_payments()
     p = Payment.objects.get()
-    assert len(fake.calls) == calls_before and not fake.payments
+    assert len(fake.calls) == calls_before and not fake.objects
     assert p.status == "created" and p.next_check_at > timezone.now()

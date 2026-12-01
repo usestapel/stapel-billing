@@ -28,7 +28,7 @@ class Merchant:
 
     Attributes:
         provider: Registered provider name (``REFERENCE_PROVIDERS``), e.g.
-            ``"yookassa"`` or ``"mock"``.
+            ``"mock"`` or an adapter's name (``providers/registry.py``).
         account_id: The merchant's public id at the provider (shop id).
         secret: The API secret. Never persisted, never in ``repr``.
         methods: Payment methods this merchant accepts.

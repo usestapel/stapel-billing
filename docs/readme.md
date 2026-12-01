@@ -25,9 +25,11 @@ go (an invoice, a fee, a booking — billing never learns which). The host
 declares each reference type with a quote Function, billing prices every item
 server-side, sends the payment to the scope's merchant (`MERCHANT_RESOLVER`),
 and announces `payment.completed` / `payment.failed` / `payment.needs_review`
-with the items; the host settles. Providers: `mock` (prototype posture) and
-`yookassa` (`pip install "stapel-billing[yookassa]"`). See MODULE.md,
-**Reference payments**.
+with the items; the host settles. The built-in provider is `mock`
+(prototype posture); a real provider is an adapter distribution
+(`stapel-billing-<name>`) installed next to this one and added to
+`INSTALLED_APPS`. See MODULE.md, **Reference payments** and **Provider
+registry**.
 
 ## Wallets are lots
 

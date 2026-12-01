@@ -22,7 +22,7 @@ registries). Everything below is verifiable against the code in this repo.
 | Workers (`tasks.py`) | `expire_credit_lots` (hourly), `expire_holds` (hourly), `reconcile_wallets` (daily), `grant_plan_bundles` (daily, since 0.11.0); `get_billing_beat_schedule()` — the host composes the beat schedule explicitly. Plain callables first, Celery tasks second (cron works too). System checks `stapel_billing.W105` (expiry/holds/reconcile unscheduled) and `W106` (the default plan bundles credits with no grant worker) |
 | Providers (`providers/`) | `PaymentProvider` ABC (`providers/base.py`), `StripeProvider` default implementation (`providers/stripe.py`, lazy credentials; refuses with `ProviderNotConfiguredError` when unconfigured, dev placeholder URLs only under `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER`) |
 | GDPR (`gdpr.py`, `apps.py`) | `BillingGDPRProvider` (section `"billing"`), registered with `stapel_core.gdpr.gdpr_registry` in `AppConfig.ready()`; export + delete (Stripe IDs cleared, wallet anonymised, ledger retained) |
-| Reference payments (`payments.py`, since 0.26.0) | `Payment` + `PaymentItem` (+ `PaymentItemFacet`, `PaymentStatusChange`, `PaymentRefund`, journal `PaymentProviderEvent`): one provider payment for N host-owned references, quoted server-side, per-scope merchant, state machine on measured provider objects, `needs_review` for contradictions. Providers `mock` (prototype posture) and `yookassa` (extra `[yookassa]`). See **Reference payments** below |
+| Reference payments (`payments.py`, since 0.26.0) | `Payment` + `PaymentItem` (+ `PaymentItemFacet`, `PaymentStatusChange`, `PaymentRefund`, journal `PaymentProviderEvent`): one provider payment for N host-owned references, quoted server-side, per-scope merchant, state machine on measured provider objects, `needs_review` for contradictions. Built-in provider `mock` (prototype posture); real providers are adapter distributions (`stapel-billing-<name>`) that register through `providers/registry.py`. See **Reference payments** and **Provider registry** below |
 | Public API (`__init__.py`, PEP 562 lazy) | the service primitives (`credit`, `debit`, `can_afford`, `hold`, `capture`, `release`, `grant_plan_bundle`, `claw_back_grant`, `get_provider`), their result types (`DebitResult`, `Affordability`, `ClawbackResult`), the exceptions (`InsufficientCreditsError`, `HoldNotFoundError`, `HoldStateError`, `HoldKeyResolvedError`), the comm Function names (`CHECK_ENTITLEMENT`, `DEBIT`, `CAN_AFFORD`, `HOLD`, `CAPTURE`, `RELEASE`), `check_entitlement`, `billing_settings`, `PaymentProvider`, `get_stripe_handler` / `stripe_handlers` |
 
 Money is always in **minor units** (`price_cents`, `amount_cents` — integers); wallet
@@ -260,18 +260,15 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
 | `REFERENCE_TYPES` | `{}` | MERGE `{type: {"quote_function": "<comm fn>" \| "quote_callable": "<dotted>", "allow_repeat_payments": bool}}`. The quote receives `{reference_type, reference_key, payer_id}` and answers `{payable, amount_minor:int, currency, scope_key, description, facets:{k:v}, reason}`. Access is the host's: a reference the payer may not pay answers `payable: false, reason: "forbidden"`. A payable answer without an integer amount, a currency or a scope is "unmeasured" → 503, nothing created. |
 | `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options)`; `secret` is `repr=False`, never persisted, never logged. `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`). |
 | `MERCHANTS` | `{}` | For the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options}}`; `secret_env` names an env var read per call. |
-| `REFERENCE_PROVIDERS` | `{}` | MERGE `{name: dotted PaymentProvider}` over `mock`, `yookassa`. |
+| `REFERENCE_PROVIDERS` | `{}` | MERGE `{name: dotted PaymentProvider}` over the registered adapters and the built-ins (`providers/registry.py`). |
 | `PAYMENT_SCOPE_PROVIDER` | `stapel_billing.payments.StaffPaymentScopeProvider` | `has_capability(request, scope_key, capability) -> bool` (no_env). Default: staff only (fail-closed). A host answers from its membership/roles. |
 | `PAYMENTS_VIEW_CAPABILITY` / `PAYMENTS_REFUND_CAPABILITY` | `billing.payments.view` / `billing.payments.refund` | Asked of the scope provider for `payments/scope`, other people's `payments/{id}`, and refunds. |
 | `PAYMENT_RETURN_URL`, `PAYMENT_RETURN_URL_PREFIXES` | `""`, `[]` | Fallback return URL; exact prefixes (app deep links) accepted besides the redirect origin allowlist. |
 | `PAYMENT_POLL_*`, `PAYMENT_REFRESH_MIN_SECONDS` | 60 s first, ×2 up to 1800 s, give up after 3 days; 100 per run / 50 s; 10 s | Polling backoff and bounds; how often a payer's `?refresh=true` may ask the provider. |
-| `YOOKASSA_API_URL`, `YOOKASSA_TIMEOUT_SECONDS`, `YOOKASSA_CALLBACK_NETWORKS` | `https://api.yookassa.ru/v3`, 15, the provider's published list | Transport; callback source networks (no_env). |
-| `YOOKASSA_WAITING_FOR_CAPTURE` | `"capture"` | A payment held for capture although created with `capture: true`: `capture` takes it (the payer already paid; amount must match, else `held_amount_mismatch`), `wait` leaves it to the provider's deadline. |
-| `YOOKASSA_RECEIPT_BUILDER` | `""` | `callable(ProviderPaymentRequest, Merchant) -> dict \| None` — the fiscal `receipt` object for merchants whose account requires one. |
+| `HELD_PAYMENT_POLICY` | `"capture"` | A payment the provider holds for capture (`ProviderPayment.awaiting_capture`) although it was created to be taken at once: `capture` takes it (the payer already paid; amount must match, else `held_amount_mismatch`), `wait` leaves it to the provider's deadline. |
 
-`merchant.options` for YooKassa: `method_types` (override `sbp→sbp`,
-`card→bank_card`, `sberpay→sberbank`), `confirmation` (`{method: "redirect" |
-"qr"}`). For the mock: `checkout_base_url` (prefix of the tester page URL).
+`merchant.options` is provider-specific and read by the adapter (see its
+MODULE.md). For the mock: `checkout_base_url` (prefix of the tester page URL).
 
 Services (`payments.py`): `create_payment(...) -> (Payment, created)`,
 `quote_items(items, payer_id) -> QuoteSet`, `apply_snapshot(payment_id,
@@ -360,27 +357,61 @@ without a quote; `W108` reference types declared and a beat host without
 `get_billing_beat_schedule()`; each payment carries its own `next_check_at`
 (backoff), one run is bounded and logs `handling N, budget S` and its report.
 
-### Unverified against the live provider
+### Provider registry (`providers/registry.py`)
 
-The YooKassa adapter is built from the provider's published OpenAPI reference
-and guides and tested against a fake that replays them (`tests/yookassa_fake.py`);
-nothing has run against a test shop yet. Until one does, these are claims:
+Every payment provider is resolved by NAME — `Merchant.provider`, the
+callback route `payments/callbacks/{name}` and `REFERENCE_PROVIDERS` all name
+a registry entry. Resolution: `REFERENCE_PROVIDERS` (host settings, dotted
+path; the override seam) > adapters registered at runtime > built-ins
+(`mock`, `stripe`).
 
-1. Basic auth with a real shop id / secret and the live response shapes.
-2. SberPay (`sberbank`) and card with `confirmation.type = redirect`; SBP with
-   `qr` (the SBP guide documents only `redirect` for self-integration).
-3. Whether the shop requires a fiscal `receipt` — if it does, a create without
-   `YOOKASSA_RECEIPT_BUILDER` is refused (400) and the payment fails.
-4. The callback source address as this deployment sees it: behind a proxy,
-   `STAPEL_SECURITY["TRUSTED_PROXY_HEADER"]` must name the header the edge
-   overwrites, or every callback answers 403 (polling still settles payments).
-5. Callback delivery and redelivery cadence, and `refund.succeeded`.
-6. `waiting_for_capture` with `capture: true`, and the capture answer.
-7. Cancellation reasons and timing (`expired_on_confirmation`, SBP 1 hour).
-8. Refund answers (`pending` vs `succeeded`; a pending refund is not polled).
-9. Reusing an idempotence key with a different body (undocumented); HTTP 202.
-10. `recipient.account_id` equal to the shop id string; `test: true` in test mode.
+A provider adapter is its own distribution, `stapel-billing-<name>`, and its
+own Django app. It registers from `AppConfig.ready()` — the convention the
+integration packages use with `stapel_integrations_core` — so a host enables
+it by installing the package and adding the app to `INSTALLED_APPS`:
 
+```python
+class AcmePayConfig(AppConfig):
+    name = "stapel_billing_acmepay"
+
+    def ready(self):
+        from stapel_billing.providers.registry import register_payment_provider
+        register_payment_provider("acmepay", "stapel_billing_acmepay.provider.AcmePayProvider")
+        from . import checks  # noqa: F401 — the adapter's own system checks
+```
+
+What lives with the adapter, never in this package: its settings namespace
+(`STAPEL_BILLING_<NAME>`), its system checks, its wire models, its callback
+transport check (`verify_callback`: signature or source networks), the
+mapping of its statuses onto `ProviderPayment`, and its tests against a fake
+of its API. The core knows none of its names. A provider class declares
+`reference_payments = True` when it implements the calls above; a merchant
+naming one that does not is `E109` at boot and unavailable at runtime
+(`reason: provider_unsupported`). Registering a different class under a taken name raises (two
+adapters claiming one name is a deployment error). Entry-point discovery was
+not chosen: nothing in the workspace discovers optional integrations that
+way, and `INSTALLED_APPS` keeps enabling an adapter an explicit host edit.
+
+### Stripe: planned extraction (deprecation notice)
+
+The Stripe provider (`providers/stripe.py`, the `[stripe]` extra — `stripe`
+is NOT a hard dependency) is registered as the built-in `stripe` so that its
+move is mechanical. Target: `stapel-billing-stripe`; this package keeps a
+re-export shim at `stapel_billing.providers.stripe` for one minor with a
+`DeprecationWarning`, and the `[stripe]` extra moves out. What the move
+touches, and why it is not done in 0.26.0:
+
+- Settings `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`,
+  `STRIPE_WEBHOOK_HANDLERS`, and the `PAYMENT_PROVIDER` default (dotted path).
+- The webhook endpoint and its journal model `StripeWebhookEvent`
+  (migrations `0001`–`0010` in this app; moving it needs a
+  `SeparateDatabaseAndState` hand-over so no table is dropped).
+- `Subscription.stripe_customer_id` / `stripe_subscription_id` and their
+  constraints, and the credit-purchase / subscription / invoice handlers in
+  `services.py` and `webhooks.py`, which read Stripe payload shapes
+  throughout: they need a provider-neutral event layer first.
+- Boot checks `E101`–`E106`/`W101`–`W104` (key, webhook secret, provider
+  configured, handler registry).
 
 ## Extension points (fork-free)
 

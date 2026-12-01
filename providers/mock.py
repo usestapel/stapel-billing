@@ -70,6 +70,7 @@ def set_mock_state(provider_ref: str, status: str, *, reason: str = "", amount_d
 
 class MockProvider(PaymentProvider):
     name = "mock"
+    reference_payments = True
 
     def _require_prototype(self):
         if not mock_allowed():

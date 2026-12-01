@@ -307,12 +307,13 @@ def check_reference_payments(app_configs, **kwargs):
     * W108: reference types are declared and a beat-driven host has no
       entry for ``poll_payments`` — a lost callback is then never found.
     * E109: a reference type with no quote, or a merchant naming a provider
-      nobody registered.
+      nobody registered or one that takes no reference payments.
     """
     from django.conf import settings
 
     from .conf import billing_settings
     from .payments import provider_names
+    from .providers.registry import supports_reference_payments
     from .tasks import POLL_PAYMENTS_TASK_NAME
 
     findings = []
@@ -323,6 +324,14 @@ def check_reference_payments(app_configs, **kwargs):
             findings.append(checks.Error(
                 f"STAPEL_BILLING['MERCHANTS'][{scope!r}] names provider {provider!r}, "
                 f"which is not registered ({', '.join(sorted(known))}).",
+                id="stapel_billing.E109",
+            ))
+        elif not supports_reference_payments(provider):
+            findings.append(checks.Error(
+                f"STAPEL_BILLING['MERCHANTS'][{scope!r}] names provider {provider!r}, "
+                "which takes no reference payments.",
+                hint="Name a provider adapter that implements create_payment "
+                     "(reference_payments = True).",
                 id="stapel_billing.E109",
             ))
         if provider == "mock":

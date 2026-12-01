@@ -515,10 +515,11 @@ class ScopePaymentListView(SerializerSeamMixin, GuestDeniedMixin, APIView):
 @extend_schema(tags=["Payments"], request=None,
                responses={200: PaymentCallbackResponseSerializer})
 class PaymentCallbackView(SerializerSeamMixin, APIView):
-    """A provider's payment callback (YooKassa: HTTP notifications).
+    """A provider's payment callback, dispatched by registry name.
 
     Not a user surface: the provider authenticates nobody. The provider's
-    transport check runs first (YooKassa: the source address), then the
+    transport check runs first (a signature or a source address — the
+    adapter's ``verify_callback``), then the
     payment is re-fetched with the recipient's credentials; the body is
     never believed for money. 200 = processed, 403 = not from the provider,
     503 = could not measure now (the provider redelivers).
