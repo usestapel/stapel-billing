@@ -236,6 +236,10 @@ def handle_payment_completed_notification(event):
     from .notifications import TYPE_PAYMENT_SUCCEEDED, payment_succeeded_variables
 
     payload = event.payload or {}
+    if payload.get("payment_id"):
+        # A reference payment: its reference owner tells the payer (it knows
+        # what was paid for); this receipt describes credit purchases.
+        return
     user_id = payload.get("user_id")
     transaction_id = payload.get("transaction_id")
     if not user_id or not transaction_id:
@@ -284,6 +288,8 @@ def handle_payment_failed_notification(event):
     from .notifications import TYPE_PAYMENT_FAILED, payment_failed_variables
 
     payload = event.payload or {}
+    if payload.get("payment_id"):
+        return  # a reference payment — see handle_payment_completed_notification
     user_id = payload.get("user_id")
     external_id = payload.get("invoice_id") or payload.get("payment_intent_id")
     if not user_id or not external_id:

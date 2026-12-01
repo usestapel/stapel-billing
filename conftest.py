@@ -73,7 +73,7 @@ def _atomic_depth() -> int:
 def pytest_runtest_call(item):
     from stapel_core.comm.exceptions import EmitOutsideAtomicError
 
-    from stapel_billing import services
+    from stapel_billing import payments, services
 
     baseline = _atomic_depth()
     real_emit = services.emit
@@ -84,10 +84,12 @@ def pytest_runtest_call(item):
         return real_emit(name, payload, **kwargs)
 
     services.emit = guarded_emit
+    payments.emit = guarded_emit
     try:
         yield
     finally:
         services.emit = real_emit
+        payments.emit = real_emit
 
 
 @pytest.fixture

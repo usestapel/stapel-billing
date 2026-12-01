@@ -663,6 +663,231 @@ def _webhook_duplicate(call):
     return webhook(anonymous(), event)
 
 
+# ── reference payments ───────────────────────────────────────────────────────
+#
+# The host side is ``tests/payment_host.py`` (a quote callable and two
+# merchants); scope A runs on the mock provider in the prototype posture,
+# the callback is driven against the YooKassa fake from a provider address.
+
+
+@contextmanager
+def payments_conf():
+    from stapel_billing.tests import payment_host
+
+    payment_host.reset()
+    payment_host.add_invoice("inv-1", amount=450000, facets={"unit": "12"})
+    payment_host.add_invoice("inv-2", amount=295000, facets={"unit": "14"})
+    payment_host.add_invoice("inv-b", scope=payment_host.SCOPE_B, amount=100000)
+    conf = payment_host.billing_settings({"PAYMENT_PROVIDER": PROVIDER_PATH})
+    with override_settings(STAPEL_POSTURE=payment_host.PROTOTYPE), billing_conf(**conf):
+        yield payment_host
+
+
+@contextmanager
+def yookassa_fake():
+    from stapel_billing.providers.yookassa import YooKassaProvider
+    from stapel_billing.tests.yookassa_fake import FakeYooKassa
+
+    fake = FakeYooKassa()
+    YooKassaProvider.session_factory = fake
+    try:
+        yield fake
+    finally:
+        YooKassaProvider.session_factory = None
+
+
+def _pay_body(*keys, key=None, **extra):
+    from stapel_billing.tests import payment_host
+
+    return {
+        "items": [{"reference_type": payment_host.REFERENCE_TYPE, "reference_key": k} for k in keys],
+        "method": "sbp",
+        "idempotency_key": key or _unique("wire-pay-"),
+        **extra,
+    }
+
+
+def _paid_payment(client, *keys):
+    response = client.post(V1 + "/payments", _pay_body(*keys), format="json")
+    assert response.status_code == 201, response.content
+    pid = response.json()["id"]
+    done = client.post(f"{V1}/payments/{pid}/mock", {"outcome": "succeeded"}, format="json")
+    assert done.status_code == 200, done.content
+    return pid
+
+
+@recipe("GET", "/payments")
+def _payments_list(call):
+    with payments_conf():
+        client = client_for(make_user())
+        _paid_payment(client, "inv-1", "inv-2")
+        body = call(client)
+        assert body.json()["results"], "the populated list is empty"
+        return body
+
+
+@empty_state("GET", "/payments")
+def _payments_list_empty(call):
+    with payments_conf():
+        return call(client_for(make_user()))
+
+
+@recipe("POST", "/payments", 201)
+def _payments_create(call):
+    with payments_conf():
+        return call(client_for(make_user()), data=_pay_body("inv-1", "inv-2",
+                    return_url="acme://payments/done", expected_amount_minor=745000))
+
+
+@recipe("POST", "/payments", 200)
+def _payments_create_repeat(call):
+    with payments_conf():
+        client = client_for(make_user())
+        body = _pay_body("inv-1")
+        assert call(client, data=body).status_code == 201
+        return call(client, data=body)
+
+
+@empty_state("POST", "/payments", 201)
+def _payments_create_minimal(call):
+    with payments_conf():
+        return call(client_for(make_user()), data=_pay_body("inv-1"))
+
+
+@empty_state("POST", "/payments", 200)
+def _payments_create_repeat_finished(call):
+    """The repeat of a payment that already failed: no confirmation any more."""
+    with payments_conf():
+        client = client_for(make_user())
+        body = _pay_body("inv-1")
+        pid = call(client, data=body).json()["id"]
+        client.post(f"{V1}/payments/{pid}/mock", {"outcome": "failed"}, format="json")
+        return call(client, data=body)
+
+
+@recipe("POST", "/payments/callbacks/{provider}")
+def _payments_callback(call):
+    with payments_conf(), yookassa_fake() as fake:
+        client = client_for(make_user())
+        pid = client.post(V1 + "/payments", _pay_body("inv-b"), format="json").json()["id"]
+        from stapel_billing.models import Payment
+
+        ref = Payment.objects.get(pk=pid).provider_ref
+        fake.set_status(ref, "succeeded")
+        return anonymous().post(
+            f"{V1}/payments/callbacks/yookassa", fake.notification(ref, "payment.succeeded"),
+            content_type="application/json", REMOTE_ADDR="185.71.76.20",
+        )
+
+
+@empty_state("POST", "/payments/callbacks/{provider}")
+def _payments_callback_unmatched(call):
+    """A notification about an object this deployment never created."""
+    with payments_conf(), yookassa_fake():
+        body = json.dumps({"type": "notification", "event": "payment.succeeded",
+                           "object": {"id": "2b9bffff-000f-5000-8000-00000000ffff"}})
+        return anonymous().post(
+            f"{V1}/payments/callbacks/yookassa", body,
+            content_type="application/json", REMOTE_ADDR="185.71.76.20",
+        )
+
+
+@recipe("GET", "/payments/options")
+def _payments_options(call):
+    from stapel_billing.tests import payment_host
+
+    with payments_conf():
+        return call(client_for(make_user()), query=f"?scope_key={payment_host.SCOPE_A}")
+
+
+@empty_state("GET", "/payments/options")
+def _payments_options_unconfigured(call):
+    with payments_conf():
+        return call(client_for(make_user()), query="?scope_key=ws-nowhere")
+
+
+@recipe("POST", "/payments/quote")
+def _payments_quote(call):
+    with payments_conf():
+        return call(client_for(make_user()), data={"items": _pay_body("inv-1", "inv-2")["items"]})
+
+
+@empty_state("POST", "/payments/quote")
+def _payments_quote_single(call):
+    with payments_conf():
+        return call(client_for(make_user()), data={"items": _pay_body("inv-b")["items"]})
+
+
+@recipe("GET", "/payments/scope")
+def _payments_scope(call):
+    from stapel_billing.tests import payment_host
+
+    with payments_conf():
+        _paid_payment(client_for(make_user()), "inv-1")
+        return call(staff_client(), query=f"?scope_key={payment_host.SCOPE_A}&facet=unit:12")
+
+
+@empty_state("GET", "/payments/scope")
+def _payments_scope_empty(call):
+    with payments_conf():
+        return call(staff_client(), query="?scope_key=ws-nobody-paid")
+
+
+@recipe("GET", "/payments/{payment_id}")
+def _payment_detail(call):
+    with payments_conf():
+        client = client_for(make_user())
+        pid = client.post(V1 + "/payments", _pay_body("inv-1", "inv-2"), format="json").json()["id"]
+        return call(client, params={"payment_id": pid})
+
+
+@empty_state("GET", "/payments/{payment_id}")
+def _payment_detail_unsubmitted(call):
+    """A payment whose provider never answered: no provider id, no confirmation."""
+    with payments_conf(), yookassa_fake() as fake:
+        user = make_user()
+        client = client_for(user)
+        fake.fail_next = ["transport"]
+        response = client.post(V1 + "/payments", _pay_body("inv-b"), format="json")
+        assert response.status_code == 502, response.content
+        from stapel_billing.models import Payment
+
+        pid = Payment.objects.get(payer_id=str(user.pk)).pk
+        return call(client, params={"payment_id": pid})
+
+
+@recipe("POST", "/payments/{payment_id}/mock")
+def _payment_mock(call):
+    with payments_conf():
+        client = client_for(make_user())
+        pid = client.post(V1 + "/payments", _pay_body("inv-1"), format="json").json()["id"]
+        return call(client, params={"payment_id": pid}, data={"outcome": "late_success"})
+
+
+@empty_state("POST", "/payments/{payment_id}/mock")
+def _payment_mock_pending(call):
+    with payments_conf():
+        client = client_for(make_user())
+        pid = client.post(V1 + "/payments", _pay_body("inv-1"), format="json").json()["id"]
+        return call(client, params={"payment_id": pid}, data={"outcome": "pending"})
+
+
+@recipe("POST", "/payments/{payment_id}/refund")
+def _payment_refund(call):
+    with payments_conf():
+        pid = _paid_payment(client_for(make_user()), "inv-1")
+        return call(staff_client(), params={"payment_id": pid},
+                    data={"idempotency_key": _unique("r-"), "amount_minor": 1000, "reason": "goodwill"})
+
+
+@empty_state("POST", "/payments/{payment_id}/refund")
+def _payment_refund_all(call):
+    with payments_conf():
+        pid = _paid_payment(client_for(make_user()), "inv-1")
+        return call(staff_client(), params={"payment_id": pid},
+                    data={"idempotency_key": _unique("r-")})
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # The gate
 # ─────────────────────────────────────────────────────────────────────────────
@@ -759,12 +984,19 @@ def test_the_suite_urlconf_resolves_the_committed_contract_too():
     """
     from django.urls import Resolver404, resolve
 
+    # Same shapes as the emission-mount test: a uuid-typed segment does not
+    # take "1", and the question is whether the mount exists.
+    candidates = ("1", "00000000-0000-4000-8000-000000000000", "a-slug")
     with override_settings(ROOT_URLCONF="stapel_billing.tests.urls"):
         unresolved = []
         for _method, path, _code, _schema in OPERATIONS:
-            try:
-                resolve(re.sub(r"\{[^}]+\}", "1", path))
-            except Resolver404:
+            for value in candidates:
+                try:
+                    resolve(re.sub(r"\{[^}]+\}", value, path))
+                    break
+                except Resolver404:
+                    continue
+            else:
                 unresolved.append(path)
 
     assert not unresolved, (

@@ -18,6 +18,26 @@ ERR_409_DUPLICATE_WEBHOOK = "error.409.duplicate_webhook_event"
 ERR_409_SUBSCRIPTION_NOT_PAID = "error.409.subscription_not_paid"
 ERR_409_NO_BILLING_ACCOUNT = "error.409.no_billing_account"
 
+# Reference payments (payments.py, since 0.26.0)
+ERR_400_PAYMENT_ITEMS_INVALID = "error.400.payment_items_invalid"
+ERR_400_PAYMENT_ITEMS_MIXED = "error.400.payment_items_mixed"
+ERR_400_REFERENCE_TYPE_UNKNOWN = "error.400.reference_type_unknown"
+ERR_400_PAYMENT_METHOD_UNAVAILABLE = "error.400.payment_method_unavailable"
+ERR_400_IDEMPOTENCY_KEY_INVALID = "error.400.idempotency_key_invalid"
+ERR_400_SETTLEMENT_STATUS_INVALID = "error.400.settlement_status_invalid"
+ERR_400_MOCK_OUTCOME_INVALID = "error.400.mock_outcome_invalid"
+ERR_403_PAYMENTS_FORBIDDEN = "error.403.payments_forbidden"
+ERR_404_PAYMENT_NOT_FOUND = "error.404.payment_not_found"
+ERR_409_REFERENCE_NOT_PAYABLE = "error.409.reference_not_payable"
+ERR_409_PAYMENTS_UNAVAILABLE = "error.409.payments_unavailable"
+ERR_409_PAYMENT_AMOUNT_CHANGED = "error.409.payment_amount_changed"
+ERR_409_IDEMPOTENCY_KEY_REUSED = "error.409.idempotency_key_reused"
+ERR_409_PAYMENT_NOT_REFUNDABLE = "error.409.payment_not_refundable"
+ERR_409_REFUND_AMOUNT_INVALID = "error.409.refund_amount_invalid"
+ERR_409_PAYMENT_NOT_SUBMITTED = "error.409.payment_not_submitted"
+ERR_502_PAYMENT_PROVIDER_UNAVAILABLE = "error.502.payment_provider_unavailable"
+ERR_503_QUOTE_UNAVAILABLE = "error.503.quote_unavailable"
+
 BILLING_ERRORS = {
     ERR_404_WALLET_NOT_FOUND: "Wallet not found",
     ERR_404_SUBSCRIPTION_NOT_FOUND: "Subscription not found",
@@ -40,6 +60,24 @@ BILLING_ERRORS = {
     ERR_409_NO_BILLING_ACCOUNT: (
         "There is no billing account at the payment provider to manage yet"
     ),
+    ERR_400_PAYMENT_ITEMS_INVALID: "The payment must name between 1 and 50 distinct items",
+    ERR_400_PAYMENT_ITEMS_MIXED: "These items belong to different recipients or currencies and cannot be paid together",
+    ERR_400_REFERENCE_TYPE_UNKNOWN: "This kind of item cannot be paid for here",
+    ERR_400_PAYMENT_METHOD_UNAVAILABLE: "This payment method is not available for this recipient",
+    ERR_400_IDEMPOTENCY_KEY_INVALID: "An idempotency key of up to 255 characters is required",
+    ERR_400_SETTLEMENT_STATUS_INVALID: "Unknown settlement status",
+    ERR_400_MOCK_OUTCOME_INVALID: "Unknown mock payment outcome",
+    ERR_403_PAYMENTS_FORBIDDEN: "You cannot view or manage these payments",
+    ERR_404_PAYMENT_NOT_FOUND: "Payment not found",
+    ERR_409_REFERENCE_NOT_PAYABLE: "One or more items cannot be paid right now",
+    ERR_409_PAYMENTS_UNAVAILABLE: "Online payment is not available for this recipient",
+    ERR_409_PAYMENT_AMOUNT_CHANGED: "The amount due has changed; confirm the new amount",
+    ERR_409_IDEMPOTENCY_KEY_REUSED: "This idempotency key was already used for a different request",
+    ERR_409_PAYMENT_NOT_REFUNDABLE: "Only a succeeded payment can be refunded",
+    ERR_409_REFUND_AMOUNT_INVALID: "The refund amount exceeds what can still be refunded",
+    ERR_409_PAYMENT_NOT_SUBMITTED: "The payment has not reached the provider yet",
+    ERR_502_PAYMENT_PROVIDER_UNAVAILABLE: "The payment provider did not answer; retry with the same idempotency key",
+    ERR_503_QUOTE_UNAVAILABLE: "The amount due could not be determined right now",
 }
 
 # Machine-readable recovery hints (remediation) — the canonical "what to do"
@@ -109,6 +147,29 @@ BILLING_REMEDIATION = {
     ERR_409_DUPLICATE_WEBHOOK: "retry",
     ERR_409_SUBSCRIPTION_NOT_PAID: "verify",
     ERR_409_NO_BILLING_ACCOUNT: "verify",
+    # Reference payments: a changed amount, an unpayable item and a reused key
+    # mean the client's picture is stale (verify: re-read and re-confirm); a
+    # provider that did not answer is retried with the SAME key (retry);
+    # a missing quote is transient (wait_and_retry); a recipient without
+    # online payment is a deployment fact (contact_support).
+    ERR_400_PAYMENT_ITEMS_INVALID: "fix_input",
+    ERR_400_PAYMENT_ITEMS_MIXED: "fix_input",
+    ERR_400_REFERENCE_TYPE_UNKNOWN: "bug",
+    ERR_400_PAYMENT_METHOD_UNAVAILABLE: "fix_input",
+    ERR_400_IDEMPOTENCY_KEY_INVALID: "bug",
+    ERR_400_SETTLEMENT_STATUS_INVALID: "bug",
+    ERR_400_MOCK_OUTCOME_INVALID: "fix_input",
+    ERR_403_PAYMENTS_FORBIDDEN: "contact_support",
+    ERR_404_PAYMENT_NOT_FOUND: "fix_input",
+    ERR_409_REFERENCE_NOT_PAYABLE: "verify",
+    ERR_409_PAYMENTS_UNAVAILABLE: "contact_support",
+    ERR_409_PAYMENT_AMOUNT_CHANGED: "verify",
+    ERR_409_IDEMPOTENCY_KEY_REUSED: "bug",
+    ERR_409_PAYMENT_NOT_REFUNDABLE: "verify",
+    ERR_409_REFUND_AMOUNT_INVALID: "fix_input",
+    ERR_409_PAYMENT_NOT_SUBMITTED: "wait_and_retry",
+    ERR_502_PAYMENT_PROVIDER_UNAVAILABLE: "retry",
+    ERR_503_QUOTE_UNAVAILABLE: "wait_and_retry",
 }
 
 register_service_errors(BILLING_ERRORS, remediation=BILLING_REMEDIATION)

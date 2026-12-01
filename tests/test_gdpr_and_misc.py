@@ -50,6 +50,7 @@ class TestGDPRExport:
             "credit_debts": [],
             "transactions": [],
             "subscription": {},
+            "payments": [],
         }
 
 

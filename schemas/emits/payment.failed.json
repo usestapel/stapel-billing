@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "payment.failed",
-  "description": "A payment attempt was declined. The opposite fact to payment.completed, and deliberately a separate event rather than a flag on it: a consumer subscribed to 'money arrived' must never be handed 'money did not arrive'. Nothing was granted and nothing is clawed back \u2014 a declined charge credited nothing \u2014 so this fact exists to be told to the payer.",
+  "description": "A payment attempt was declined. The opposite fact to payment.completed, and deliberately a separate event rather than a flag on it: a consumer subscribed to 'money arrived' must never be handed 'money did not arrive'. Nothing was granted and nothing is clawed back \u2014 a declined charge credited nothing \u2014 so this fact exists to be told to the payer. Since 0.26.0 also emitted for a reference payment (payment_id + items) that ended failed, cancelled or expired; status says which.",
   "type": "object",
   "required": [
     "user_id",
@@ -12,7 +12,7 @@
   "properties": {
     "user_id": {
       "type": "string",
-      "format": "uuid"
+      "description": "The payer. A UUID for credit payments; the payer id as the host's auth stores it for a reference payment."
     },
     "amount_cents": {
       "type": "integer",
@@ -50,6 +50,107 @@
       "type": "string",
       "format": "date-time",
       "description": "When the attempt failed, stamped at webhook reconciliation (within seconds of the attempt). Required: a consumer that writes to a human about money must be able to tell how long ago it happened, or a replayed outbox row mails a notice about a card that was fixed weeks ago."
+    },
+    "payment_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Reference payment (stapel_billing.models.Payment). Present iff this fact is about a reference payment; absent for credit-package and plan payments."
+    },
+    "scope_key": {
+      "type": "string",
+      "description": "Reference payment: the scope whose merchant received the money."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "created",
+        "pending",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "expired"
+      ],
+      "description": "Reference payment: the provider status after this transition."
+    },
+    "amount_minor": {
+      "type": "integer",
+      "description": "Reference payment: total in minor units (amount_cents carries the same number)."
+    },
+    "amount": {
+      "type": "string",
+      "description": "Reference payment: total as a decimal string."
+    },
+    "method": {
+      "type": "string"
+    },
+    "provider": {
+      "type": "string"
+    },
+    "provider_ref": {
+      "type": "string"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "reference_type",
+          "reference_key",
+          "amount_minor"
+        ],
+        "properties": {
+          "reference_type": {
+            "type": "string"
+          },
+          "reference_key": {
+            "type": "string"
+          },
+          "amount_minor": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "string",
+            "description": "amount_minor as a decimal string in the payment currency."
+          },
+          "description": {
+            "type": "string"
+          },
+          "facets": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "description": "Reference payment: every reference it pays for, at its quoted amount. The reference owner settles each item."
+    },
+    "reference_type": {
+      "type": "string",
+      "description": "Present when the payment pays for exactly one reference: that item's type (the single-reference shape other modules read)."
+    },
+    "reference_key": {
+      "type": "string",
+      "description": "Present with reference_type."
+    },
+    "test": {
+      "type": "boolean"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "needs_review": {
+      "type": "boolean"
+    },
+    "review_reason": {
+      "type": "string"
+    },
+    "provider_amount_minor": {
+      "type": "integer"
+    },
+    "provider_currency": {
+      "type": "string"
     }
   },
   "additionalProperties": true

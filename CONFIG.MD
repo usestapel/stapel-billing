@@ -46,6 +46,26 @@ only for `1` / `true` / `yes` / `on`, and the default-on
 | LEGACY_IDEMPOTENCY_JSON_LOOKUP | env | keep answering the pre-0.11.0 spelling of the retry key (`metadata->>'idempotency_key'`, an unindexed scan of the wallet's whole transaction history) after the indexed `Transaction.idempotency_key` column misses. Turn it off ONLY after backfilling that column — before the backfill, every pre-0.11.0 key becomes a fresh charge. | no | true |
 | INTERNAL_ACCOUNT_POLICY | env | what happens when one of the deployment's OWN people uses the product: `charge` (billed like anybody else) or `meter_only` (the ledger row is still written, with its type, description and metadata, at `credits_delta = 0` and `metadata.waived_credits` = what it would have cost). `meter_only` keeps the charge path under test and internal usage countable without inventing a `CreditDebt` nobody intends to collect. Off by default: "staff" is not a synonym for "ours" in every deployment. An unrecognised spelling reads as `charge`. | no | charge |
 | INTERNAL_ACCOUNT_RESOLVER | env | seam: dotted path to `callable(user) -> bool` — who counts as internal. Never read from the environment: it decides who is served without being charged. A resolver that raises answers False (the account is charged). | no | stapel_billing.internal.staff_is_internal |
+| REFERENCE_TYPES | settings | seam (merge registry, never from the environment): `{reference_type: {quote_function \| quote_callable, allow_repeat_payments}}` — what a reference payment may pay for and how billing quotes it server-side. | no | {} |
+| REFERENCE_PROVIDERS | settings | seam (merge registry, never from the environment): `{name: dotted PaymentProvider}` over the built-in `mock` and `yookassa`. | no | {} |
+| MERCHANT_RESOLVER | settings | seam: dotted `callable(scope_key) -> Merchant \| mapping \| None` — whose account a scope's payments go to. Never read from the environment. | no | stapel_billing.merchants.settings_merchant_resolver |
+| MERCHANTS | settings | per-scope merchants for the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options}}`. Never read from the environment as a whole; each `secret_env` names a variable read per call — that variable is the merchant's API secret (vault): never stored in the database, never logged. | no | {} |
+| PAYMENT_SCOPE_PROVIDER | settings | seam: dotted path to a `PaymentScopeProvider` (`has_capability(request, scope_key, capability)`) — who sees a scope's payments and refunds them. Default: staff only. | no | stapel_billing.payments.StaffPaymentScopeProvider |
+| PAYMENTS_VIEW_CAPABILITY | env | capability asked for a scope's payment list and other people's payments. | no | billing.payments.view |
+| PAYMENTS_REFUND_CAPABILITY | env | capability asked for a refund. | no | billing.payments.refund |
+| PAYMENT_RETURN_URL | env | fallback return URL after the provider page. Empty → `FRONTEND_URL/billing/payments`. | no | (empty) |
+| PAYMENT_RETURN_URL_PREFIXES | settings | exact prefixes (an app deep link) a request-supplied return URL may start with, besides the redirect origin allowlist. | no | [] |
+| PAYMENT_POLL_FIRST_SECONDS | env | first provider check after creation; then doubling. | no | 60 |
+| PAYMENT_POLL_MAX_INTERVAL_SECONDS | env | ceiling of the polling backoff. | no | 1800 |
+| PAYMENT_POLL_GIVE_UP_SECONDS | env | stop polling an open payment this long after creation (logged as an error). | no | 259200 |
+| PAYMENT_POLL_BATCH | env | payments one poll run checks at most. | no | 100 |
+| PAYMENT_POLL_BUDGET_SECONDS | env | seconds one poll run may take before it stops (`truncated`). | no | 50 |
+| PAYMENT_REFRESH_MIN_SECONDS | env | how often a payer's `?refresh=true` may ask the provider. | no | 10 |
+| YOOKASSA_API_URL | settings | YooKassa API root. Never read from the environment. | no | https://api.yookassa.ru/v3 |
+| YOOKASSA_TIMEOUT_SECONDS | env | per-request timeout. | no | 15 |
+| YOOKASSA_CALLBACK_NETWORKS | settings | networks YooKassa callbacks may come from (the provider's published list). Never read from the environment. | no | the published list |
+| YOOKASSA_WAITING_FOR_CAPTURE | env | a payment held for capture: `capture` (take it when the amount matches) or `wait` (let the provider cancel it at its deadline). | no | capture |
+| YOOKASSA_RECEIPT_BUILDER | env | dotted `callable(request, merchant) -> dict \| None`: the fiscal receipt sent with a create, for shops that require one. | no | (empty) |
 
 ## Scheduling (not a settings key, but required configuration)
 
@@ -63,6 +83,11 @@ entry advertised. The grant is idempotent per (wallet, plan, period), so the
 worker is safe to run daily and safe to run by hand. System check
 `stapel_billing.W106` reports a beat-driven host whose default plan bundles
 credits with no worker scheduled to hand them over.
+
+Since 0.26.0 it also carries `poll_payments` (every minute): the safety net
+under provider callbacks for reference payments. System check
+`stapel_billing.W108` reports a beat-driven host with reference types and no
+entry for it.
 
 ### Host wiring for non-Stripe plans
 

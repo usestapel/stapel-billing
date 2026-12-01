@@ -293,3 +293,68 @@ def check_stripe_webhook_handlers(app_configs, **kwargs):
                 id="stapel_billing.E106",
             ))
     return errors
+
+
+@checks.register(checks.Tags.compatibility)
+def check_reference_payments(app_configs, **kwargs):
+    """E107/W107, W108, E109 — reference payments are configured coherently.
+
+    * E107 (W107 in the prototype posture stage): a merchant in ``MERCHANTS``
+      uses the mock provider — every payment for that scope is fake money.
+      Outside the prototype stage the mock refuses at runtime too; this
+      says so at deploy. A custom ``MERCHANT_RESOLVER`` cannot be
+      introspected: the runtime refusal is the only guard there.
+    * W108: reference types are declared and a beat-driven host has no
+      entry for ``poll_payments`` — a lost callback is then never found.
+    * E109: a reference type with no quote, or a merchant naming a provider
+      nobody registered.
+    """
+    from django.conf import settings
+
+    from .conf import billing_settings
+    from .payments import provider_names
+    from .tasks import POLL_PAYMENTS_TASK_NAME
+
+    findings = []
+    known = set(provider_names())
+    for scope, raw in (billing_settings.MERCHANTS or {}).items():
+        provider = str(getattr(raw, "provider", None) or (raw or {}).get("provider") or "")
+        if provider not in known:
+            findings.append(checks.Error(
+                f"STAPEL_BILLING['MERCHANTS'][{scope!r}] names provider {provider!r}, "
+                f"which is not registered ({', '.join(sorted(known))}).",
+                id="stapel_billing.E109",
+            ))
+        if provider == "mock":
+            from stapel_core.django.presets import stage_finding
+
+            finding = checks.Error(
+                f"STAPEL_BILLING['MERCHANTS'][{scope!r}] uses the mock payment "
+                "provider: payments for that scope move no money.",
+                hint="Configure a real provider for the scope; the mock is for "
+                     "a prototype posture only.",
+                id="stapel_billing.E107",
+            )
+            findings.append(stage_finding(finding, warning_id="stapel_billing.W107"))
+    types = billing_settings.REFERENCE_TYPES or {}
+    for name, spec in types.items():
+        if spec is None:
+            continue
+        if not (spec or {}).get("quote_function") and not (spec or {}).get("quote_callable"):
+            findings.append(checks.Error(
+                f"STAPEL_BILLING['REFERENCE_TYPES'][{name!r}] declares no "
+                "quote_function / quote_callable: nothing can price it.",
+                id="stapel_billing.E109",
+            ))
+    schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None)
+    if types and schedule:
+        scheduled = {(entry or {}).get("task") for entry in schedule.values()}
+        if POLL_PAYMENTS_TASK_NAME not in scheduled:
+            findings.append(checks.Warning(
+                f"CELERY_BEAT_SCHEDULE has no entry for {POLL_PAYMENTS_TASK_NAME}: "
+                "a payment whose provider callback is lost stays pending forever.",
+                hint="CELERY_BEAT_SCHEDULE = {**get_billing_beat_schedule(), ...}, "
+                     "or run stapel_billing.tasks.poll_payments every minute from cron.",
+                id="stapel_billing.W108",
+            ))
+    return findings

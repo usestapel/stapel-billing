@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stapel-billing"
-version = "0.25.2"
+version = "0.26.0"
 description = "Billing and payments Django app for the Stapel framework"
 readme = "README.md"
 license = { text = "MIT" }
@@ -49,11 +49,14 @@ Issues = "https://github.com/usestapel/stapel-billing/issues"
 
 [project.optional-dependencies]
 stripe = ["stripe>=8.0,<12"]
+# Reference payments through YooKassa: plain HTTP (requests, already a
+# stapel-core dependency) and pydantic for the untrusted provider answers.
+yookassa = ["requests>=2.31", "pydantic>=2.5"]
 # tasks.py imports celery lazily and works without it (the three workers are
 # plain callables a cron can drive), but get_billing_beat_schedule() builds
 # celery crontab entries — the extra is for hosts that want that factory.
 celery = ["celery>=5.3"]
-all = ["stapel-billing[stripe,celery]"]
+all = ["stapel-billing[stripe,celery,yookassa]"]
 
 [tool.setuptools]
 package-dir = {"stapel_billing" = "."}

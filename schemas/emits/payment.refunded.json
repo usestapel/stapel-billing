@@ -1,0 +1,150 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "payment.refunded",
+  "description": "A refund of (part of) a reference payment succeeded at the provider. refund_amount_minor is this refund; refunded_minor the payment's running total. The reference owner decides what a refund undoes.",
+  "type": "object",
+  "required": [
+    "payment_id",
+    "user_id",
+    "scope_key",
+    "status",
+    "amount_minor",
+    "amount_cents",
+    "currency",
+    "items",
+    "created_at",
+    "refund_id",
+    "refund_amount_minor",
+    "refunded_minor"
+  ],
+  "properties": {
+    "user_id": {
+      "type": "string"
+    },
+    "amount_cents": {
+      "type": "integer"
+    },
+    "currency": {
+      "type": "string"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "simulated": {
+      "type": "boolean"
+    },
+    "payment_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Reference payment (stapel_billing.models.Payment). Present iff this fact is about a reference payment; absent for credit-package and plan payments."
+    },
+    "scope_key": {
+      "type": "string",
+      "description": "Reference payment: the scope whose merchant received the money."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "created",
+        "pending",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "expired"
+      ],
+      "description": "Reference payment: the provider status after this transition."
+    },
+    "amount_minor": {
+      "type": "integer",
+      "description": "Reference payment: total in minor units (amount_cents carries the same number)."
+    },
+    "amount": {
+      "type": "string",
+      "description": "Reference payment: total as a decimal string."
+    },
+    "method": {
+      "type": "string"
+    },
+    "provider": {
+      "type": "string"
+    },
+    "provider_ref": {
+      "type": "string"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "reference_type",
+          "reference_key",
+          "amount_minor"
+        ],
+        "properties": {
+          "reference_type": {
+            "type": "string"
+          },
+          "reference_key": {
+            "type": "string"
+          },
+          "amount_minor": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "string",
+            "description": "amount_minor as a decimal string in the payment currency."
+          },
+          "description": {
+            "type": "string"
+          },
+          "facets": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "description": "Reference payment: every reference it pays for, at its quoted amount. The reference owner settles each item."
+    },
+    "reference_type": {
+      "type": "string",
+      "description": "Present when the payment pays for exactly one reference: that item's type (the single-reference shape other modules read)."
+    },
+    "reference_key": {
+      "type": "string",
+      "description": "Present with reference_type."
+    },
+    "test": {
+      "type": "boolean"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "needs_review": {
+      "type": "boolean"
+    },
+    "review_reason": {
+      "type": "string"
+    },
+    "provider_amount_minor": {
+      "type": "integer"
+    },
+    "provider_currency": {
+      "type": "string"
+    },
+    "refund_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "refund_amount_minor": {
+      "type": "integer"
+    },
+    "refunded_minor": {
+      "type": "integer"
+    }
+  },
+  "additionalProperties": true
+}

@@ -16,7 +16,8 @@ import time — tests and multi-tenant hosts change settings after import.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Optional, Tuple
 
 
 class ProviderNotConfiguredError(RuntimeError):
@@ -37,6 +38,102 @@ class NoProviderCustomerError(LookupError):
     dead page, which is what a customer pressing "Manage" used to get.
     Views translate it into ``409 error.409.no_billing_account``.
     """
+
+
+# ─── Reference payment types (since 0.26.0) ───────────────────────────
+# Credentials are never read by the provider for these calls: every call
+# receives the scope's ``Merchant`` (``merchants.py``), so one provider
+# instance serves many merchants.
+
+
+class ReferencePaymentsUnsupported(NotImplementedError):
+    """This provider cannot take reference payments."""
+
+
+class ProviderUnavailable(RuntimeError):
+    """The provider did not answer usefully: transport, 5xx, 429, credentials.
+
+    An infrastructure fact. It is never recorded as a payment status — the
+    payment stays where it was and the caller (or the polling job) asks
+    again with the same idempotence key.
+    """
+
+
+class ProviderRejected(RuntimeError):
+    """The provider answered and refused the request (a 4xx about the request)."""
+
+    def __init__(self, code: str, message: str = ""):
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class ProviderPaymentRequest:
+    """What billing asks a provider to create. Amounts in minor units."""
+
+    payment_id: str
+    idempotence_key: str
+    amount_minor: int
+    currency: str
+    method: str
+    description: str
+    return_url: str
+    confirmation: str = "redirect"
+    metadata: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProviderPayment:
+    """A provider's payment object, as MEASURED by a create or a fetch.
+
+    ``status`` is already mapped to billing's vocabulary
+    (``models.PaymentStatus``); ``provider_status`` is the raw word.
+    ``amount_minor`` / ``currency`` / ``account_id`` are what the provider
+    says it holds — the numbers a money decision is checked against.
+    """
+
+    provider_ref: str
+    status: str
+    provider_status: str
+    amount_minor: Optional[int]
+    currency: str
+    account_id: str = ""
+    payment_id: str = ""
+    confirmation: Mapping[str, Any] = field(default_factory=dict)
+    paid: bool = False
+    test: bool = False
+    reason: str = ""
+    expires_at: Optional[str] = None
+    succeeded_at: Optional[str] = None
+    refunded_minor: int = 0
+    #: The provider holds the money and waits for a capture (two-stage).
+    awaiting_capture: bool = False
+
+
+@dataclass(frozen=True)
+class ProviderRefund:
+    provider_ref: str
+    status: str  # models.RefundStatus vocabulary
+    provider_status: str
+    amount_minor: Optional[int]
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class CallbackVerdict:
+    """What a provider callback CLAIMS, after the provider's own checks.
+
+    ``accepted`` says the request passed the transport check (source IP,
+    signature — whatever the provider documents). It never carries a money
+    decision: the service re-fetches ``provider_ref`` and decides on that.
+    """
+
+    accepted: bool
+    provider_ref: str = ""
+    event_type: str = ""
+    payment_id: str = ""
+    reason: str = ""
 
 
 class PaymentProvider(ABC):
@@ -116,3 +213,42 @@ class PaymentProvider(ABC):
         Raises ``ValueError`` on an invalid signature or unconfigured
         provider.
         """
+
+    # ─── Reference payments (since 0.26.0) ───────────────────────────
+    # Not abstract: a provider that only sells credit packages keeps
+    # working, and asking it for a reference payment raises
+    # ReferencePaymentsUnsupported.
+
+    def _reference_unsupported(self, what: str):
+        raise ReferencePaymentsUnsupported(
+            f"{type(self).__name__} does not implement {what}: it cannot take "
+            "reference payments."
+        )
+
+    def create_payment(self, *, merchant, request: "ProviderPaymentRequest") -> "ProviderPayment":
+        """Create the payment at the provider. Must be idempotent on
+        ``request.idempotence_key``: a retry returns the SAME object."""
+        self._reference_unsupported("create_payment")
+
+    def fetch_payment(self, *, merchant, provider_ref: str) -> "ProviderPayment":
+        """Re-read one payment object — the only source a money decision uses."""
+        self._reference_unsupported("fetch_payment")
+
+    def capture_payment(self, *, merchant, provider_ref: str, amount_minor: int,
+                        currency: str, idempotence_key: str) -> "ProviderPayment":
+        """Capture a payment the provider holds (two-stage); see
+        ``ProviderPayment.awaiting_capture``."""
+        self._reference_unsupported("capture_payment")
+
+    def refund_payment(self, *, merchant, provider_ref: str, amount_minor: int,
+                       currency: str, idempotence_key: str) -> "ProviderRefund":
+        """Refund (part of) a succeeded payment; idempotent on the key."""
+        self._reference_unsupported("refund_payment")
+
+    def verify_callback(self, *, body: bytes, headers: Mapping[str, str],
+                        source_ip: Optional[str]) -> "CallbackVerdict":
+        """Transport-level check of a callback and what it claims to be about.
+
+        Never a money decision: the service re-fetches the object named here
+        with ``fetch_payment`` and decides on what the provider answers."""
+        self._reference_unsupported("verify_callback")

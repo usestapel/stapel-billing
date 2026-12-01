@@ -993,3 +993,268 @@ class CompPeriod(models.Model):
         return (
             self.revoked_at is None and self.starts_at <= now < self.ends_at
         )
+
+
+# =====================================================================
+# Reference payments (since 0.26.0)
+# =====================================================================
+#
+# One payment pays for N host-owned references ("pay all of these"). The
+# references belong to the host — billing never learns what they are; it
+# asks the host to QUOTE each one (REFERENCE_TYPES) and keeps what it was
+# told. See payments.py for the state machine and MODULE.md for the seams.
+
+
+class PaymentStatus(models.TextChoices):
+    CREATED = "created", "Created"
+    PENDING = "pending", "Pending"
+    SUCCEEDED = "succeeded", "Succeeded"
+    FAILED = "failed", "Failed"
+    CANCELLED = "cancelled", "Cancelled"
+    EXPIRED = "expired", "Expired"
+
+
+class SettlementStatus(models.TextChoices):
+    """What the reference owner did with the money — separate from the bank."""
+
+    PENDING = "pending", "Pending"
+    SETTLED = "settled", "Settled"
+    NEEDS_REVIEW = "needs_review", "Needs review"
+
+
+class Payment(models.Model):
+    """One payment at a provider, paying for one or more references.
+
+    ``status`` is the provider's verdict as measured (fetched), never the
+    client's word. ``needs_review`` is billing's own flag for a provider
+    answer that contradicts what was already recorded (late success, amount
+    mismatch, success then cancellation); the contradiction is kept, never
+    applied silently and never dropped. ``settlement_status`` is the
+    reference owner's answer, written back through
+    ``payments.record_settlement``.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    #: The paying account, as a string (the one type every caller compares in).
+    #: Erasure replaces it with the subject's pseudonym (``gdpr.pseudonymize``).
+    payer_id = models.CharField(max_length=64, db_index=True)
+    #: The host's scope the references belong to (one merchant per scope).
+    scope_key = models.CharField(max_length=255, db_index=True)
+    provider = models.CharField(max_length=32)
+    #: The merchant's public account id at the provider (never the secret).
+    merchant_account_id = ProviderStringField(blank=True, default="")
+    provider_ref = ProviderStringField(blank=True, default="", db_index=True)
+    provider_status = ProviderStringField(blank=True, default="")
+    method = models.CharField(max_length=32)
+    currency = models.CharField(max_length=3)
+    amount_minor = models.BigIntegerField()
+    #: What the provider reported it took, in minor units; NULL = not measured.
+    provider_amount_minor = models.BigIntegerField(null=True, blank=True)
+    provider_currency = models.CharField(max_length=3, blank=True, default="")
+    refunded_minor = models.BigIntegerField(default=0)
+    status = models.CharField(
+        max_length=16, choices=PaymentStatus.choices, default=PaymentStatus.CREATED
+    )
+    status_reason = models.CharField(max_length=64, blank=True, default="")
+    settlement_status = models.CharField(
+        max_length=16, choices=SettlementStatus.choices, default=SettlementStatus.PENDING
+    )
+    settlement_reason = models.CharField(max_length=255, blank=True, default="")
+    needs_review = models.BooleanField(default=False)
+    review_reason = models.CharField(max_length=64, blank=True, default="")
+    idempotency_key = ProviderStringField()
+    #: Hash of what the key was first used for; a reuse for something else is refused.
+    request_fingerprint = models.CharField(max_length=64)
+    return_url = models.CharField(max_length=2048, blank=True, default="")
+    description = models.CharField(max_length=255, blank=True, default="")
+    #: What the payer opens: ``{"type": "redirect"|"qr", "url": ..., "qr_payload": ...}``.
+    confirmation = models.JSONField(default=dict, blank=True)
+    test = models.BooleanField(default=False)
+    simulated = models.BooleanField(default=False)
+    #: The last provider call that did not answer (transport/5xx/credentials).
+    #: An infrastructure fact, never a payment status.
+    last_error = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    succeeded_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    provider_expires_at = models.DateTimeField(null=True, blank=True)
+    last_checked_at = models.DateTimeField(null=True, blank=True)
+    next_check_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    check_attempts = models.IntegerField(default=0)
+
+    class Meta:
+        db_table = "billing_payment"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["payer_id", "idempotency_key"],
+                name="billing_payment_unique_payer_key",
+            ),
+            models.UniqueConstraint(
+                fields=["provider", "provider_ref"],
+                condition=~models.Q(provider_ref=""),
+                name="billing_payment_unique_provider_ref",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["scope_key", "-created_at"]),
+            models.Index(fields=["status", "next_check_at"]),
+        ]
+
+    def __str__(self):
+        return f"Payment({self.id}: {self.status} {self.amount_minor} {self.currency})"
+
+
+class PaymentItem(models.Model):
+    """One host reference a payment pays for, at the amount quoted for it."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name="items")
+    position = models.PositiveIntegerField(default=0)
+    reference_type = models.CharField(max_length=64)
+    reference_key = models.CharField(max_length=255)
+    amount_minor = models.BigIntegerField()
+    description = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        db_table = "billing_payment_item"
+        ordering = ["position"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["payment", "reference_type", "reference_key"],
+                name="billing_payment_item_unique_reference",
+            ),
+        ]
+        indexes = [models.Index(fields=["reference_type", "reference_key"])]
+
+
+class PaymentItemFacet(models.Model):
+    """A filterable label the quote attached to an item (``plot`` = ``12``).
+
+    The host's vocabulary, stored as rows so a cabinet can filter payments
+    by it without billing knowing what a plot or a charge is.
+    """
+
+    item = models.ForeignKey(PaymentItem, on_delete=models.CASCADE, related_name="facets")
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name="facets")
+    key = models.CharField(max_length=64)
+    value = models.CharField(max_length=255)
+
+    class Meta:
+        db_table = "billing_payment_item_facet"
+        indexes = [models.Index(fields=["key", "value"])]
+
+
+class PaymentStatusChange(models.Model):
+    """Every status the provider reported, applied or not, and why.
+
+    ``applied = False`` rows are the record of what was refused: a stale
+    ``pending`` after a success, or a contradiction that raised the review
+    flag instead of moving the status.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name="status_changes")
+    from_status = models.CharField(max_length=16)
+    to_status = models.CharField(max_length=16)
+    applied = models.BooleanField()
+    reason = models.CharField(max_length=64, blank=True, default="")
+    source = models.CharField(max_length=16)
+    provider_status = ProviderStringField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "billing_payment_status_change"
+        ordering = ["id"]
+
+
+class RefundStatus(models.TextChoices):
+    PENDING = "pending", "Pending"
+    SUCCEEDED = "succeeded", "Succeeded"
+    FAILED = "failed", "Failed"
+
+
+class PaymentRefund(models.Model):
+    """A refund request — the checkpoint written BEFORE the provider is asked."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    payment = models.ForeignKey(Payment, on_delete=models.PROTECT, related_name="refunds")
+    amount_minor = models.BigIntegerField()
+    idempotency_key = ProviderStringField()
+    provider_ref = ProviderStringField(blank=True, default="")
+    provider_status = ProviderStringField(blank=True, default="")
+    status = models.CharField(
+        max_length=16, choices=RefundStatus.choices, default=RefundStatus.PENDING
+    )
+    reason = models.CharField(max_length=255, blank=True, default="")
+    requested_by = models.CharField(max_length=64, blank=True, default="")
+    last_error = models.CharField(max_length=255, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "billing_payment_refund"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["payment", "idempotency_key"],
+                name="billing_payment_refund_unique_key",
+            ),
+        ]
+
+
+@access.ops
+class PaymentProviderEvent(models.Model):
+    """Journal of every provider callback and provider read about a payment.
+
+    Deliberately without the provider's payload: a callback body is
+    untrusted and may carry card or payer details, and nothing here needs
+    it — the money decision is made on the object re-fetched from the
+    provider, whose relevant numbers are copied to the payment row. No
+    secret ever reaches this table.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    provider = models.CharField(max_length=32)
+    payment = models.ForeignKey(
+        Payment, null=True, blank=True, on_delete=models.SET_NULL, related_name="provider_events"
+    )
+    provider_ref = ProviderStringField(blank=True, default="")
+    #: The provider's event name for a callback (``payment.succeeded``), or
+    #: the read that produced the row (``fetch``, ``create``, ``capture``).
+    event_type = ProviderStringField(blank=True, default="")
+    source = models.CharField(max_length=16)
+    source_ip = models.GenericIPAddressField(null=True, blank=True)
+    verified = models.BooleanField(default=False)
+    #: accepted | rejected | unmatched | duplicate | applied | ignored | error
+    outcome = models.CharField(max_length=16)
+    reason = models.CharField(max_length=255, blank=True, default="")
+    provider_status = ProviderStringField(blank=True, default="")
+    received_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = "billing_payment_provider_event"
+        indexes = [models.Index(fields=["provider", "provider_ref"])]
+
+
+@access.ops
+class MockProviderObject(models.Model):
+    """The mock provider's side of a payment (prototype posture only).
+
+    What a real provider keeps on its servers, kept here so the mock can be
+    driven from a tester's page and from tests, and re-fetched like the
+    real thing.
+    """
+
+    provider_ref = models.CharField(max_length=64, primary_key=True)
+    payment_id = models.UUIDField(db_index=True)
+    account_id = models.CharField(max_length=255, blank=True, default="")
+    status = models.CharField(max_length=32, default="pending")
+    amount_minor = models.BigIntegerField()
+    currency = models.CharField(max_length=3)
+    refunded_minor = models.BigIntegerField(default=0)
+    reason = models.CharField(max_length=64, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "billing_mock_provider_object"

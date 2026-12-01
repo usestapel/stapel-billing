@@ -1,19 +1,18 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "payment.completed",
-  "description": "A payment transaction completed successfully.",
+  "description": "A payment completed successfully. Two shapes share the name: a credit-package or plan payment (transaction_id) and, since 0.26.0, a reference payment (payment_id + items) whose provider status is succeeded and whose measured amount, currency and recipient match. A reference payment whose success contradicts the record is announced as payment.needs_review instead, never here.",
   "type": "object",
   "required": [
     "user_id",
     "amount_cents",
     "currency",
-    "transaction_id",
     "created_at"
   ],
   "properties": {
     "user_id": {
       "type": "string",
-      "format": "uuid"
+      "description": "The payer. A UUID for credit payments; the payer id as the host's auth stores it for a reference payment."
     },
     "amount_cents": {
       "type": "integer"
@@ -23,7 +22,8 @@
     },
     "transaction_id": {
       "type": "string",
-      "format": "uuid"
+      "format": "uuid",
+      "description": "The credit ledger row this payment granted. Present for credit-package and plan payments; absent for a reference payment (payment_id), which grants no credits."
     },
     "created_at": {
       "type": "string",
@@ -52,6 +52,107 @@
     "simulated": {
       "type": "boolean",
       "description": "TRUE when this payment was SIMULATED by a staff member rather than taken from a card \u2014 the staff mock-payment path (services.simulate_checkout_completed). Absent or false means real money. Any consumer that counts revenue, reports a conversion to an advertising platform, or writes to a customer about money they spent MUST exclude it: the account is a real person's, so an id-shaped test cannot be used to tell the two apart."
+    },
+    "payment_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Reference payment (stapel_billing.models.Payment). Present iff this fact is about a reference payment; absent for credit-package and plan payments."
+    },
+    "scope_key": {
+      "type": "string",
+      "description": "Reference payment: the scope whose merchant received the money."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "created",
+        "pending",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "expired"
+      ],
+      "description": "Reference payment: the provider status after this transition."
+    },
+    "amount_minor": {
+      "type": "integer",
+      "description": "Reference payment: total in minor units (amount_cents carries the same number)."
+    },
+    "amount": {
+      "type": "string",
+      "description": "Reference payment: total as a decimal string."
+    },
+    "method": {
+      "type": "string"
+    },
+    "provider": {
+      "type": "string"
+    },
+    "provider_ref": {
+      "type": "string"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "reference_type",
+          "reference_key",
+          "amount_minor"
+        ],
+        "properties": {
+          "reference_type": {
+            "type": "string"
+          },
+          "reference_key": {
+            "type": "string"
+          },
+          "amount_minor": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "string",
+            "description": "amount_minor as a decimal string in the payment currency."
+          },
+          "description": {
+            "type": "string"
+          },
+          "facets": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      },
+      "description": "Reference payment: every reference it pays for, at its quoted amount. The reference owner settles each item."
+    },
+    "reference_type": {
+      "type": "string",
+      "description": "Present when the payment pays for exactly one reference: that item's type (the single-reference shape other modules read)."
+    },
+    "reference_key": {
+      "type": "string",
+      "description": "Present with reference_type."
+    },
+    "test": {
+      "type": "boolean"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "needs_review": {
+      "type": "boolean"
+    },
+    "review_reason": {
+      "type": "string"
+    },
+    "provider_amount_minor": {
+      "type": "integer"
+    },
+    "provider_currency": {
+      "type": "string"
     }
   },
   "additionalProperties": true

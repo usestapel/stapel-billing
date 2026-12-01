@@ -479,6 +479,10 @@
       "instead_of": [
         "stapel_billing.models.CompPeriod.objects.filter"
       ]
+    },
+    "poll_payments": {
+      "kind": "gate_function",
+      "intent": "Every-minute safety net under provider callbacks for reference payments: re-fetches open payments whose backoff is due (a lost callback is found here) and resumes a create whose answer was lost, with its idempotence key. Wire it via get_billing_beat_schedule; without it a payment whose callback never arrived stays pending."
     }
   }
 }

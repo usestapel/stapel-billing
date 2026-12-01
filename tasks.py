@@ -27,6 +27,7 @@ EXPIRE_LOTS_TASK_NAME = "stapel_billing.tasks.expire_credit_lots"
 EXPIRE_HOLDS_TASK_NAME = "stapel_billing.tasks.expire_holds"
 RECONCILE_TASK_NAME = "stapel_billing.tasks.reconcile_wallets"
 GRANT_PLAN_BUNDLES_TASK_NAME = "stapel_billing.tasks.grant_plan_bundles"
+POLL_PAYMENTS_TASK_NAME = "stapel_billing.tasks.poll_payments"
 
 
 def expire_credit_lots() -> int:
@@ -213,7 +214,27 @@ def get_billing_beat_schedule() -> dict:
             "task": GRANT_PLAN_BUNDLES_TASK_NAME,
             "schedule": crontab(hour=5, minute=10),  # daily at 05:10 UTC
         },
+        # Every minute: only payments whose own backoff says "due" are read,
+        # so an idle deployment costs one indexed query per minute.
+        "billing-poll-payments": {
+            "task": POLL_PAYMENTS_TASK_NAME,
+            "schedule": crontab(),
+        },
     }
+
+
+def poll_payments() -> dict:
+    """Re-measure open reference payments whose next check is due.
+
+    The safety net under provider callbacks: a callback that never arrived
+    (outage, wrong URL, the provider's retry window closed) is found here by
+    re-fetching the payment, and a create whose answer was lost is resumed
+    with its idempotence key. Bounded per run (``PAYMENT_POLL_BATCH``,
+    ``PAYMENT_POLL_BUDGET_SECONDS``); returns the run report.
+    """
+    from .payments import poll_payments as _poll
+
+    return _poll()
 
 
 try:  # pragma: no cover — exercised by whichever profile the host installs
@@ -227,16 +248,19 @@ else:
     grant_plan_bundles = shared_task(name=GRANT_PLAN_BUNDLES_TASK_NAME)(
         grant_plan_bundles
     )
+    poll_payments = shared_task(name=POLL_PAYMENTS_TASK_NAME)(poll_payments)
 
 
 __all__ = [
     "EXPIRE_HOLDS_TASK_NAME",
     "EXPIRE_LOTS_TASK_NAME",
     "GRANT_PLAN_BUNDLES_TASK_NAME",
+    "POLL_PAYMENTS_TASK_NAME",
     "RECONCILE_TASK_NAME",
     "expire_credit_lots",
     "expire_holds",
     "get_billing_beat_schedule",
     "grant_plan_bundles",
+    "poll_payments",
     "reconcile_wallets",
 ]

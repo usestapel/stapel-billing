@@ -1,4 +1,24 @@
 {
+  "error.400.idempotency_key_invalid": {
+    "hash": "15b9db4dfe99c75b",
+    "text": "Se requiere una clave de idempotencia de hasta 255 caracteres."
+  },
+  "error.400.mock_outcome_invalid": {
+    "hash": "1502a3337e457ff7",
+    "text": "Resultado de pago simulado desconocido."
+  },
+  "error.400.payment_items_invalid": {
+    "hash": "9f9fb2c6f9cf4956",
+    "text": "El pago debe incluir entre 1 y 50 conceptos distintos."
+  },
+  "error.400.payment_items_mixed": {
+    "hash": "4a2e8ec1c22fd26c",
+    "text": "Estos conceptos pertenecen a destinatarios o monedas distintos y no pueden pagarse juntos."
+  },
+  "error.400.payment_method_unavailable": {
+    "hash": "c8db345b2b833a18",
+    "text": "Este método de pago no está disponible para este destinatario."
+  },
   "error.400.redirect_url_not_allowed": {
     "hash": "df93ae22f5f1a64e",
     "text": "El origen de esta URL de redirección no está en la lista de permitidos de esta instalación."
@@ -7,12 +27,64 @@
     "hash": "14933e9b44ea7152",
     "text": "No se ha proporcionado la URL de redirección y no hay ninguna alternativa configurada."
   },
+  "error.400.reference_type_unknown": {
+    "hash": "d07dc62370b03f09",
+    "text": "Este tipo de concepto no se puede pagar aquí."
+  },
+  "error.400.settlement_status_invalid": {
+    "hash": "2375d9e34f1ff809",
+    "text": "Estado de liquidación desconocido."
+  },
   "error.403.network_blocked": {
     "hash": "73418e2ec86c7544",
     "text": "No se permiten solicitudes desde esta red."
   },
+  "error.403.payments_forbidden": {
+    "hash": "4fdd9df72de57082",
+    "text": "No puede ver ni gestionar estos pagos."
+  },
   "error.403.verification_enrollment_required": {
     "hash": "726adb4e63e9ae80",
     "text": "Es necesario registrar un factor de verificación."
+  },
+  "error.404.payment_not_found": {
+    "hash": "845fdd1e4800f3e6",
+    "text": "Pago no encontrado."
+  },
+  "error.409.idempotency_key_reused": {
+    "hash": "14756e6a68e2b964",
+    "text": "Esta clave de idempotencia ya se usó para otra solicitud."
+  },
+  "error.409.payment_amount_changed": {
+    "hash": "b365936e7b05abc7",
+    "text": "El importe a pagar ha cambiado; confirme el nuevo importe."
+  },
+  "error.409.payment_not_refundable": {
+    "hash": "561a87515a44aef4",
+    "text": "Solo se puede reembolsar un pago completado."
+  },
+  "error.409.payment_not_submitted": {
+    "hash": "d4c1846d0d34032f",
+    "text": "El pago aún no ha llegado al proveedor."
+  },
+  "error.409.payments_unavailable": {
+    "hash": "c50e735b69caa6a0",
+    "text": "El pago en línea no está disponible para este destinatario."
+  },
+  "error.409.reference_not_payable": {
+    "hash": "7dcbd2d2df1108b7",
+    "text": "Uno o más conceptos no se pueden pagar en este momento."
+  },
+  "error.409.refund_amount_invalid": {
+    "hash": "6ab782c803e9797d",
+    "text": "El importe del reembolso supera lo que aún se puede reembolsar."
+  },
+  "error.502.payment_provider_unavailable": {
+    "hash": "e92ad667b7f2175c",
+    "text": "El proveedor de pagos no respondió; reintente con la misma clave de idempotencia."
+  },
+  "error.503.quote_unavailable": {
+    "hash": "276b92640dd8a2df",
+    "text": "No se pudo determinar el importe a pagar en este momento."
   }
 }

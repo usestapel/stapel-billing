@@ -22,6 +22,7 @@ registries). Everything below is verifiable against the code in this repo.
 | Workers (`tasks.py`) | `expire_credit_lots` (hourly), `expire_holds` (hourly), `reconcile_wallets` (daily), `grant_plan_bundles` (daily, since 0.11.0); `get_billing_beat_schedule()` — the host composes the beat schedule explicitly. Plain callables first, Celery tasks second (cron works too). System checks `stapel_billing.W105` (expiry/holds/reconcile unscheduled) and `W106` (the default plan bundles credits with no grant worker) |
 | Providers (`providers/`) | `PaymentProvider` ABC (`providers/base.py`), `StripeProvider` default implementation (`providers/stripe.py`, lazy credentials; refuses with `ProviderNotConfiguredError` when unconfigured, dev placeholder URLs only under `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER`) |
 | GDPR (`gdpr.py`, `apps.py`) | `BillingGDPRProvider` (section `"billing"`), registered with `stapel_core.gdpr.gdpr_registry` in `AppConfig.ready()`; export + delete (Stripe IDs cleared, wallet anonymised, ledger retained) |
+| Reference payments (`payments.py`, since 0.26.0) | `Payment` + `PaymentItem` (+ `PaymentItemFacet`, `PaymentStatusChange`, `PaymentRefund`, journal `PaymentProviderEvent`): one provider payment for N host-owned references, quoted server-side, per-scope merchant, state machine on measured provider objects, `needs_review` for contradictions. Providers `mock` (prototype posture) and `yookassa` (extra `[yookassa]`). See **Reference payments** below |
 | Public API (`__init__.py`, PEP 562 lazy) | the service primitives (`credit`, `debit`, `can_afford`, `hold`, `capture`, `release`, `grant_plan_bundle`, `claw_back_grant`, `get_provider`), their result types (`DebitResult`, `Affordability`, `ClawbackResult`), the exceptions (`InsufficientCreditsError`, `HoldNotFoundError`, `HoldStateError`, `HoldKeyResolvedError`), the comm Function names (`CHECK_ENTITLEMENT`, `DEBIT`, `CAN_AFFORD`, `HOLD`, `CAPTURE`, `RELEASE`), `check_entitlement`, `billing_settings`, `PaymentProvider`, `get_stripe_handler` / `stripe_handlers` |
 
 Money is always in **minor units** (`price_cents`, `amount_cents` — integers); wallet
@@ -234,6 +235,153 @@ that the sweep has not reached yet still count in the cache, and a debit would
 refuse them. Nothing is locked, so two callers can both be told yes — the
 caller that needs the answer to *stay* true takes a hold.
 
+## Reference payments (since 0.26.0)
+
+Pay for **N host-owned references in one payment** (an "all of these" button).
+Billing never learns what a reference is: it knows `(reference_type,
+reference_key)`, asks the host to quote it, keeps what it was told, measures
+the provider, and announces the result. The reference owner settles.
+
+```
+POST payments {items, method, idempotency_key, return_url?, expected_amount_minor?, confirmation?}
+  → quote every item (REFERENCE_TYPES[type].quote_function | quote_callable)
+  → one scope, one currency, merchant = MERCHANT_RESOLVER(scope_key)
+  → Payment(created) + items written            ← checkpoint
+  → provider.create_payment(Idempotence-Key = payment id)
+  → apply_snapshot → pending + confirmation {redirect url | qr payload}
+callback  → provider.verify_callback (transport) → fetch_payment → apply_snapshot
+poll job  → fetch_payment (or resume the create) → apply_snapshot
+```
+
+### Seams
+
+| Key | Default | Contract |
+|---|---|---|
+| `REFERENCE_TYPES` | `{}` | MERGE `{type: {"quote_function": "<comm fn>" \| "quote_callable": "<dotted>", "allow_repeat_payments": bool}}`. The quote receives `{reference_type, reference_key, payer_id}` and answers `{payable, amount_minor:int, currency, scope_key, description, facets:{k:v}, reason}`. Access is the host's: a reference the payer may not pay answers `payable: false, reason: "forbidden"`. A payable answer without an integer amount, a currency or a scope is "unmeasured" → 503, nothing created. |
+| `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options)`; `secret` is `repr=False`, never persisted, never logged. `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`). |
+| `MERCHANTS` | `{}` | For the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options}}`; `secret_env` names an env var read per call. |
+| `REFERENCE_PROVIDERS` | `{}` | MERGE `{name: dotted PaymentProvider}` over `mock`, `yookassa`. |
+| `PAYMENT_SCOPE_PROVIDER` | `stapel_billing.payments.StaffPaymentScopeProvider` | `has_capability(request, scope_key, capability) -> bool` (no_env). Default: staff only (fail-closed). A host answers from its membership/roles. |
+| `PAYMENTS_VIEW_CAPABILITY` / `PAYMENTS_REFUND_CAPABILITY` | `billing.payments.view` / `billing.payments.refund` | Asked of the scope provider for `payments/scope`, other people's `payments/{id}`, and refunds. |
+| `PAYMENT_RETURN_URL`, `PAYMENT_RETURN_URL_PREFIXES` | `""`, `[]` | Fallback return URL; exact prefixes (app deep links) accepted besides the redirect origin allowlist. |
+| `PAYMENT_POLL_*`, `PAYMENT_REFRESH_MIN_SECONDS` | 60 s first, ×2 up to 1800 s, give up after 3 days; 100 per run / 50 s; 10 s | Polling backoff and bounds; how often a payer's `?refresh=true` may ask the provider. |
+| `YOOKASSA_API_URL`, `YOOKASSA_TIMEOUT_SECONDS`, `YOOKASSA_CALLBACK_NETWORKS` | `https://api.yookassa.ru/v3`, 15, the provider's published list | Transport; callback source networks (no_env). |
+| `YOOKASSA_WAITING_FOR_CAPTURE` | `"capture"` | A payment held for capture although created with `capture: true`: `capture` takes it (the payer already paid; amount must match, else `held_amount_mismatch`), `wait` leaves it to the provider's deadline. |
+| `YOOKASSA_RECEIPT_BUILDER` | `""` | `callable(ProviderPaymentRequest, Merchant) -> dict \| None` — the fiscal `receipt` object for merchants whose account requires one. |
+
+`merchant.options` for YooKassa: `method_types` (override `sbp→sbp`,
+`card→bank_card`, `sberpay→sberbank`), `confirmation` (`{method: "redirect" |
+"qr"}`). For the mock: `checkout_base_url` (prefix of the tester page URL).
+
+Services (`payments.py`): `create_payment(...) -> (Payment, created)`,
+`quote_items(items, payer_id) -> QuoteSet`, `apply_snapshot(payment_id,
+ProviderPayment, source=)`, `refresh_payment(payment)`,
+`handle_callback(provider, body=, headers=, source_ip=) -> (http_status,
+outcome)`, `poll_payments()`, `refund_payment(payment_id, idempotency_key=,
+amount_minor=)`, `record_settlement(payment_id, status, reason)`,
+`filter_payments(qs, ...)`, `drive_mock(payment, outcome)`.
+
+### Provider interface additions (`providers/base.py`)
+
+Non-abstract on `PaymentProvider` (Stripe keeps working; calling them on a
+provider without them raises `ReferencePaymentsUnsupported`). Every call gets
+the scope's `Merchant` — credentials travel per call, so one provider instance
+serves many merchants.
+
+| Method | Contract |
+|---|---|
+| `create_payment(*, merchant, request: ProviderPaymentRequest) -> ProviderPayment` | Idempotent on `request.idempotence_key`. |
+| `fetch_payment(*, merchant, provider_ref) -> ProviderPayment` | The only answer a money decision is made on. |
+| `capture_payment(*, merchant, provider_ref, amount_minor, currency, idempotence_key)` | For `ProviderPayment.awaiting_capture`. |
+| `refund_payment(*, merchant, provider_ref, amount_minor, currency, idempotence_key) -> ProviderRefund` | Idempotent on the key (the refund row id). |
+| `verify_callback(*, body, headers, source_ip) -> CallbackVerdict` | Transport check + which object; never a money decision. |
+
+Raise `ProviderUnavailable` for anything that is not the provider's answer
+(transport, 5xx, 429, credentials, unreadable body) — the payment keeps its
+status; `ProviderRejected` for the provider's refusal of the request (the
+payment fails with `provider_rejected:<code>`).
+
+### State machine
+
+`created → pending → succeeded | failed | cancelled | expired`
+(`payments.ALLOWED_TRANSITIONS`). Every reported status is recorded in
+`PaymentStatusChange`, applied or not. An open status after a terminal one is
+reordering (`stale`, ignored). Contradictions raise `needs_review` once, with
+`review_reason`, and emit `payment.needs_review` (never `payment.completed`):
+
+| Reported | On | Result |
+|---|---|---|
+| succeeded, measured amount/currency/merchant differ (or amount not measured) | open | `succeeded` + `amount_mismatch` / `currency_mismatch` / `recipient_mismatch` |
+| succeeded, another succeeded payment already paid one of the references | open | `succeeded` + `repeat_reference_payment` (opt out per type: `allow_repeat_payments`) |
+| succeeded | failed / cancelled / expired | `succeeded` (the money is real) + `late_success` |
+| failed / cancelled / expired | succeeded | stays `succeeded` + `status_after_success` |
+| held for capture at another amount | open | stays `pending`, not captured, `held_amount_mismatch` |
+
+### Events
+
+All carry `payment_id, user_id (payer), scope_key, status, amount_minor,
+amount_cents, amount (decimal string), currency, method, provider,
+provider_ref, items[{reference_type, reference_key, amount_minor, amount,
+description, facets}], created_at, test, simulated` (+ `reference_type` /
+`reference_key` when there is exactly one item).
+
+| Event | When | Extra |
+|---|---|---|
+| `payment.completed` | → `succeeded` with everything matching | — |
+| `payment.failed` | → `failed` / `cancelled` / `expired` | `reason` (provider's word) |
+| `payment.needs_review` | the review flag is first raised | `review_reason`, `provider_amount_minor`, `provider_currency` |
+| `payment.refunded` | a refund succeeded at the provider | `refund_id`, `refund_amount_minor`, `refunded_minor` |
+
+The reference owner settles on `payment.completed` and records the outcome
+with `record_settlement(payment_id, "settled" | "needs_review", reason)`; on
+`payment.needs_review` it records `needs_review`. Billing's own receipt
+subscribers skip facts that carry `payment_id`.
+
+### HTTP
+
+| Route | Who | What |
+|---|---|---|
+| `GET payments/options?scope_key=` | signed in | `{available, reason, methods, recipient_name, currency, test}` |
+| `POST payments/quote` | signed in | server total + per-item verdicts, availability, methods |
+| `POST payments` | signed in | create/resume; 201 new, 200 same key; 409 `payment_amount_changed` / `reference_not_payable` / `payments_unavailable` / `idempotency_key_reused`; 502 provider did not answer (retry with the same key); 503 quote unavailable |
+| `GET payments` | signed in | own payments; filters below |
+| `GET payments/{id}[?refresh=true]` | payer or view capability | detail; `refresh` measures the provider first (throttled) |
+| `GET payments/scope?scope_key=` | view capability | filters `status`, `method`, `settlement_status`, `created_from`, `created_to`, `min_amount_minor`, `max_amount_minor`, `payer_id`, `reference_type`, `reference_key`, `facet=key:value` (repeatable), `needs_review`; `ordering` (`created_at`, `amount_minor`, `status`, `succeeded_at`, `-` for desc); `limit`/`offset` |
+| `POST payments/{id}/refund` | refund capability | `{idempotency_key, amount_minor?, reason?}` |
+| `POST payments/callbacks/{provider}` | the provider | 200 processed, 403 not from the provider, 503 measure later |
+| `POST payments/{id}/mock`, `GET/POST payments/mock/{provider_ref}` | payer/staff; bearer link | prototype stage only, 404 otherwise |
+
+### Checks and jobs
+
+`E107`/`W107` a `MERCHANTS` entry on the mock outside / inside the prototype
+stage; `E109` a merchant naming an unregistered provider or a reference type
+without a quote; `W108` reference types declared and a beat host without
+`poll_payments`. `tasks.poll_payments` runs every minute from
+`get_billing_beat_schedule()`; each payment carries its own `next_check_at`
+(backoff), one run is bounded and logs `handling N, budget S` and its report.
+
+### Unverified against the live provider
+
+The YooKassa adapter is built from the provider's published OpenAPI reference
+and guides and tested against a fake that replays them (`tests/yookassa_fake.py`);
+nothing has run against a test shop yet. Until one does, these are claims:
+
+1. Basic auth with a real shop id / secret and the live response shapes.
+2. SberPay (`sberbank`) and card with `confirmation.type = redirect`; SBP with
+   `qr` (the SBP guide documents only `redirect` for self-integration).
+3. Whether the shop requires a fiscal `receipt` — if it does, a create without
+   `YOOKASSA_RECEIPT_BUILDER` is refused (400) and the payment fails.
+4. The callback source address as this deployment sees it: behind a proxy,
+   `STAPEL_SECURITY["TRUSTED_PROXY_HEADER"]` must name the header the edge
+   overwrites, or every callback answers 403 (polling still settles payments).
+5. Callback delivery and redelivery cadence, and `refund.succeeded`.
+6. `waiting_for_capture` with `capture: true`, and the capture answer.
+7. Cancellation reasons and timing (`expired_on_confirmation`, SBP 1 hour).
+8. Refund answers (`pending` vs `succeeded`; a pending refund is not polled).
+9. Reusing an idempotence key with a different body (undocumented); HTTP 202.
+10. `recipient.account_id` equal to the shop id string; `test: true` in test mode.
+
+
 ## Extension points (fork-free)
 
 ### Settings — `STAPEL_BILLING` namespace (`conf.py`)
@@ -312,7 +460,7 @@ import — see `StripeProvider.api_key` / `.webhook_secret` properties for the p
 None. This module defines no swappable models of its own; it binds to the host user
 model via `settings.AUTH_USER_MODEL` (standard Django swap — that is the only model
 seam). `Wallet`, `CreditLot`, `CreditHold`, `HoldAllocation`, `Transaction`, `Subscription`,
-`StripeWebhookEvent`, `ProviderGrant` have fixed `db_table` names (`billing_*`). Extend user-visible billing data in an app-layer model
+`StripeWebhookEvent`, `ProviderGrant`, `Payment`, `PaymentItem`, `PaymentItemFacet`, `PaymentStatusChange`, `PaymentRefund`, `PaymentProviderEvent`, `MockProviderObject` have fixed `db_table` names (`billing_*`). Extend user-visible billing data in an app-layer model
 with a FK/OneToOne to the user or to these tables — do not fork to add fields.
 
 ### Serializer seams (`views.py`)
@@ -348,6 +496,7 @@ live in `schemas/emits/`, `schemas/consumes/` and `schemas/functions/`.
 | Event | Payload (required) | When |
 |---|---|---|
 | `payment.completed` | `user_id`, `amount_cents`, `currency`, `transaction_id`, `created_at` (+ optional `package` / `plan`) | Package purchase, initial plan bonus, plan renewal grant |
+| `payment.completed` / `payment.failed` / `payment.needs_review` / `payment.refunded` (reference payments, since 0.26.0) | `payment_id`, `items`, … — see **Reference payments** | Provider-measured transitions of a reference payment |
 | `subscription.changed` | `user_id`, `plan`, `status` (+ `current_period_end`) | Subscription created / status updated / deleted |
 | `gdpr.section.erased` | `owner`, `subject_type`, `subject_key`, `correlation_id`, `receipt_id`, `counts` | Receipt for one erasure — same transaction as the erasure (see **Erasure**) |
 | `gdpr.owner.alive` | `owner`, `subject_types` (+ `correlation_id`) | Answer to the liveness probe |
@@ -488,7 +637,9 @@ their `ModelAdmin`s make the lot/hold fields read-only, because moving credits o
 `services.py` skips the lock and the ledger row that explains the move.
 No model in this repo stores a secret/token/credential value — `STRIPE_SECRET_KEY` /
 `STRIPE_WEBHOOK_SECRET` are process settings read lazily via `billing_settings`, never
-persisted to a DB field — so `@access.secret` does not apply anywhere here.
+persisted to a DB field — so `@access.secret` does not apply anywhere here. The same holds for
+reference-payment merchant secrets (`MERCHANT_RESOLVER`, per call). `PaymentProviderEvent` and
+`MockProviderObject` are `@access.ops`; the payment tables are read-only in the admin.
 
 ### Error localization
 
@@ -632,6 +783,16 @@ then commit `docs/{schema,flows,errors}.json`.
 - **Don't grant a plan bundle for a Stripe-billed subscription.** The invoices already
   do it; the default entitlement resolver skips any `Subscription` carrying a
   `stripe_subscription_id`, and a custom resolver must too.
+
+- **Don't take an amount, a merchant or a status from the client or a
+  callback body.** Amounts come from the host's quote, the merchant from the
+  quoted scope, the status from `fetch_payment`. A callback only says which
+  object to re-read.
+- **Don't settle a reference on `payment.needs_review`**, and don't settle
+  without recording it (`record_settlement`): the payer and the cabinet read
+  one settlement answer.
+- **Don't store a merchant secret in a model field or a log line.** Resolve it
+  per call (`MERCHANT_RESOLVER`); `Merchant.secret` is kept out of `repr`.
 
 ## App-layer override vs upstream contribution — rule of thumb
 

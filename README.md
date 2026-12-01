@@ -24,13 +24,13 @@ pip install stapel-billing
 
 | Fact | Value |
 |---|---|
-| Version | `0.25.2` |
+| Version | `0.26.0` |
 | Python | `>=3.11` (3.11, 3.12, 3.13, 3.14) |
-| HTTP operations | 11 |
+| HTTP operations | 20 |
 | Config axes | 1 |
-| Usage surface | 70 |
+| Usage surface | 71 |
 | Extension points | 6 |
-| Error codes | 58 |
+| Error codes | 76 |
 | Fleet dependencies | [`stapel-auth`](https://github.com/usestapel/stapel-auth) (optional) · [`stapel-core`](https://github.com/usestapel/stapel-core) |
 
 ## Documentation
@@ -56,6 +56,17 @@ CELERY_BEAT_SCHEDULE = {
 Register the beat schedule (or run the three callables in `stapel_billing.tasks`
 from your own cron): credits granted with an expiry only expire because
 something runs. System check `stapel_billing.W105` says so if nothing does.
+
+## Paying for host references
+
+Besides credits, a payment can pay for **N references the host owns** in one
+go (an invoice, a fee, a booking — billing never learns which). The host
+declares each reference type with a quote Function, billing prices every item
+server-side, sends the payment to the scope's merchant (`MERCHANT_RESOLVER`),
+and announces `payment.completed` / `payment.failed` / `payment.needs_review`
+with the items; the host settles. Providers: `mock` (prototype posture) and
+`yookassa` (`pip install "stapel-billing[yookassa]"`). See MODULE.md,
+**Reference payments**.
 
 ## Wallets are lots
 

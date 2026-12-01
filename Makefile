@@ -101,7 +101,12 @@ PYTHON ?= python3
 # provider-time guard: the two ways this module has already lost a paying
 # customer's activation. Intents were trimmed twice first; the ceiling moved by
 # 300, less than the entries cost.
-LLMS_BUDGET ?= 8000
+# Raised again in 0.26.0, by reference payments: eight operations (create,
+# quote, options, lists, refund, callback, mock driver) and their eighteen
+# error keys — the errors section is generated from errors.py, and each key
+# is a refusal a client must handle by name. One surface entry
+# (`poll_payments`) was added and kept to two sentences.
+LLMS_BUDGET ?= 8600
 
 contract:
 	$(PYTHON) -m stapel_billing._codegen --out docs

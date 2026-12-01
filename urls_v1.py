@@ -5,6 +5,17 @@ from typing import NamedTuple
 from django.urls import path
 
 from .errors import BillingErrorKeysView
+from .payment_views import (
+    MockCheckoutPageView,
+    PaymentCallbackView,
+    PaymentDetailView,
+    PaymentListCreateView,
+    PaymentMockView,
+    PaymentOptionsView,
+    PaymentQuoteView,
+    PaymentRefundView,
+    ScopePaymentListView,
+)
 from .views import (
     CatalogView,
     CheckoutView,
@@ -47,6 +58,20 @@ urlpatterns = [
 
     # Internal service-to-service debit
     path("internal/debit", InternalDebitView.as_view(), name="internal-debit"),
+
+    # Reference payments (payments.py)
+    path("payments", PaymentListCreateView.as_view(), name="payments"),
+    path("payments/options", PaymentOptionsView.as_view(), name="payment-options"),
+    path("payments/quote", PaymentQuoteView.as_view(), name="payment-quote"),
+    path("payments/scope", ScopePaymentListView.as_view(), name="payments-scope"),
+    path("payments/<uuid:payment_id>", PaymentDetailView.as_view(), name="payment-detail"),
+    path("payments/<uuid:payment_id>/refund", PaymentRefundView.as_view(), name="payment-refund"),
+    path("payments/<uuid:payment_id>/mock", PaymentMockView.as_view(), name="payment-mock"),
+    path("payments/callbacks/<slug:provider>", PaymentCallbackView.as_view(),
+         name="payment-callback"),
+    # Prototype posture only (404 otherwise); not part of the API contract.
+    path("payments/mock/<str:provider_ref>", MockCheckoutPageView.as_view(),
+         name="payment-mock-checkout"),
 
     # Error-key registry for the stapel-translate collector (service/staff only).
     path("error-keys/", BillingErrorKeysView.as_view(), name="error-keys"),

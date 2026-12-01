@@ -1,0 +1,1283 @@
+"""Reference payments: one provider payment for N host-owned references.
+
+The flow, and the rule each step keeps:
+
+1. **Quote** (``references.quote``): every item is priced by the host,
+   server-side, at creation. The client's amount is never used; the client
+   may send the amount it SHOWED (``expected_amount_minor``) and a payment
+   is refused with the fresh quote when the two differ — the payer confirms
+   the new sum instead of paying a stale one.
+2. **Checkpoint** (``create_payment``): the ``Payment`` row, its items and
+   their facets are written BEFORE the provider is called, unique per
+   ``(payer, idempotency_key)``. The provider is called with an idempotence
+   key derived from the row, so a retry — by the client, by the polling
+   job — resumes the same provider payment and never creates a second one.
+3. **Measurement** (``apply_snapshot``): a status changes only on an object
+   fetched from the provider (create answer, re-fetch after a callback, the
+   polling job). A callback body is never believed for money.
+4. **State machine**: ``created → pending → succeeded | failed | cancelled |
+   expired``. A provider answer that contradicts a terminal state — a
+   success after expiry, a cancellation after success, a success for a
+   different amount, currency or merchant, a second success for an already
+   paid reference — raises ``needs_review`` with a machine reason and emits
+   ``payment.needs_review``; it is never applied silently and never dropped.
+   A late ``pending`` after a terminal state is plain reordering and is
+   recorded as ignored.
+5. **Facts**: ``payment.completed`` / ``payment.failed`` /
+   ``payment.needs_review`` / ``payment.refunded`` leave through the
+   transactional outbox inside the transaction that changed the row, under
+   the row lock, so each transition emits once.
+
+Infrastructure failures (transport, 5xx, 429, bad credentials) raise
+``ProviderUnavailable`` and leave the payment where it was with
+``last_error`` set — they are never recorded as a payment status.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import time
+from dataclasses import dataclass
+from datetime import timedelta
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Iterable, Mapping, Optional
+
+from django.db import IntegrityError, transaction
+from django.db.models import F
+from django.utils import timezone
+from stapel_core.comm import emit
+
+from .merchants import Merchant, resolve_merchant
+from .providers.base import (
+    PaymentProvider,
+    ProviderNotConfiguredError,
+    ProviderPayment,
+    ProviderPaymentRequest,
+    ProviderRejected,
+    ProviderUnavailable,
+    ReferencePaymentsUnsupported,
+)
+from .references import Quote, QuoteUnavailable, UnknownReferenceType, allows_repeat_payments, quote
+
+logger = logging.getLogger(__name__)
+
+EVENT_COMPLETED = "payment.completed"
+EVENT_FAILED = "payment.failed"
+EVENT_NEEDS_REVIEW = "payment.needs_review"
+EVENT_REFUNDED = "payment.refunded"
+
+#: How many references one payment may carry.
+MAX_ITEMS = 50
+
+#: Provider idempotence keys are honoured for this long (YooKassa: 24 h).
+#: A payment that never got a provider answer is re-submitted with its key
+#: only inside this window; after it a re-submit could create a second one.
+RESUBMIT_WINDOW = timedelta(hours=23)
+
+#: Built-in providers; ``REFERENCE_PROVIDERS`` merges over them.
+BUILTIN_PROVIDERS = {
+    "mock": "stapel_billing.providers.mock.MockProvider",
+    "yookassa": "stapel_billing.providers.yookassa.YooKassaProvider",
+}
+
+#: Review reasons (``Payment.review_reason`` and the event's ``reason``).
+REVIEW_LATE_SUCCESS = "late_success"
+REVIEW_STATUS_AFTER_SUCCESS = "status_after_success"
+REVIEW_AMOUNT_MISMATCH = "amount_mismatch"
+REVIEW_CURRENCY_MISMATCH = "currency_mismatch"
+REVIEW_RECIPIENT_MISMATCH = "recipient_mismatch"
+REVIEW_REPEAT_REFERENCE = "repeat_reference_payment"
+REVIEW_HELD_MISMATCH = "held_amount_mismatch"
+
+SOURCE_CREATE = "create"
+SOURCE_CALLBACK = "callback"
+SOURCE_POLL = "poll"
+SOURCE_REFRESH = "refresh"
+SOURCE_MOCK = "mock"
+SOURCE_CAPTURE = "capture"
+
+#: Currencies whose minor unit is the major unit (ISO 4217 exponent 0).
+_ZERO_DECIMAL = {"JPY", "KRW", "VND", "CLP", "ISK", "UGX", "XAF", "XOF", "PYG", "RWF"}
+
+
+# ─── Money ────────────────────────────────────────────────────────────
+
+
+def exponent(currency: str) -> int:
+    return 0 if (currency or "").upper() in _ZERO_DECIMAL else 2
+
+
+def minor_to_decimal(amount_minor: int, currency: str) -> str:
+    """``450000, "RUB"`` -> ``"4500.00"`` (exact; never through a float)."""
+    exp = exponent(currency)
+    value = Decimal(int(amount_minor)).scaleb(-exp)
+    return f"{value:.{exp}f}"
+
+
+def decimal_to_minor(value, currency: str) -> Optional[int]:
+    """``"4500.00", "RUB"`` -> ``450000``; ``None`` when it is not a number.
+
+    A value with more precision than the currency has is not rounded away
+    silently: it is ``None`` (unmeasurable), and the caller decides.
+    """
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not number.is_finite():
+        return None
+    scaled = number.scaleb(exponent(currency))
+    if scaled != scaled.to_integral_value(rounding=ROUND_HALF_UP):
+        return None
+    return int(scaled)
+
+
+# ─── Errors the HTTP layer turns into answers ────────────────────────
+
+
+class PaymentError(Exception):
+    """A refusal with an HTTP status and an error key (``errors.py``)."""
+
+    def __init__(self, status: int, key: str, detail: str = "", data: Optional[dict] = None):
+        super().__init__(detail or key)
+        self.status = status
+        self.key = key
+        self.detail = detail
+        self.data = data or {}
+
+
+# ─── Providers ────────────────────────────────────────────────────────
+
+
+def provider_names() -> tuple[str, ...]:
+    from .conf import billing_settings
+
+    return tuple(sorted({**BUILTIN_PROVIDERS, **(billing_settings.REFERENCE_PROVIDERS or {})}))
+
+
+def get_reference_provider(name: str) -> PaymentProvider:
+    """The provider registered under *name* (``REFERENCE_PROVIDERS`` over built-ins)."""
+    from django.utils.module_loading import import_string
+
+    from .conf import billing_settings
+
+    table = {**BUILTIN_PROVIDERS, **(billing_settings.REFERENCE_PROVIDERS or {})}
+    target = table.get(name)
+    if not target:
+        raise LookupError(f"no reference payment provider named {name!r}")
+    cls = import_string(target) if isinstance(target, str) else target
+    provider = cls() if isinstance(cls, type) else cls
+    if not isinstance(provider, PaymentProvider):
+        raise TypeError(f"REFERENCE_PROVIDERS[{name!r}] is not a PaymentProvider")
+    return provider
+
+
+def merchant_unavailable_reason(merchant: Optional[Merchant]) -> str:
+    """Why *merchant* cannot take a payment now, or ``""`` when it can."""
+    if merchant is None:
+        return "not_configured"
+    if not merchant.enabled:
+        return merchant.reason or "disabled"
+    if merchant.provider not in provider_names():
+        return "unknown_provider"
+    if merchant.provider == "mock":
+        from .providers.mock import mock_allowed
+
+        if not mock_allowed():
+            return "mock_outside_prototype"
+    elif not merchant.account_id or not merchant.secret:
+        return "credentials_missing"
+    return ""
+
+
+# ─── Who may see a scope's payments ──────────────────────────────────
+
+
+class PaymentScopeProvider:
+    """Contract for ``STAPEL_BILLING["PAYMENT_SCOPE_PROVIDER"]``.
+
+    Answers False for "no" and raises for "could not find out" — admitting
+    on a failed lookup is how such a seam ends up open.
+    """
+
+    def has_capability(self, request, scope_key: str, capability: str) -> bool:
+        raise NotImplementedError
+
+
+class StaffPaymentScopeProvider(PaymentScopeProvider):
+    """Default: only staff see or refund a scope's payments.
+
+    Fail-closed on purpose; a multi-tenant host plugs a provider that asks
+    its membership model (capability in the scope).
+    """
+
+    def has_capability(self, request, scope_key: str, capability: str) -> bool:
+        user = getattr(request, "user", None)
+        return bool(user is not None and getattr(user, "is_staff", False))
+
+
+def scope_provider() -> PaymentScopeProvider:
+    from .conf import billing_settings
+
+    provider = billing_settings.PAYMENT_SCOPE_PROVIDER
+    return provider() if isinstance(provider, type) else provider
+
+
+def can_view_payment(request, payment) -> bool:
+    from .conf import billing_settings
+
+    user = getattr(request, "user", None)
+    if user is not None and str(getattr(user, "pk", "")) == payment.payer_id and payment.payer_id:
+        return True
+    return scope_provider().has_capability(
+        request, payment.scope_key, str(billing_settings.PAYMENTS_VIEW_CAPABILITY)
+    )
+
+
+# ─── Quotes ───────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class QuoteSet:
+    scope_key: str
+    currency: str
+    amount_minor: int
+    quotes: tuple
+    merchant: Optional[Merchant]
+    unavailable_reason: str
+
+
+def _normalise_items(items: Iterable[Mapping]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    seen = set()
+    for raw in items or []:
+        ref_type = str((raw or {}).get("reference_type") or "").strip()
+        ref_key = str((raw or {}).get("reference_key") or "").strip()
+        if not ref_type or not ref_key:
+            raise PaymentError(400, "error.400.payment_items_invalid")
+        if (ref_type, ref_key) in seen:
+            raise PaymentError(400, "error.400.payment_items_invalid", "duplicate item")
+        seen.add((ref_type, ref_key))
+        pairs.append((ref_type, ref_key))
+    if not pairs or len(pairs) > MAX_ITEMS:
+        raise PaymentError(400, "error.400.payment_items_invalid")
+    return pairs
+
+
+def quote_items(items: Iterable[Mapping], *, payer_id: str) -> QuoteSet:
+    """Price every item for *payer_id* and check they can share one payment.
+
+    Raises :class:`PaymentError`: an unknown type (400), a quote that could
+    not be measured (503 — nothing is charged on a guess), an item that is
+    not payable (409, with every item's verdict in ``data``), items of
+    different scopes or currencies (400).
+    """
+    pairs = _normalise_items(items)
+    quotes: list[Quote] = []
+    for ref_type, ref_key in pairs:
+        try:
+            quotes.append(quote(ref_type, ref_key, payer_id=payer_id))
+        except UnknownReferenceType:
+            raise PaymentError(400, "error.400.reference_type_unknown", ref_type)
+        except QuoteUnavailable as exc:
+            logger.warning("billing: quote unavailable: %s", exc)
+            raise PaymentError(503, "error.503.quote_unavailable")
+    refused = [q for q in quotes if not q.payable]
+    if refused:
+        raise PaymentError(
+            409, "error.409.reference_not_payable",
+            data={"items": [_quote_dict(q) for q in quotes]},
+        )
+    scopes = {q.scope_key for q in quotes}
+    currencies = {q.currency for q in quotes}
+    if len(scopes) != 1 or len(currencies) != 1:
+        raise PaymentError(400, "error.400.payment_items_mixed")
+    scope_key = scopes.pop()
+    currency = currencies.pop()
+    merchant = resolve_merchant(scope_key)
+    reason = merchant_unavailable_reason(merchant)
+    if not reason and merchant is not None and merchant.currency != currency:
+        reason = "currency_not_supported"
+    return QuoteSet(
+        scope_key=scope_key,
+        currency=currency,
+        amount_minor=sum(q.amount_minor for q in quotes),
+        quotes=tuple(quotes),
+        merchant=merchant,
+        unavailable_reason=reason,
+    )
+
+
+def _quote_dict(q: Quote) -> dict:
+    return {
+        "reference_type": q.reference_type,
+        "reference_key": q.reference_key,
+        "payable": q.payable,
+        "amount_minor": q.amount_minor,
+        "currency": q.currency,
+        "description": q.description,
+        "reason": q.reason,
+    }
+
+
+# ─── Return URL ───────────────────────────────────────────────────────
+
+
+def resolve_return_url(explicit: Optional[str]) -> str:
+    """A request-supplied return URL is allowlisted; otherwise the fallback.
+
+    Allowed: an http(s) URL on an allowlisted origin (``redirects.py``), or
+    a URL that starts with one of ``PAYMENT_RETURN_URL_PREFIXES`` (an app's
+    deep link). Fallback: ``PAYMENT_RETURN_URL``, then
+    ``FRONTEND_URL + /billing/payments``.
+    """
+    from stapel_core.django.api.errors import StapelValidationError
+
+    from . import redirects
+    from .conf import billing_settings
+
+    if explicit:
+        prefixes = [str(p) for p in (billing_settings.PAYMENT_RETURN_URL_PREFIXES or []) if p]
+        if any(explicit.startswith(p) for p in prefixes) and len(explicit) <= 2048:
+            return explicit
+        try:
+            return redirects.resolve(explicit, "PAYMENT_RETURN_URL", "/billing/payments")
+        except StapelValidationError as exc:
+            raise PaymentError(400, "error.400.redirect_url_not_allowed") from exc
+    try:
+        return redirects.resolve(None, "PAYMENT_RETURN_URL", "/billing/payments")
+    except StapelValidationError as exc:
+        raise PaymentError(400, "error.400.redirect_url_not_configured") from exc
+
+
+# ─── Create ───────────────────────────────────────────────────────────
+
+
+def _fingerprint(pairs, method: str, confirmation: str) -> str:
+    body = json.dumps({"items": sorted(pairs), "method": method, "confirmation": confirmation})
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
+def _provider_description(quotes) -> str:
+    parts = [q.description for q in quotes if q.description]
+    text = "; ".join(parts) or "Payment"
+    return text[:128]
+
+
+def create_payment(
+    *,
+    payer_id: str,
+    items: Iterable[Mapping],
+    method: str,
+    idempotency_key: str,
+    return_url: Optional[str] = None,
+    expected_amount_minor: Optional[int] = None,
+    confirmation: str = "redirect",
+):
+    """Create (or resume) a payment. Returns ``(payment, created)``.
+
+    The same ``(payer, idempotency_key)`` always answers with the same
+    payment; reusing the key for different items or method is refused
+    (409). A payment whose provider call has not answered yet is submitted
+    again with the same provider idempotence key.
+    """
+    from .models import Payment, PaymentItem, PaymentItemFacet, PaymentStatus
+
+    payer_id = str(payer_id)
+    key = str(idempotency_key or "").strip()
+    if not key or len(key) > 255:
+        raise PaymentError(400, "error.400.idempotency_key_invalid")
+    pairs = _normalise_items(items)
+    fingerprint = _fingerprint(pairs, method, confirmation)
+
+    existing = Payment.objects.filter(payer_id=payer_id, idempotency_key=key).first()
+    if existing is not None:
+        return _resume(existing, fingerprint), False
+
+    qs = quote_items(items, payer_id=payer_id)
+    if qs.unavailable_reason:
+        raise PaymentError(
+            409, "error.409.payments_unavailable", qs.unavailable_reason,
+            data={"reason": qs.unavailable_reason},
+        )
+    merchant = qs.merchant
+    if method not in merchant.methods:
+        raise PaymentError(400, "error.400.payment_method_unavailable", method)
+    if expected_amount_minor is not None and int(expected_amount_minor) != qs.amount_minor:
+        raise PaymentError(
+            409, "error.409.payment_amount_changed",
+            data={
+                "amount_minor": qs.amount_minor,
+                "currency": qs.currency,
+                "items": [_quote_dict(q) for q in qs.quotes],
+            },
+        )
+    url = resolve_return_url(return_url)
+
+    try:
+        with transaction.atomic():
+            payment = Payment.objects.create(
+                payer_id=payer_id,
+                scope_key=qs.scope_key,
+                provider=merchant.provider,
+                merchant_account_id=merchant.account_id,
+                method=method,
+                currency=qs.currency,
+                amount_minor=qs.amount_minor,
+                idempotency_key=key,
+                request_fingerprint=fingerprint,
+                return_url=url,
+                description=_provider_description(qs.quotes)[:255],
+                test=merchant.test,
+                simulated=merchant.provider == "mock",
+                confirmation={"type": confirmation},
+                next_check_at=timezone.now() + timedelta(seconds=_poll_first()),
+            )
+            for position, q in enumerate(qs.quotes):
+                item = PaymentItem.objects.create(
+                    payment=payment,
+                    position=position,
+                    reference_type=q.reference_type,
+                    reference_key=q.reference_key,
+                    amount_minor=q.amount_minor,
+                    description=q.description,
+                )
+                PaymentItemFacet.objects.bulk_create([
+                    PaymentItemFacet(item=item, payment=payment, key=k, value=v)
+                    for k, v in q.facets.items()
+                ])
+            _record_change(payment, "", PaymentStatus.CREATED, True, "", SOURCE_CREATE, "")
+    except IntegrityError:
+        existing = Payment.objects.filter(payer_id=payer_id, idempotency_key=key).first()
+        if existing is None:
+            raise
+        return _resume(existing, fingerprint), False
+
+    _submit(payment, merchant)
+    payment.refresh_from_db()
+    return payment, True
+
+
+def _resume(payment, fingerprint: str):
+    from .models import PaymentStatus
+
+    if payment.request_fingerprint != fingerprint:
+        raise PaymentError(409, "error.409.idempotency_key_reused")
+    if payment.status == PaymentStatus.CREATED and not payment.provider_ref:
+        merchant = resolve_merchant(payment.scope_key)
+        if merchant is None:
+            raise PaymentError(409, "error.409.payments_unavailable", "not_configured",
+                               data={"reason": "not_configured"})
+        _submit(payment, merchant)
+        payment.refresh_from_db()
+    return payment
+
+
+def _submit(payment, merchant: Merchant) -> None:
+    """Ask the provider to create *payment* (idempotent on the payment id).
+
+    ``ProviderUnavailable`` leaves the payment ``created`` with
+    ``last_error`` and is re-raised as a 502: the client retries with the
+    same key, or the polling job does. ``ProviderRejected`` is the
+    provider's measured refusal: the payment fails.
+    """
+    provider = get_reference_provider(payment.provider)
+    request = ProviderPaymentRequest(
+        payment_id=str(payment.id),
+        idempotence_key=str(payment.id),
+        amount_minor=payment.amount_minor,
+        currency=payment.currency,
+        method=payment.method,
+        description=payment.description[:128],
+        return_url=payment.return_url,
+        confirmation=str((payment.confirmation or {}).get("type") or "redirect"),
+        metadata={"payment_id": str(payment.id)},
+    )
+    try:
+        snapshot = provider.create_payment(merchant=merchant, request=request)
+    except (ProviderUnavailable, ProviderNotConfiguredError) as exc:
+        _note_error(payment, str(exc))
+        _journal(payment.provider, payment, "", "create", SOURCE_CREATE, None, False,
+                 "error", str(exc))
+        raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
+    except ProviderRejected as exc:
+        _journal(payment.provider, payment, "", "create", SOURCE_CREATE, None, True,
+                 "rejected", exc.code)
+        _fail_unsubmitted(payment.id, f"provider_rejected:{exc.code}"[:64])
+        return
+    except ReferencePaymentsUnsupported as exc:
+        _note_error(payment, str(exc))
+        raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
+    _journal(payment.provider, payment, snapshot.provider_ref, "create", SOURCE_CREATE,
+             None, True, "accepted", "", snapshot.provider_status)
+    apply_snapshot(payment.id, snapshot, source=SOURCE_CREATE, merchant=merchant)
+
+
+def _fail_unsubmitted(payment_id, reason: str) -> None:
+    from .models import Payment, PaymentStatus
+
+    with transaction.atomic():
+        payment = Payment.objects.select_for_update().get(pk=payment_id)
+        if payment.status != PaymentStatus.CREATED:
+            return
+        _transition(payment, PaymentStatus.FAILED, SOURCE_CREATE, "", reason)
+        payment.save()
+        emit(EVENT_FAILED, _payload(payment), key=str(payment.id))
+
+
+def _note_error(payment, message: str) -> None:
+    from .models import Payment
+
+    Payment.objects.filter(pk=payment.pk).update(
+        last_error=message[:255], updated_at=timezone.now()
+    )
+
+
+# ─── The state machine ───────────────────────────────────────────────
+
+_OPEN = ("created", "pending")
+_FAILED_TERMINALS = ("failed", "cancelled", "expired")
+_TERMINALS = ("succeeded",) + _FAILED_TERMINALS
+
+#: Allowed forward transitions. Anything else is either stale (an open
+#: status after a terminal one) or a contradiction (see apply_snapshot).
+ALLOWED_TRANSITIONS = {
+    "created": {"pending", "succeeded", "failed", "cancelled", "expired"},
+    "pending": {"succeeded", "failed", "cancelled", "expired"},
+    "succeeded": set(),
+    "failed": set(),
+    "cancelled": set(),
+    "expired": set(),
+}
+
+
+def _record_change(payment, from_status, to_status, applied, reason, source, provider_status):
+    from .models import PaymentStatusChange
+
+    PaymentStatusChange.objects.create(
+        payment=payment,
+        from_status=from_status,
+        to_status=to_status,
+        applied=applied,
+        reason=reason[:64],
+        source=source,
+        provider_status=provider_status or "",
+    )
+
+
+def _transition(payment, target: str, source: str, provider_status: str, reason: str = "") -> None:
+    now = timezone.now()
+    _record_change(payment, payment.status, target, True, reason, source, provider_status)
+    payment.status = target
+    payment.status_reason = reason[:64]
+    if target in _TERMINALS:
+        payment.finished_at = payment.finished_at or now
+        payment.next_check_at = None
+    if target == "succeeded":
+        payment.succeeded_at = payment.succeeded_at or now
+
+
+def _flag_review(payment, reason: str, source: str, provider_status: str, target: str) -> bool:
+    """Raise the review flag; True when it was not raised before (emit once)."""
+    first = not payment.needs_review
+    _record_change(payment, payment.status, target, False, reason, source, provider_status)
+    if first:
+        payment.needs_review = True
+        payment.review_reason = reason[:64]
+    return first
+
+
+def _mismatch(payment, snapshot: ProviderPayment) -> str:
+    """The first way the measured object disagrees with the payment, or ``""``.
+
+    ``None`` amount (the provider did not say) is a disagreement: a money
+    decision is taken only on a measured number.
+    """
+    if snapshot.amount_minor is None or snapshot.amount_minor != payment.amount_minor:
+        return REVIEW_AMOUNT_MISMATCH
+    if (snapshot.currency or "").upper() != payment.currency:
+        return REVIEW_CURRENCY_MISMATCH
+    if payment.merchant_account_id and snapshot.account_id and (
+        str(snapshot.account_id) != payment.merchant_account_id
+    ):
+        return REVIEW_RECIPIENT_MISMATCH
+    return ""
+
+
+def _repeat_reference(payment) -> bool:
+    from .models import Payment, PaymentItem
+
+    for item in payment.items.all():
+        if allows_repeat_payments(item.reference_type):
+            continue
+        clash = PaymentItem.objects.filter(
+            reference_type=item.reference_type,
+            reference_key=item.reference_key,
+            payment__status="succeeded",
+        ).exclude(payment=payment).exclude(
+            payment__in=Payment.objects.filter(refunded_minor__gte=F("amount_minor"))
+        )
+        if clash.exists():
+            return True
+    return False
+
+
+def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
+                   merchant: Optional[Merchant] = None) -> str:
+    """Apply one MEASURED provider object to the payment. Returns the outcome.
+
+    Outcomes: ``applied`` (status moved), ``duplicate`` (same status),
+    ``stale`` (an open status after a terminal one — reordering), ``review``
+    (a contradiction raised the review flag), ``conflict`` (a second
+    failure-kind terminal; recorded, not applied), ``capture`` (the
+    provider holds the money and the policy asks to capture), ``rejected``
+    (the object is not this payment's).
+    """
+    from .models import Payment
+
+    with transaction.atomic():
+        payment = Payment.objects.select_for_update().get(pk=payment_id)
+        if snapshot.payment_id and snapshot.payment_id != str(payment.id):
+            return "rejected"
+        if payment.provider_ref and snapshot.provider_ref and payment.provider_ref != snapshot.provider_ref:
+            return "rejected"
+        if not payment.provider_ref and snapshot.provider_ref:
+            payment.provider_ref = snapshot.provider_ref
+        now = timezone.now()
+        payment.provider_status = snapshot.provider_status or payment.provider_status
+        payment.provider_amount_minor = snapshot.amount_minor
+        payment.provider_currency = (snapshot.currency or "").upper()[:3]
+        payment.last_checked_at = now
+        payment.last_error = ""
+        if snapshot.confirmation and not (payment.confirmation or {}).get("url") and not (
+            payment.confirmation or {}
+        ).get("qr_payload"):
+            payment.confirmation = dict(snapshot.confirmation)
+        if snapshot.expires_at:
+            from django.utils.dateparse import parse_datetime
+
+            payment.provider_expires_at = parse_datetime(snapshot.expires_at) or payment.provider_expires_at
+        outcome, events = _decide(payment, snapshot, source)
+        if payment.status in _OPEN:
+            _schedule_next_check(payment, now)
+        payment.save()
+        for name in events:
+            emit(name, _payload(payment), key=str(payment.id))
+    if outcome == "capture":
+        return _capture(payment_id, snapshot, merchant)
+    return outcome
+
+
+def _decide(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]:
+    current = payment.status
+    target = snapshot.status
+    pstatus = snapshot.provider_status
+
+    if current in _OPEN:
+        if snapshot.awaiting_capture:
+            return _decide_held(payment, snapshot, source)
+        if target in _OPEN:
+            if current == "created" and target == "pending":
+                _transition(payment, "pending", source, pstatus)
+                return "applied", []
+            if target == current:
+                return "duplicate", []
+            _record_change(payment, current, target, False, "stale", source, pstatus)
+            return "stale", []
+        if target == "succeeded":
+            _transition(payment, "succeeded", source, pstatus)
+            reason = _mismatch(payment, snapshot)
+            if not reason and _repeat_reference(payment):
+                reason = REVIEW_REPEAT_REFERENCE
+            if reason:
+                _flag_review(payment, reason, source, pstatus, target)
+                return "review", [EVENT_NEEDS_REVIEW]
+            return "applied", [EVENT_COMPLETED]
+        _transition(payment, target, source, pstatus, snapshot.reason)
+        return "applied", [EVENT_FAILED]
+
+    if current == "succeeded":
+        if target == "succeeded":
+            reason = _mismatch(payment, snapshot)
+            if reason and _flag_review(payment, reason, source, pstatus, target):
+                return "review", [EVENT_NEEDS_REVIEW]
+            return "duplicate", []
+        if target in _OPEN:
+            _record_change(payment, current, target, False, "stale", source, pstatus)
+            return "stale", []
+        if _flag_review(payment, REVIEW_STATUS_AFTER_SUCCESS, source, pstatus, target):
+            return "review", [EVENT_NEEDS_REVIEW]
+        return "review", []
+
+    # current is failed / cancelled / expired
+    if target == current:
+        return "duplicate", []
+    if target in _OPEN:
+        _record_change(payment, current, target, False, "stale", source, pstatus)
+        return "stale", []
+    if target == "succeeded":
+        # Money arrived after we said it would not. The provider measured it,
+        # so the status follows the money; the reference owner does NOT get
+        # a payment.completed for it — a person decides (the reference may
+        # have been paid another way in between).
+        _record_change(payment, current, target, True, REVIEW_LATE_SUCCESS, source, pstatus)
+        mismatch = _mismatch(payment, snapshot)
+        if mismatch:
+            _record_change(payment, target, target, False, mismatch, source, pstatus)
+        payment.status = "succeeded"
+        payment.succeeded_at = timezone.now()
+        payment.next_check_at = None
+        first = not payment.needs_review
+        payment.needs_review = True
+        if first:
+            payment.review_reason = REVIEW_LATE_SUCCESS
+        return "review", [EVENT_NEEDS_REVIEW] if first else []
+    _record_change(payment, current, target, False, "terminal_conflict", source, pstatus)
+    return "conflict", []
+
+
+def _decide_held(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]:
+    """The provider holds the money and waits for a capture."""
+    from .conf import billing_settings
+
+    pstatus = snapshot.provider_status
+    if payment.status == "created":
+        _transition(payment, "pending", source, pstatus)
+    reason = _mismatch(payment, snapshot)
+    if reason:
+        if _flag_review(payment, REVIEW_HELD_MISMATCH, source, pstatus, "pending"):
+            return "review", [EVENT_NEEDS_REVIEW]
+        return "review", []
+    policy = str(billing_settings.YOOKASSA_WAITING_FOR_CAPTURE or "capture")
+    if policy == "capture":
+        return "capture", []
+    return "duplicate", []
+
+
+def _capture(payment_id, snapshot: ProviderPayment, merchant: Optional[Merchant]) -> str:
+    from .models import Payment
+
+    payment = Payment.objects.get(pk=payment_id)
+    merchant = merchant or resolve_merchant(payment.scope_key)
+    if merchant is None:
+        return "error"
+    provider = get_reference_provider(payment.provider)
+    try:
+        captured = provider.capture_payment(
+            merchant=merchant,
+            provider_ref=payment.provider_ref,
+            amount_minor=payment.amount_minor,
+            currency=payment.currency,
+            idempotence_key=f"{payment.id}.capture",
+        )
+    except (ProviderUnavailable, ProviderRejected, ReferencePaymentsUnsupported) as exc:
+        _note_error(payment, f"capture: {exc}")
+        _journal(payment.provider, payment, payment.provider_ref, "capture", SOURCE_CAPTURE,
+                 None, False, "error", str(exc))
+        return "error"
+    _journal(payment.provider, payment, payment.provider_ref, "capture", SOURCE_CAPTURE,
+             None, True, "accepted", "", captured.provider_status)
+    if captured.awaiting_capture:
+        return "duplicate"
+    return apply_snapshot(payment_id, captured, source=SOURCE_CAPTURE, merchant=merchant)
+
+
+def _poll_first() -> int:
+    from .conf import billing_settings
+
+    return max(1, int(billing_settings.PAYMENT_POLL_FIRST_SECONDS or 60))
+
+
+def _schedule_next_check(payment, now) -> None:
+    from .conf import billing_settings
+
+    first = _poll_first()
+    ceiling = max(first, int(billing_settings.PAYMENT_POLL_MAX_INTERVAL_SECONDS or 1800))
+    give_up = int(billing_settings.PAYMENT_POLL_GIVE_UP_SECONDS or 0)
+    if give_up and payment.created_at and now - payment.created_at > timedelta(seconds=give_up):
+        if payment.next_check_at is not None:
+            logger.error(
+                "billing: payment %s still %s after %ss; polling stops — "
+                "check it at the provider", payment.id, payment.status, give_up,
+            )
+        payment.next_check_at = None
+        return
+    payment.check_attempts += 1
+    interval = min(ceiling, first * (2 ** min(payment.check_attempts, 20)))
+    payment.next_check_at = now + timedelta(seconds=interval)
+
+
+# ─── Facts ────────────────────────────────────────────────────────────
+
+
+def _payload(payment) -> dict:
+    items = []
+    for item in payment.items.all().prefetch_related("facets"):
+        items.append({
+            "reference_type": item.reference_type,
+            "reference_key": item.reference_key,
+            "amount_minor": item.amount_minor,
+            "amount": minor_to_decimal(item.amount_minor, payment.currency),
+            "description": item.description,
+            "facets": {f.key: f.value for f in item.facets.all()},
+        })
+    stamp = payment.succeeded_at or payment.finished_at or timezone.now()
+    payload = {
+        "payment_id": str(payment.id),
+        "user_id": payment.payer_id,
+        "scope_key": payment.scope_key,
+        "status": payment.status,
+        "amount_minor": payment.amount_minor,
+        "amount_cents": payment.amount_minor,
+        "amount": minor_to_decimal(payment.amount_minor, payment.currency),
+        "currency": payment.currency,
+        "method": payment.method,
+        "provider": payment.provider,
+        "provider_ref": payment.provider_ref,
+        "items": items,
+        "created_at": stamp.isoformat(),
+        "test": payment.test,
+        "simulated": payment.simulated,
+    }
+    if payment.status_reason:
+        payload["reason"] = payment.status_reason
+    if payment.needs_review:
+        payload["needs_review"] = True
+        payload["review_reason"] = payment.review_reason
+        if payment.provider_amount_minor is not None:
+            payload["provider_amount_minor"] = payment.provider_amount_minor
+        if payment.provider_currency:
+            payload["provider_currency"] = payment.provider_currency
+    if len(items) == 1:
+        # The single-reference shape other modules already read
+        # (reference_type / reference_key / amount / provider_ref).
+        payload["reference_type"] = items[0]["reference_type"]
+        payload["reference_key"] = items[0]["reference_key"]
+    return payload
+
+
+# ─── Refresh, callbacks, polling ─────────────────────────────────────
+
+
+def refresh_payment(payment, *, source: str = SOURCE_REFRESH) -> str:
+    """Measure *payment* at its provider and apply the answer.
+
+    A payment whose create never answered is re-submitted with its key
+    (inside the provider's idempotence window). Raises
+    ``ProviderUnavailable`` when the provider cannot be asked.
+    """
+    if payment.status not in _OPEN:
+        if not payment.provider_ref:
+            return "duplicate"
+    merchant = resolve_merchant(payment.scope_key)
+    if merchant is None:
+        raise ProviderUnavailable("no merchant for the payment's scope")
+    if not payment.provider_ref:
+        if timezone.now() - payment.created_at > RESUBMIT_WINDOW:
+            # A re-submit now could open a second provider payment; keep
+            # backing off until the give-up horizon, then stop and log.
+            _reschedule(payment)
+            return "unsubmitted"
+        try:
+            _submit(payment, merchant)
+        except PaymentError as exc:
+            raise ProviderUnavailable(exc.detail or exc.key) from exc
+        return "submitted"
+    provider = get_reference_provider(payment.provider)
+    try:
+        snapshot = provider.fetch_payment(merchant=merchant, provider_ref=payment.provider_ref)
+    except (ProviderUnavailable, ProviderNotConfiguredError) as exc:
+        _note_error(payment, f"fetch: {exc}")
+        _journal(payment.provider, payment, payment.provider_ref, "fetch", source, None,
+                 False, "error", str(exc))
+        raise ProviderUnavailable(str(exc)) from exc
+    outcome = apply_snapshot(payment.id, snapshot, source=source, merchant=merchant)
+    _journal(payment.provider, payment, payment.provider_ref, "fetch", source, None, True,
+             outcome[:16], "", snapshot.provider_status)
+    return outcome
+
+
+def _journal(provider, payment, provider_ref, event_type, source, source_ip, verified,
+             outcome, reason, provider_status=""):
+    from .models import PaymentProviderEvent
+
+    try:
+        PaymentProviderEvent.objects.create(
+            provider=provider[:32],
+            payment=payment,
+            provider_ref=provider_ref or "",
+            event_type=(event_type or "")[:255],
+            source=source[:16],
+            source_ip=source_ip or None,
+            verified=verified,
+            outcome=outcome[:16],
+            reason=(reason or "")[:255],
+            provider_status=provider_status or "",
+        )
+    except Exception:  # noqa: BLE001 — the journal must never fail the money path
+        logger.exception("billing: could not journal a provider event")
+
+
+def handle_callback(provider_name: str, *, body: bytes, headers: Mapping[str, str],
+                    source_ip: Optional[str]) -> tuple[int, str]:
+    """Process one provider callback. Returns ``(http_status, outcome)``.
+
+    The callback only says WHICH payment to look at: the provider's
+    transport check runs first (``verify_callback``), then the object is
+    re-fetched with the scope merchant's credentials and that answer is
+    applied. 200 tells the provider to stop; 403 = not from the provider;
+    503 = ask again later (we could not measure).
+    """
+    from .models import Payment
+
+    try:
+        provider = get_reference_provider(provider_name)
+    except LookupError:
+        return 404, "unknown_provider"
+    verdict = provider.verify_callback(body=body, headers=headers, source_ip=source_ip)
+    if not verdict.accepted:
+        _journal(provider_name, None, verdict.provider_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, False, "rejected", verdict.reason)
+        logger.warning("billing: %s callback rejected (%s) from %s",
+                       provider_name, verdict.reason, source_ip)
+        return 403, "rejected"
+
+    payment = None
+    if verdict.provider_ref:
+        payment = Payment.objects.filter(
+            provider=provider_name, provider_ref=verdict.provider_ref
+        ).first()
+    if payment is None and verdict.payment_id:
+        # Callback before the create call returned: the provider object
+        # carries our id in its metadata. The re-fetch below must confirm it.
+        try:
+            payment = Payment.objects.filter(
+                pk=verdict.payment_id, provider=provider_name, provider_ref=""
+            ).first()
+        except Exception:  # noqa: BLE001 — not a UUID: not ours
+            payment = None
+    if payment is None:
+        _journal(provider_name, None, verdict.provider_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "unmatched", "no payment")
+        logger.info("billing: %s callback for unknown object %s",
+                    provider_name, verdict.provider_ref)
+        return 200, "unmatched"
+
+    merchant = resolve_merchant(payment.scope_key)
+    if merchant is None:
+        _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "error", "no merchant")
+        return 503, "error"
+    try:
+        snapshot = provider.fetch_payment(merchant=merchant, provider_ref=verdict.provider_ref)
+    except (ProviderUnavailable, ProviderNotConfiguredError) as exc:
+        _note_error(payment, f"fetch: {exc}")
+        _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "error", str(exc))
+        return 503, "error"
+    if snapshot.payment_id and snapshot.payment_id != str(payment.id):
+        _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "rejected", "metadata mismatch")
+        return 200, "rejected"
+    outcome = apply_snapshot(payment.id, snapshot, source=SOURCE_CALLBACK, merchant=merchant)
+    _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
+             SOURCE_CALLBACK, source_ip, True, outcome[:16], "", snapshot.provider_status)
+    return 200, outcome
+
+
+def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float] = None) -> dict:
+    """Re-measure open payments whose next check is due (lost callbacks).
+
+    Bounded per run by ``PAYMENT_POLL_BATCH`` payments and
+    ``PAYMENT_POLL_BUDGET_SECONDS``; returns what it did, including
+    ``truncated`` when a bound stopped it, so a run that is busy and one
+    that is hung are told apart in the log line.
+    """
+    from .conf import billing_settings
+    from .models import Payment
+
+    batch = int(batch or billing_settings.PAYMENT_POLL_BATCH or 100)
+    budget = float(budget_seconds or billing_settings.PAYMENT_POLL_BUDGET_SECONDS or 50)
+    started = time.monotonic()
+    now = timezone.now()
+    due = list(
+        Payment.objects.filter(status__in=_OPEN, next_check_at__lte=now)
+        .order_by("next_check_at")[: batch + 1]
+    )
+    truncated = len(due) > batch
+    due = due[:batch]
+    report = {"due": len(due), "checked": 0, "changed": 0, "unavailable": 0,
+              "errors": 0, "truncated": truncated, "budget_seconds": budget}
+    logger.info("billing.poll_payments: handling %s due payment(s), budget %ss",
+                len(due), budget)
+    for payment in due:
+        if time.monotonic() - started > budget:
+            report["truncated"] = True
+            break
+        try:
+            outcome = refresh_payment(payment, source=SOURCE_POLL)
+            report["checked"] += 1
+            if outcome in ("applied", "review", "submitted"):
+                report["changed"] += 1
+        except ProviderUnavailable:
+            report["unavailable"] += 1
+            _reschedule(payment)
+        except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
+            report["errors"] += 1
+            logger.exception("billing.poll_payments: payment %s failed", payment.id)
+            _reschedule(payment)
+    report["elapsed_seconds"] = round(time.monotonic() - started, 3)
+    logger.info("billing.poll_payments: %s", report)
+    return report
+
+
+def _reschedule(payment) -> None:
+    from .models import Payment
+
+    with transaction.atomic():
+        row = Payment.objects.select_for_update().get(pk=payment.pk)
+        if row.status in _OPEN:
+            _schedule_next_check(row, timezone.now())
+            row.save(update_fields=["next_check_at", "check_attempts", "updated_at"])
+
+
+# ─── Refunds ──────────────────────────────────────────────────────────
+
+
+def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[int] = None,
+                   requested_by: str = "", reason: str = ""):
+    """Refund (part of) a succeeded payment. Returns the ``PaymentRefund``.
+
+    The refund row is the checkpoint: written first, unique per
+    ``(payment, key)``; the provider is asked with the row id as its
+    idempotence key, so a retry re-sends the same refund and never a second.
+    """
+    from .models import Payment, PaymentRefund, RefundStatus
+
+    key = str(idempotency_key or "").strip()
+    if not key or len(key) > 255:
+        raise PaymentError(400, "error.400.idempotency_key_invalid")
+    with transaction.atomic():
+        payment = Payment.objects.select_for_update().get(pk=payment_id)
+        existing = PaymentRefund.objects.filter(payment=payment, idempotency_key=key).first()
+        if existing is not None:
+            if amount_minor is not None and int(amount_minor) != existing.amount_minor:
+                raise PaymentError(409, "error.409.idempotency_key_reused")
+            refund = existing
+        else:
+            if payment.status != "succeeded":
+                raise PaymentError(409, "error.409.payment_not_refundable")
+            taken = payment.provider_amount_minor if payment.provider_amount_minor is not None else payment.amount_minor
+            open_refunds = sum(
+                PaymentRefund.objects.filter(payment=payment)
+                .exclude(status=RefundStatus.FAILED)
+                .values_list("amount_minor", flat=True)
+            )
+            remaining = taken - open_refunds
+            amount = remaining if amount_minor is None else int(amount_minor)
+            if amount <= 0 or amount > remaining:
+                raise PaymentError(409, "error.409.refund_amount_invalid",
+                                   data={"refundable_minor": max(remaining, 0)})
+            refund = PaymentRefund.objects.create(
+                payment=payment, amount_minor=amount, idempotency_key=key,
+                requested_by=str(requested_by)[:64], reason=str(reason)[:255],
+            )
+    if refund.status != RefundStatus.PENDING:
+        return refund
+    merchant = resolve_merchant(payment.scope_key)
+    if merchant is None:
+        raise PaymentError(409, "error.409.payments_unavailable", "not_configured",
+                           data={"reason": "not_configured"})
+    provider = get_reference_provider(payment.provider)
+    try:
+        result = provider.refund_payment(
+            merchant=merchant,
+            provider_ref=payment.provider_ref,
+            amount_minor=refund.amount_minor,
+            currency=payment.currency,
+            idempotence_key=str(refund.id),
+        )
+    except (ProviderUnavailable, ProviderNotConfiguredError, ReferencePaymentsUnsupported) as exc:
+        PaymentRefund.objects.filter(pk=refund.pk).update(last_error=str(exc)[:255])
+        raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
+    except ProviderRejected as exc:
+        result = None
+        rejected = exc.code
+    else:
+        rejected = ""
+    with transaction.atomic():
+        payment = Payment.objects.select_for_update().get(pk=payment_id)
+        refund = PaymentRefund.objects.select_for_update().get(pk=refund.pk)
+        if refund.status != RefundStatus.PENDING:
+            return refund
+        if result is None:
+            refund.status = RefundStatus.FAILED
+            refund.reason = (refund.reason or f"provider_rejected:{rejected}")[:255]
+        else:
+            refund.provider_ref = result.provider_ref
+            refund.provider_status = result.provider_status
+            refund.status = result.status
+        refund.last_error = ""
+        refund.save()
+        if refund.status == RefundStatus.SUCCEEDED:
+            payment.refunded_minor += refund.amount_minor
+            payment.save(update_fields=["refunded_minor", "updated_at"])
+            body = _payload(payment)
+            body.update({"refund_id": str(refund.id), "refund_amount_minor": refund.amount_minor,
+                         "refunded_minor": payment.refunded_minor})
+            emit(EVENT_REFUNDED, body, key=str(refund.id))
+    return refund
+
+
+# ─── Settlement (the reference owner's answer) ──────────────────────
+
+
+def record_settlement(payment_id, status: str, reason: str = ""):
+    """Record what the reference owner did with a payment's money.
+
+    ``settled`` / ``needs_review`` / ``pending``. Billing stores it so the
+    payer and the cabinet read one answer; it never derives it.
+    """
+    from .models import Payment, SettlementStatus
+
+    if status not in SettlementStatus.values:
+        raise PaymentError(400, "error.400.settlement_status_invalid")
+    with transaction.atomic():
+        payment = Payment.objects.select_for_update().get(pk=payment_id)
+        payment.settlement_status = status
+        payment.settlement_reason = str(reason or "")[:255]
+        payment.save(update_fields=["settlement_status", "settlement_reason", "updated_at"])
+    return payment
+
+
+# ─── Listing ──────────────────────────────────────────────────────────
+
+ORDERINGS = {
+    "created_at", "-created_at", "amount_minor", "-amount_minor",
+    "status", "-status", "succeeded_at", "-succeeded_at",
+}
+
+
+def filter_payments(qs, *, status=None, method=None, payer_id=None, created_from=None,
+                    created_to=None, min_amount_minor=None, max_amount_minor=None,
+                    reference_type=None, reference_key=None, facets=None,
+                    needs_review=None, settlement_status=None, ordering="-created_at"):
+    """The cabinet's filters. ``facets`` is a list of ``(key, value)``."""
+    from .models import PaymentItem, PaymentItemFacet
+
+    if status:
+        qs = qs.filter(status__in=list(status))
+    if method:
+        qs = qs.filter(method__in=list(method))
+    if settlement_status:
+        qs = qs.filter(settlement_status__in=list(settlement_status))
+    if payer_id:
+        qs = qs.filter(payer_id=str(payer_id))
+    if created_from:
+        qs = qs.filter(created_at__gte=created_from)
+    if created_to:
+        qs = qs.filter(created_at__lt=created_to)
+    if min_amount_minor is not None:
+        qs = qs.filter(amount_minor__gte=min_amount_minor)
+    if max_amount_minor is not None:
+        qs = qs.filter(amount_minor__lte=max_amount_minor)
+    if needs_review is not None:
+        qs = qs.filter(needs_review=bool(needs_review))
+    if reference_type or reference_key:
+        items = PaymentItem.objects.all()
+        if reference_type:
+            items = items.filter(reference_type=reference_type)
+        if reference_key:
+            items = items.filter(reference_key=reference_key)
+        qs = qs.filter(pk__in=items.values("payment_id"))
+    for key, value in facets or []:
+        qs = qs.filter(pk__in=PaymentItemFacet.objects.filter(key=key, value=value).values("payment_id"))
+    if ordering not in ORDERINGS:
+        ordering = "-created_at"
+    return qs.order_by(ordering, "-id")
+
+
+# ─── Mock driving (prototype posture) ────────────────────────────────
+
+
+MOCK_OUTCOMES = (
+    "succeeded", "failed", "cancelled", "expired", "pending",
+    "late_success", "amount_mismatch", "succeeded_silently",
+)
+
+
+def drive_mock(payment, outcome: str) -> str:
+    """Move the mock provider's object and deliver its callback.
+
+    ``late_success`` expires the payment (delivered), then succeeds it
+    (delivered) — the contradiction a tester must be able to see.
+    ``succeeded_silently`` changes the provider side WITHOUT a callback, so
+    the polling job is what finds it (a lost webhook).
+    """
+    from .providers.mock import mock_allowed, set_mock_state
+
+    if payment.provider != "mock" or not mock_allowed():
+        raise PaymentError(404, "error.404.payment_not_found")
+    if outcome not in MOCK_OUTCOMES:
+        raise PaymentError(400, "error.400.mock_outcome_invalid")
+    if not payment.provider_ref:
+        raise PaymentError(409, "error.409.payment_not_submitted")
+    if outcome == "late_success":
+        set_mock_state(payment.provider_ref, "expired", reason="expired_on_confirmation")
+        _deliver_mock(payment)
+        set_mock_state(payment.provider_ref, "succeeded")
+        return _deliver_mock(payment)
+    if outcome == "amount_mismatch":
+        set_mock_state(payment.provider_ref, "succeeded", amount_delta=-1)
+        return _deliver_mock(payment)
+    if outcome == "succeeded_silently":
+        set_mock_state(payment.provider_ref, "succeeded")
+        return "silent"
+    reason = {"failed": "general_decline", "cancelled": "canceled_by_merchant",
+              "expired": "expired_on_confirmation"}.get(outcome, "")
+    set_mock_state(payment.provider_ref, outcome, reason=reason)
+    return _deliver_mock(payment)
+
+
+def _deliver_mock(payment) -> str:
+    from .models import Payment
+
+    payment = Payment.objects.get(pk=payment.pk)
+    merchant = resolve_merchant(payment.scope_key)
+    provider = get_reference_provider("mock")
+    snapshot = provider.fetch_payment(merchant=merchant, provider_ref=payment.provider_ref)
+    outcome = apply_snapshot(payment.id, snapshot, source=SOURCE_MOCK, merchant=merchant)
+    _journal("mock", payment, payment.provider_ref, "mock", SOURCE_MOCK, None, True,
+             outcome[:16], "", snapshot.provider_status)
+    return outcome
+
+
+__all__ = [
+    "ALLOWED_TRANSITIONS",
+    "EVENT_COMPLETED",
+    "EVENT_FAILED",
+    "EVENT_NEEDS_REVIEW",
+    "EVENT_REFUNDED",
+    "MOCK_OUTCOMES",
+    "PaymentError",
+    "PaymentScopeProvider",
+    "QuoteSet",
+    "StaffPaymentScopeProvider",
+    "apply_snapshot",
+    "can_view_payment",
+    "create_payment",
+    "decimal_to_minor",
+    "drive_mock",
+    "filter_payments",
+    "get_reference_provider",
+    "handle_callback",
+    "merchant_unavailable_reason",
+    "minor_to_decimal",
+    "poll_payments",
+    "quote_items",
+    "record_settlement",
+    "refresh_payment",
+    "refund_payment",
+    "resolve_return_url",
+]

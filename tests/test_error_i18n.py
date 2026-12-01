@@ -73,6 +73,42 @@ _MACHINE_RU = {
     "error.400.redirect_url_not_allowed":
         "Origin этого URL перенаправления не входит в список разрешённых "
         "для данной установки.",
+    "error.400.payment_items_invalid":
+        "Платёж должен содержать от 1 до 50 различных позиций.",
+    "error.400.payment_items_mixed":
+        "Эти позиции относятся к разным получателям или валютам и не могут быть оплачены вместе.",
+    "error.400.reference_type_unknown":
+        "Этот вид позиции нельзя оплатить здесь.",
+    "error.400.payment_method_unavailable":
+        "Этот способ оплаты недоступен для данного получателя.",
+    "error.400.idempotency_key_invalid":
+        "Требуется ключ идемпотентности длиной до 255 символов.",
+    "error.400.settlement_status_invalid":
+        "Неизвестный статус зачёта.",
+    "error.400.mock_outcome_invalid":
+        "Неизвестный исход тестового платежа.",
+    "error.403.payments_forbidden":
+        "Вы не можете просматривать эти платежи или управлять ими.",
+    "error.404.payment_not_found":
+        "Платёж не найден.",
+    "error.409.reference_not_payable":
+        "Одну или несколько позиций сейчас нельзя оплатить.",
+    "error.409.payments_unavailable":
+        "Онлайн-оплата для этого получателя недоступна.",
+    "error.409.payment_amount_changed":
+        "Сумма к оплате изменилась; подтвердите новую сумму.",
+    "error.409.idempotency_key_reused":
+        "Этот ключ идемпотентности уже использован для другого запроса.",
+    "error.409.payment_not_refundable":
+        "Вернуть можно только успешный платёж.",
+    "error.409.refund_amount_invalid":
+        "Сумма возврата превышает доступную к возврату.",
+    "error.409.payment_not_submitted":
+        "Платёж ещё не передан платёжному провайдеру.",
+    "error.502.payment_provider_unavailable":
+        "Платёжный провайдер не ответил; повторите запрос с тем же ключом идемпотентности.",
+    "error.503.quote_unavailable":
+        "Сейчас не удалось определить сумму к оплате.",
 }
 
 _MACHINE_ES = {
@@ -82,6 +118,42 @@ _MACHINE_ES = {
     "error.400.redirect_url_not_allowed":
         "El origen de esta URL de redirección no está en la lista de "
         "permitidos de esta instalación.",
+    "error.400.payment_items_invalid":
+        "El pago debe incluir entre 1 y 50 conceptos distintos.",
+    "error.400.payment_items_mixed":
+        "Estos conceptos pertenecen a destinatarios o monedas distintos y no pueden pagarse juntos.",
+    "error.400.reference_type_unknown":
+        "Este tipo de concepto no se puede pagar aquí.",
+    "error.400.payment_method_unavailable":
+        "Este método de pago no está disponible para este destinatario.",
+    "error.400.idempotency_key_invalid":
+        "Se requiere una clave de idempotencia de hasta 255 caracteres.",
+    "error.400.settlement_status_invalid":
+        "Estado de liquidación desconocido.",
+    "error.400.mock_outcome_invalid":
+        "Resultado de pago simulado desconocido.",
+    "error.403.payments_forbidden":
+        "No puede ver ni gestionar estos pagos.",
+    "error.404.payment_not_found":
+        "Pago no encontrado.",
+    "error.409.reference_not_payable":
+        "Uno o más conceptos no se pueden pagar en este momento.",
+    "error.409.payments_unavailable":
+        "El pago en línea no está disponible para este destinatario.",
+    "error.409.payment_amount_changed":
+        "El importe a pagar ha cambiado; confirme el nuevo importe.",
+    "error.409.idempotency_key_reused":
+        "Esta clave de idempotencia ya se usó para otra solicitud.",
+    "error.409.payment_not_refundable":
+        "Solo se puede reembolsar un pago completado.",
+    "error.409.refund_amount_invalid":
+        "El importe del reembolso supera lo que aún se puede reembolsar.",
+    "error.409.payment_not_submitted":
+        "El pago aún no ha llegado al proveedor.",
+    "error.502.payment_provider_unavailable":
+        "El proveedor de pagos no respondió; reintente con la misma clave de idempotencia.",
+    "error.503.quote_unavailable":
+        "No se pudo determinar el importe a pagar en este momento.",
 }
 
 #: language -> machine-translation table, consulted for the keys the

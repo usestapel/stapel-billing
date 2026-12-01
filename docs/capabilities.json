@@ -1,6 +1,6 @@
 {
   "module": "stapel-billing",
-  "version": "0.25.2",
+  "version": "0.26.0",
   "provides": "Payments and billing: per-user credit wallets held as expiry-aware credit lots over an immutable ledger, reservations (hold/capture/release) for work priced only after it runs, partial charges that record what a wallet could not cover as a collectable debt, plan bundles granted with or without a payment provider, one-off credit packages and subscription plans, Stripe-backed checkout, customer portal and refund clawback, idempotent webhooks and a service-to-service debit endpoint.",
   "axes": [
     {
@@ -589,13 +589,19 @@
       "intent": "The worker that grants the current period's bundle to every entitled wallet — without it a free plan's monthly_credits_included is a number nothing reads. Idempotent per period; wire it via get_billing_beat_schedule()."
     },
     {
+      "name": "poll_payments",
+      "kind": "gate_function",
+      "path": "stapel_billing.tasks.poll_payments",
+      "intent": "Every-minute safety net under provider callbacks for reference payments: re-fetches open payments whose backoff is due (a lost callback is found here) and resumes a create whose answer was lost, with its idempotence key. Wire it via get_billing_beat_schedule; without it a payment whose callback never arrived stays pending."
+    },
+    {
       "name": "reconcile_wallets",
       "kind": "gate_function",
       "path": "stapel_billing.tasks.reconcile_wallets",
       "intent": "Daily task over reconcile_wallet_balances: logs at ERROR every wallet whose balance cache no longer matches its lots — how a deployment learns something wrote Wallet.balance directly."
     }
   ],
-  "operations_total": 11,
+  "operations_total": 20,
   "requires": [
     {
       "module": "stapel-core",

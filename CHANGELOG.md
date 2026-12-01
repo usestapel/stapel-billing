@@ -1,5 +1,70 @@
 # Changelog
 
+## [0.26.0] — unreleased
+
+Minor: reference payments — one payment for N host-owned references, through a
+per-scope merchant. New tables (migration `0011`, expand-only), new endpoints,
+new events, two new providers. Nothing changes for credit-package, plan or
+Stripe consumers: the Stripe provider, its webhook and its journal are
+untouched. Optional extra `[yookassa]` (requests + pydantic).
+
+### Added — reference payments (`payments.py`)
+
+- **`Payment` / `PaymentItem`** (+ `PaymentItemFacet`, `PaymentStatusChange`,
+  `PaymentRefund`): statuses `created | pending | succeeded | failed |
+  cancelled | expired`, `idempotency_key` unique per payer, items =
+  `(reference_type, reference_key, amount_minor)`, a separate
+  `settlement_status` (`pending | settled | needs_review`) written back by
+  the reference owner (`payments.record_settlement`).
+- **Server-side quotes.** `REFERENCE_TYPES[type]` names a `quote_function`
+  (comm Function) or `quote_callable`; every item is priced at creation and
+  the client's amount is never used. `expected_amount_minor` (the total the
+  client showed) refuses a stale total with 409 `payment_amount_changed` and
+  the fresh numbers.
+- **State machine on measured provider objects only** (create answer,
+  re-fetch after a callback, polling). Contradictions — success after
+  failed/cancelled/expired, failure after success, a success for another
+  amount/currency/merchant, a second success for an already paid reference,
+  a held payment for another amount — raise `needs_review` with a machine
+  reason and emit `payment.needs_review`, never applied silently.
+- **Retry per checkpoint.** The row is written before the provider is
+  called; the provider idempotence key is the payment id, so a client retry
+  or the polling job resumes the same provider payment. Infrastructure
+  failures leave the status untouched (`last_error`).
+- **Events** `payment.completed` / `payment.failed` (now also for reference
+  payments, with `payment_id` + `items`), `payment.needs_review`,
+  `payment.refunded` — through the outbox, inside the transition's
+  transaction, once per transition. A single-item payment also carries the
+  top-level `reference_type` / `reference_key` other modules read.
+  `payment.completed.transaction_id` is no longer required (absent for a
+  reference payment). The credit receipt subscribers skip reference payments.
+- **`PaymentProvider`** gains `create_payment`, `fetch_payment`,
+  `capture_payment`, `refund_payment`, `verify_callback` (non-abstract; a
+  provider without them raises `ReferencePaymentsUnsupported`).
+- **`MockProvider`** (prototype posture stage only; check `E107`/`W107`),
+  with a tester page at the confirmation URL and `POST
+  payments/{id}/mock` (succeeded, failed, cancelled, expired, pending,
+  late_success, amount_mismatch, succeeded_silently).
+- **`YooKassaProvider`** (`providers/yookassa.py`, extra `[yookassa]`): API v3
+  payments (SBP, bank card, SberPay), `Idempotence-Key`, redirect or QR
+  confirmation, callbacks checked against the provider's published source
+  networks AND re-fetched, `waiting_for_capture` policy
+  (`YOOKASSA_WAITING_FOR_CAPTURE`), refunds, optional fiscal receipt builder.
+- **Per-scope merchant**: `MERCHANT_RESOLVER(scope_key)` → `Merchant`
+  (default reads `MERCHANTS`, secrets from the environment per call; never in
+  the database, never in `repr`). Journal `PaymentProviderEvent` without
+  payloads or secrets.
+- **Polling** `tasks.poll_payments` (every minute in
+  `get_billing_beat_schedule()`; `W108` when a beat host lacks it), bounded
+  per run, with exponential backoff per payment.
+- **HTTP**: `payments` (create / own list), `payments/options`,
+  `payments/quote`, `payments/scope` (capability holders; filters and
+  ordering), `payments/{id}` (`?refresh=true`), `payments/{id}/refund`,
+  `payments/{id}/mock`, `payments/callbacks/{provider}`. 18 error keys
+  (en/ru/es).
+- GDPR: export lists the subject's payments; erasure replaces `payer_id`
+  with the pseudonym and keeps the payment (`counts.payments`).
+
 ## [0.25.2] — 2026-11-27
 
 Patch. No migration, no consumer edit.

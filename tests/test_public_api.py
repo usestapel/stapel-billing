@@ -37,6 +37,10 @@ def test_all_lists_the_public_api():
         "DebitResult",
         "grant_credits",
         "resolve_account",
+        "Merchant",
+        "PaymentError",
+        "create_payment",
+        "record_settlement",
         "AccountNotFoundError",
         "AmbiguousAccountError",
     }
@@ -98,4 +102,4 @@ def test_package_import_pulls_no_django():
         timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "31"
+    assert proc.stdout.strip() == "35"

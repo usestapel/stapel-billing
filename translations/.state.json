@@ -4,6 +4,10 @@
       "hash": "d0485533de03f7fa",
       "origin": "seed:stapel-builtin"
     },
+    "error.400.idempotency_key_invalid": {
+      "hash": "15b9db4dfe99c75b",
+      "origin": "llm"
+    },
     "error.400.invalid_package": {
       "hash": "a664893c64c5223f",
       "origin": "seed:stapel-builtin"
@@ -20,12 +24,36 @@
       "hash": "7cdcc346290c0f03",
       "origin": "seed:stapel-builtin"
     },
+    "error.400.mock_outcome_invalid": {
+      "hash": "1502a3337e457ff7",
+      "origin": "llm"
+    },
+    "error.400.payment_items_invalid": {
+      "hash": "9f9fb2c6f9cf4956",
+      "origin": "llm"
+    },
+    "error.400.payment_items_mixed": {
+      "hash": "4a2e8ec1c22fd26c",
+      "origin": "llm"
+    },
+    "error.400.payment_method_unavailable": {
+      "hash": "c8db345b2b833a18",
+      "origin": "llm"
+    },
     "error.400.redirect_url_not_allowed": {
       "hash": "df93ae22f5f1a64e",
       "origin": "llm"
     },
     "error.400.redirect_url_not_configured": {
       "hash": "14933e9b44ea7152",
+      "origin": "llm"
+    },
+    "error.400.reference_type_unknown": {
+      "hash": "d07dc62370b03f09",
+      "origin": "llm"
+    },
+    "error.400.settlement_status_invalid": {
+      "hash": "2375d9e34f1ff809",
       "origin": "llm"
     },
     "error.402.insufficient_credits": {
@@ -35,6 +63,14 @@
     "error.403.forbidden_billing": {
       "hash": "3577985533f14c3c",
       "origin": "seed:stapel-builtin"
+    },
+    "error.403.payments_forbidden": {
+      "hash": "4fdd9df72de57082",
+      "origin": "llm"
+    },
+    "error.404.payment_not_found": {
+      "hash": "845fdd1e4800f3e6",
+      "origin": "llm"
     },
     "error.404.subscription_not_found": {
       "hash": "af68de250e564fbd",
@@ -52,13 +88,49 @@
       "hash": "687547e333bb140a",
       "origin": "seed:stapel-builtin"
     },
+    "error.409.idempotency_key_reused": {
+      "hash": "14756e6a68e2b964",
+      "origin": "llm"
+    },
     "error.409.no_billing_account": {
       "hash": "e613268ec455271f",
       "origin": "imported"
     },
+    "error.409.payment_amount_changed": {
+      "hash": "b365936e7b05abc7",
+      "origin": "llm"
+    },
+    "error.409.payment_not_refundable": {
+      "hash": "561a87515a44aef4",
+      "origin": "llm"
+    },
+    "error.409.payment_not_submitted": {
+      "hash": "d4c1846d0d34032f",
+      "origin": "llm"
+    },
+    "error.409.payments_unavailable": {
+      "hash": "c50e735b69caa6a0",
+      "origin": "llm"
+    },
+    "error.409.reference_not_payable": {
+      "hash": "7dcbd2d2df1108b7",
+      "origin": "llm"
+    },
+    "error.409.refund_amount_invalid": {
+      "hash": "6ab782c803e9797d",
+      "origin": "llm"
+    },
     "error.409.subscription_not_paid": {
       "hash": "dd0b8642be6296f1",
       "origin": "imported"
+    },
+    "error.502.payment_provider_unavailable": {
+      "hash": "e92ad667b7f2175c",
+      "origin": "llm"
+    },
+    "error.503.quote_unavailable": {
+      "hash": "276b92640dd8a2df",
+      "origin": "llm"
     }
   },
   "errors.ru": {
@@ -66,6 +138,10 @@
       "hash": "d0485533de03f7fa",
       "origin": "seed:stapel-builtin"
     },
+    "error.400.idempotency_key_invalid": {
+      "hash": "15b9db4dfe99c75b",
+      "origin": "llm"
+    },
     "error.400.invalid_package": {
       "hash": "a664893c64c5223f",
       "origin": "seed:stapel-builtin"
@@ -82,12 +158,36 @@
       "hash": "7cdcc346290c0f03",
       "origin": "seed:stapel-builtin"
     },
+    "error.400.mock_outcome_invalid": {
+      "hash": "1502a3337e457ff7",
+      "origin": "llm"
+    },
+    "error.400.payment_items_invalid": {
+      "hash": "9f9fb2c6f9cf4956",
+      "origin": "llm"
+    },
+    "error.400.payment_items_mixed": {
+      "hash": "4a2e8ec1c22fd26c",
+      "origin": "llm"
+    },
+    "error.400.payment_method_unavailable": {
+      "hash": "c8db345b2b833a18",
+      "origin": "llm"
+    },
     "error.400.redirect_url_not_allowed": {
       "hash": "df93ae22f5f1a64e",
       "origin": "llm"
     },
     "error.400.redirect_url_not_configured": {
       "hash": "14933e9b44ea7152",
+      "origin": "llm"
+    },
+    "error.400.reference_type_unknown": {
+      "hash": "d07dc62370b03f09",
+      "origin": "llm"
+    },
+    "error.400.settlement_status_invalid": {
+      "hash": "2375d9e34f1ff809",
       "origin": "llm"
     },
     "error.402.insufficient_credits": {
@@ -97,6 +197,14 @@
     "error.403.forbidden_billing": {
       "hash": "3577985533f14c3c",
       "origin": "seed:stapel-builtin"
+    },
+    "error.403.payments_forbidden": {
+      "hash": "4fdd9df72de57082",
+      "origin": "llm"
+    },
+    "error.404.payment_not_found": {
+      "hash": "845fdd1e4800f3e6",
+      "origin": "llm"
     },
     "error.404.subscription_not_found": {
       "hash": "af68de250e564fbd",
@@ -114,13 +222,49 @@
       "hash": "687547e333bb140a",
       "origin": "seed:stapel-builtin"
     },
+    "error.409.idempotency_key_reused": {
+      "hash": "14756e6a68e2b964",
+      "origin": "llm"
+    },
     "error.409.no_billing_account": {
       "hash": "e613268ec455271f",
       "origin": "imported"
     },
+    "error.409.payment_amount_changed": {
+      "hash": "b365936e7b05abc7",
+      "origin": "llm"
+    },
+    "error.409.payment_not_refundable": {
+      "hash": "561a87515a44aef4",
+      "origin": "llm"
+    },
+    "error.409.payment_not_submitted": {
+      "hash": "d4c1846d0d34032f",
+      "origin": "llm"
+    },
+    "error.409.payments_unavailable": {
+      "hash": "c50e735b69caa6a0",
+      "origin": "llm"
+    },
+    "error.409.reference_not_payable": {
+      "hash": "7dcbd2d2df1108b7",
+      "origin": "llm"
+    },
+    "error.409.refund_amount_invalid": {
+      "hash": "6ab782c803e9797d",
+      "origin": "llm"
+    },
     "error.409.subscription_not_paid": {
       "hash": "dd0b8642be6296f1",
       "origin": "imported"
+    },
+    "error.502.payment_provider_unavailable": {
+      "hash": "e92ad667b7f2175c",
+      "origin": "llm"
+    },
+    "error.503.quote_unavailable": {
+      "hash": "276b92640dd8a2df",
+      "origin": "llm"
     }
   }
 }

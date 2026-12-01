@@ -1,4 +1,24 @@
 {
+  "error.400.idempotency_key_invalid": {
+    "hash": "15b9db4dfe99c75b",
+    "text": "Требуется ключ идемпотентности длиной до 255 символов."
+  },
+  "error.400.mock_outcome_invalid": {
+    "hash": "1502a3337e457ff7",
+    "text": "Неизвестный исход тестового платежа."
+  },
+  "error.400.payment_items_invalid": {
+    "hash": "9f9fb2c6f9cf4956",
+    "text": "Платёж должен содержать от 1 до 50 различных позиций."
+  },
+  "error.400.payment_items_mixed": {
+    "hash": "4a2e8ec1c22fd26c",
+    "text": "Эти позиции относятся к разным получателям или валютам и не могут быть оплачены вместе."
+  },
+  "error.400.payment_method_unavailable": {
+    "hash": "c8db345b2b833a18",
+    "text": "Этот способ оплаты недоступен для данного получателя."
+  },
   "error.400.redirect_url_not_allowed": {
     "hash": "df93ae22f5f1a64e",
     "text": "Origin этого URL перенаправления не входит в список разрешённых для данной установки."
@@ -7,12 +27,64 @@
     "hash": "14933e9b44ea7152",
     "text": "redirect_url не передан в запросе, а запасной URL не настроен."
   },
+  "error.400.reference_type_unknown": {
+    "hash": "d07dc62370b03f09",
+    "text": "Этот вид позиции нельзя оплатить здесь."
+  },
+  "error.400.settlement_status_invalid": {
+    "hash": "2375d9e34f1ff809",
+    "text": "Неизвестный статус зачёта."
+  },
   "error.403.network_blocked": {
     "hash": "73418e2ec86c7544",
     "text": "Запросы из этой сети не разрешены."
   },
+  "error.403.payments_forbidden": {
+    "hash": "4fdd9df72de57082",
+    "text": "Вы не можете просматривать эти платежи или управлять ими."
+  },
   "error.403.verification_enrollment_required": {
     "hash": "726adb4e63e9ae80",
     "text": "Требуется регистрация фактора подтверждения."
+  },
+  "error.404.payment_not_found": {
+    "hash": "845fdd1e4800f3e6",
+    "text": "Платёж не найден."
+  },
+  "error.409.idempotency_key_reused": {
+    "hash": "14756e6a68e2b964",
+    "text": "Этот ключ идемпотентности уже использован для другого запроса."
+  },
+  "error.409.payment_amount_changed": {
+    "hash": "b365936e7b05abc7",
+    "text": "Сумма к оплате изменилась; подтвердите новую сумму."
+  },
+  "error.409.payment_not_refundable": {
+    "hash": "561a87515a44aef4",
+    "text": "Вернуть можно только успешный платёж."
+  },
+  "error.409.payment_not_submitted": {
+    "hash": "d4c1846d0d34032f",
+    "text": "Платёж ещё не передан платёжному провайдеру."
+  },
+  "error.409.payments_unavailable": {
+    "hash": "c50e735b69caa6a0",
+    "text": "Онлайн-оплата для этого получателя недоступна."
+  },
+  "error.409.reference_not_payable": {
+    "hash": "7dcbd2d2df1108b7",
+    "text": "Одну или несколько позиций сейчас нельзя оплатить."
+  },
+  "error.409.refund_amount_invalid": {
+    "hash": "6ab782c803e9797d",
+    "text": "Сумма возврата превышает доступную к возврату."
+  },
+  "error.502.payment_provider_unavailable": {
+    "hash": "e92ad667b7f2175c",
+    "text": "Платёжный провайдер не ответил; повторите запрос с тем же ключом идемпотентности."
+  },
+  "error.503.quote_unavailable": {
+    "hash": "276b92640dd8a2df",
+    "text": "Сейчас не удалось определить сумму к оплате."
   }
 }

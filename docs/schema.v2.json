@@ -220,6 +220,911 @@
         }
       }
     },
+    "/billing/api/v1/payments": {
+      "get": {
+        "operationId": "billing_api_v1_payments_list",
+        "description": "Create a payment (POST) or list the caller's own payments (GET).\n\n**Permissions:** `IsAuthenticated`",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "created_from",
+            "schema": {
+              "type": "string"
+            },
+            "description": "ISO date or datetime, inclusive."
+          },
+          {
+            "in": "query",
+            "name": "created_to",
+            "schema": {
+              "type": "string"
+            },
+            "description": "ISO date (inclusive day) or datetime (exclusive)."
+          },
+          {
+            "in": "query",
+            "name": "facet",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "key:value, repeatable (all must match)."
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "1..100, default 20."
+          },
+          {
+            "in": "query",
+            "name": "max_amount_minor",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "method",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated methods."
+          },
+          {
+            "in": "query",
+            "name": "min_amount_minor",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "needs_review",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ordering",
+            "schema": {
+              "type": "string"
+            },
+            "description": "created_at, amount_minor, status, succeeded_at; prefix - for descending. Default -created_at."
+          },
+          {
+            "in": "query",
+            "name": "reference_key",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reference_type",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "settlement_status",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated settlement statuses."
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated statuses."
+          }
+        ],
+        "tags": [
+          "Payments"
+        ],
+        "security": [
+          {
+            "JWTCookieAuth": []
+          },
+          {
+            "JWTBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentListResponse"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "x-stapel-pagination": {
+          "style": "offset",
+          "items": "results",
+          "params": [
+            "limit",
+            "offset"
+          ]
+        }
+      },
+      "post": {
+        "operationId": "billing_api_v1_payments_create",
+        "description": "Create a payment (POST) or list the caller's own payments (GET).\n\n**Permissions:** `IsAuthenticated`",
+        "tags": [
+          "Payments"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentCreateRequest"
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentCreateRequest"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "JWTCookieAuth": []
+          },
+          {
+            "JWTBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-stapel-errors": [
+              "error.400.idempotency_key_invalid",
+              "error.400.payment_items_invalid",
+              "error.400.payment_items_mixed",
+              "error.400.payment_method_unavailable",
+              "error.400.redirect_url_not_allowed",
+              "error.400.redirect_url_not_configured",
+              "error.400.reference_type_unknown"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Conflict",
+            "x-stapel-errors": [
+              "error.409.idempotency_key_reused",
+              "error.409.payment_amount_changed",
+              "error.409.payments_unavailable",
+              "error.409.reference_not_payable"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Bad Gateway",
+            "x-stapel-errors": [
+              "error.502.payment_provider_unavailable"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Service Unavailable",
+            "x-stapel-errors": [
+              "error.503.quote_unavailable"
+            ]
+          }
+        }
+      }
+    },
+    "/billing/api/v1/payments/{payment_id}": {
+      "get": {
+        "operationId": "billing_api_v1_payments_retrieve",
+        "description": "One payment, for its payer or a holder of the view capability.\n\n``?refresh=true`` asks the provider for the current status first (at\nmost every ``PAYMENT_REFRESH_MIN_SECONDS``) — what the app calls after\nthe payer comes back from the provider page.\n\n**Permissions:** `IsAuthenticated`",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "payment_id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "tags": [
+          "Payments"
+        ],
+        "security": [
+          {
+            "JWTCookieAuth": []
+          },
+          {
+            "JWTBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-stapel-errors": [
+              "error.404.payment_not_found"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Bad Gateway",
+            "x-stapel-errors": [
+              "error.502.payment_provider_unavailable"
+            ]
+          }
+        }
+      }
+    },
+    "/billing/api/v1/payments/{payment_id}/mock": {
+      "post": {
+        "operationId": "billing_api_v1_payments_mock_create",
+        "description": "Drive the mock provider for one payment (payer or staff; prototype only).\n\n**Permissions:** `IsAuthenticated`",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "payment_id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true
+          }
+        ],
+        "tags": [
+          "Payments"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentMockRequest"
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentMockRequest"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentMockRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "JWTCookieAuth": []
+          },
+          {
+            "JWTBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentMockResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-stapel-errors": [
+              "error.400.mock_outcome_invalid"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-stapel-errors": [
+              "error.404.payment_not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Conflict",
+            "x-stapel-errors": [
+              "error.409.payment_not_submitted"
+            ]
+          }
+        }
+      }
+    },
+    "/billing/api/v1/payments/{payment_id}/refund": {
+      "post": {
+        "operationId": "billing_api_v1_payments_refund_create",
+        "description": "Refund (part of) a succeeded payment — holders of the refund capability.\n\n**Permissions:** `IsAuthenticated`",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "payment_id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true
+          }
+        ],
+        "tags": [
+          "Payments"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentRefundRequest"
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentRefundRequest"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentRefundRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "JWTCookieAuth": []
+          },
+          {
+            "JWTBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentRefundResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-stapel-errors": [
+              "error.400.idempotency_key_invalid"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-stapel-errors": [
+              "error.403.payments_forbidden"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Not Found",
+            "x-stapel-errors": [
+              "error.404.payment_not_found"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Conflict",
+            "x-stapel-errors": [
+              "error.409.idempotency_key_reused",
+              "error.409.payment_not_refundable",
+              "error.409.payments_unavailable",
+              "error.409.refund_amount_invalid"
+            ]
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Bad Gateway",
+            "x-stapel-errors": [
+              "error.502.payment_provider_unavailable"
+            ]
+          }
+        }
+      }
+    },
+    "/billing/api/v1/payments/callbacks/{provider}": {
+      "post": {
+        "operationId": "billing_api_v1_payments_callbacks_create",
+        "description": "A provider's payment callback (YooKassa: HTTP notifications).\n\nNot a user surface: the provider authenticates nobody. The provider's\ntransport check runs first (YooKassa: the source address), then the\npayment is re-fetched with the recipient's credentials; the body is\nnever believed for money. 200 = processed, 403 = not from the provider,\n503 = could not measure now (the provider redelivers).\n\n**Permissions:** `AllowAny`",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "provider",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "tags": [
+          "Payments"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentCallbackResponse"
+                }
+              }
+            },
+            "description": ""
+          }
+        }
+      }
+    },
+    "/billing/api/v1/payments/options": {
+      "get": {
+        "operationId": "billing_api_v1_payments_options_retrieve",
+        "description": "Does this scope take online payments, which methods, to whom.\n\n**Permissions:** `IsAuthenticated`",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope_key",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "tags": [
+          "Payments"
+        ],
+        "security": [
+          {
+            "JWTCookieAuth": []
+          },
+          {
+            "JWTBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentOptionsResponse"
+                }
+              }
+            },
+            "description": ""
+          }
+        }
+      }
+    },
+    "/billing/api/v1/payments/quote": {
+      "post": {
+        "operationId": "billing_api_v1_payments_quote_create",
+        "description": "Price a set of items on the server, without creating a payment.\n\n**Permissions:** `IsAuthenticated`",
+        "tags": [
+          "Payments"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentQuoteRequest"
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentQuoteRequest"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/PaymentQuoteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "security": [
+          {
+            "JWTCookieAuth": []
+          },
+          {
+            "JWTBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentQuoteResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "x-stapel-errors": [
+              "error.400.payment_items_invalid",
+              "error.400.payment_items_mixed",
+              "error.400.reference_type_unknown"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Conflict",
+            "x-stapel-errors": [
+              "error.409.reference_not_payable"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Service Unavailable",
+            "x-stapel-errors": [
+              "error.503.quote_unavailable"
+            ]
+          }
+        }
+      }
+    },
+    "/billing/api/v1/payments/scope": {
+      "get": {
+        "operationId": "billing_api_v1_payments_scope_retrieve",
+        "description": "A scope's payments, for holders of ``PAYMENTS_VIEW_CAPABILITY`` there.\n\n**Permissions:** `IsAuthenticated`",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "created_from",
+            "schema": {
+              "type": "string"
+            },
+            "description": "ISO date or datetime, inclusive."
+          },
+          {
+            "in": "query",
+            "name": "created_to",
+            "schema": {
+              "type": "string"
+            },
+            "description": "ISO date (inclusive day) or datetime (exclusive)."
+          },
+          {
+            "in": "query",
+            "name": "facet",
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "description": "key:value, repeatable (all must match)."
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "type": "integer"
+            },
+            "description": "1..100, default 20."
+          },
+          {
+            "in": "query",
+            "name": "max_amount_minor",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "method",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated methods."
+          },
+          {
+            "in": "query",
+            "name": "min_amount_minor",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "needs_review",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ordering",
+            "schema": {
+              "type": "string"
+            },
+            "description": "created_at, amount_minor, status, succeeded_at; prefix - for descending. Default -created_at."
+          },
+          {
+            "in": "query",
+            "name": "payer_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reference_key",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "reference_type",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope_key",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "in": "query",
+            "name": "settlement_status",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated settlement statuses."
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Comma-separated statuses."
+          }
+        ],
+        "tags": [
+          "Payments"
+        ],
+        "security": [
+          {
+            "JWTCookieAuth": []
+          },
+          {
+            "JWTBearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PaymentListResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "x-stapel-errors": [
+              "error.403.payments_forbidden"
+            ]
+          }
+        },
+        "x-stapel-pagination": {
+          "style": "offset",
+          "items": "results",
+          "params": [
+            "limit",
+            "offset"
+          ]
+        }
+      }
+    },
     "/billing/api/v1/portal": {
       "get": {
         "operationId": "billing_api_v1_portal_retrieve",
@@ -933,6 +1838,558 @@
             "nullable": true
           }
         }
+      },
+      "PaymentCallbackResponse": {
+        "type": "object",
+        "description": "Acknowledgement to the provider (its body is ignored by the provider).",
+        "properties": {
+          "status": {
+            "type": "string",
+            "description": "applied | duplicate | stale | review | conflict | unmatched | rejected | error"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "PaymentConfirmationResponse": {
+        "type": "object",
+        "description": "What the payer opens to pay.",
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "redirect | qr | mobile_application"
+          },
+          "url": {
+            "type": "string",
+            "nullable": true,
+            "description": "The provider page to open (redirect)"
+          },
+          "qr_payload": {
+            "type": "string",
+            "nullable": true,
+            "description": "The payload to render as a QR code (qr)"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "PaymentCreateRequest": {
+        "type": "object",
+        "description": "Create (or resume) a payment for one or more references.\n\nThe amount is never taken from the client: every item is quoted on the\nserver. ``expected_amount_minor`` is the total the client SHOWED; when\nthe fresh quote differs the payment is refused with 409\n``payment_amount_changed`` and the new numbers, so the payer confirms\nthe new total.",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentItemRequest"
+            },
+            "description": "1..50 distinct references of one recipient"
+          },
+          "method": {
+            "type": "string",
+            "description": "Payment method offered by the recipient",
+            "example": "sbp"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "One key per payment attempt; a retry with the same key returns the same payment",
+            "example": "6b1c0f4e-8a1e-4c67-9b51-0d3c2a4f6e11"
+          },
+          "return_url": {
+            "type": "string",
+            "nullable": true,
+            "description": "Where the provider sends the payer back (allowlisted origin or app deep-link prefix)"
+          },
+          "expected_amount_minor": {
+            "type": "integer",
+            "nullable": true,
+            "description": "The total the client displayed, in minor units"
+          },
+          "confirmation": {
+            "type": "string",
+            "description": "redirect (a URL to open) or qr (a QR payload to show)"
+          }
+        },
+        "required": [
+          "idempotency_key",
+          "items",
+          "method"
+        ]
+      },
+      "PaymentItemRequest": {
+        "type": "object",
+        "description": "One host reference to pay for.",
+        "properties": {
+          "reference_type": {
+            "type": "string",
+            "description": "A type declared in REFERENCE_TYPES",
+            "example": "acme.invoice"
+          },
+          "reference_key": {
+            "type": "string",
+            "description": "The host's id of the reference",
+            "example": 1042
+          }
+        },
+        "required": [
+          "reference_key",
+          "reference_type"
+        ]
+      },
+      "PaymentItemResponse": {
+        "type": "object",
+        "description": "One reference a payment pays for, at the quoted amount.",
+        "properties": {
+          "reference_type": {
+            "type": "string",
+            "description": "Host reference type"
+          },
+          "reference_key": {
+            "type": "string",
+            "description": "Host reference id"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "description": "Quoted amount in minor units"
+          },
+          "description": {
+            "type": "string",
+            "description": "Host-provided description (payment purpose)"
+          },
+          "facets": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Host labels for filtering (e.g. which unit the item belongs to)"
+          }
+        },
+        "required": [
+          "amount_minor",
+          "description",
+          "reference_key",
+          "reference_type"
+        ]
+      },
+      "PaymentListResponse": {
+        "type": "object",
+        "description": "A page of payments, newest first unless ``ordering`` says otherwise.",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentResponse"
+            },
+            "description": "The page"
+          },
+          "count": {
+            "type": "integer",
+            "description": "Payments matching the filters"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size"
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Page start"
+          }
+        },
+        "required": [
+          "count",
+          "limit",
+          "offset",
+          "results"
+        ],
+        "x-stapel-pagination": {
+          "style": "offset",
+          "items": "results"
+        }
+      },
+      "PaymentMockRequest": {
+        "type": "object",
+        "description": "Drive the mock provider (prototype posture only).",
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "description": "succeeded | failed | cancelled | expired | pending | late_success | amount_mismatch | succeeded_silently"
+          }
+        },
+        "required": [
+          "outcome"
+        ]
+      },
+      "PaymentMockResponse": {
+        "type": "object",
+        "description": "What the mock callback did.",
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "description": "applied | duplicate | stale | review | conflict | silent"
+          },
+          "payment": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PaymentResponse"
+              }
+            ],
+            "description": "The payment after the callback"
+          }
+        },
+        "required": [
+          "outcome",
+          "payment"
+        ]
+      },
+      "PaymentOptionsResponse": {
+        "type": "object",
+        "description": "Whether a scope takes online payments, and how.",
+        "properties": {
+          "scope_key": {
+            "type": "string",
+            "description": "Recipient scope"
+          },
+          "available": {
+            "type": "boolean",
+            "description": "Online payment is possible now"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why not, when not available"
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Methods offered"
+          },
+          "recipient_name": {
+            "type": "string",
+            "description": "Who receives the money"
+          },
+          "currency": {
+            "type": "string",
+            "description": "Settlement currency"
+          },
+          "test": {
+            "type": "boolean",
+            "description": "Test account (no real money)"
+          }
+        },
+        "required": [
+          "available",
+          "currency",
+          "methods",
+          "reason",
+          "recipient_name",
+          "scope_key",
+          "test"
+        ]
+      },
+      "PaymentQuoteItemResponse": {
+        "type": "object",
+        "description": "One item's quote.",
+        "properties": {
+          "reference_type": {
+            "type": "string",
+            "description": "Host reference type"
+          },
+          "reference_key": {
+            "type": "string",
+            "description": "Host reference id"
+          },
+          "payable": {
+            "type": "boolean",
+            "description": "Whether it can be paid now"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "description": "Amount due in minor units (0 when not payable)"
+          },
+          "currency": {
+            "type": "string",
+            "description": "ISO 4217"
+          },
+          "description": {
+            "type": "string",
+            "description": "Payment purpose"
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why not payable (host's word), empty when payable"
+          }
+        },
+        "required": [
+          "amount_minor",
+          "currency",
+          "description",
+          "payable",
+          "reason",
+          "reference_key",
+          "reference_type"
+        ]
+      },
+      "PaymentQuoteRequest": {
+        "type": "object",
+        "description": "Items to price before paying (no payment is created).",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentItemRequest"
+            },
+            "description": "1..50 distinct references"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "PaymentQuoteResponse": {
+        "type": "object",
+        "description": "The server's total for a set of items and whether it can be paid online.",
+        "properties": {
+          "scope_key": {
+            "type": "string",
+            "description": "Recipient scope"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "description": "Total due in minor units"
+          },
+          "currency": {
+            "type": "string",
+            "description": "ISO 4217"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentQuoteItemResponse"
+            },
+            "description": "Per-item quotes"
+          },
+          "available": {
+            "type": "boolean",
+            "description": "Online payment is possible for this recipient now"
+          },
+          "unavailable_reason": {
+            "type": "string",
+            "description": "Why not (not_configured, disabled, credentials_missing, ...)"
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Methods the recipient offers"
+          },
+          "recipient_name": {
+            "type": "string",
+            "description": "Who receives the money"
+          }
+        },
+        "required": [
+          "amount_minor",
+          "available",
+          "currency",
+          "items",
+          "methods",
+          "recipient_name",
+          "scope_key",
+          "unavailable_reason"
+        ]
+      },
+      "PaymentRefundRequest": {
+        "type": "object",
+        "description": "Refund (part of) a succeeded payment.",
+        "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "description": "One key per refund; a retry returns the same refund"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Amount to refund; omitted = everything still refundable"
+          },
+          "reason": {
+            "type": "string",
+            "nullable": true,
+            "description": "Free-text reason kept with the refund"
+          }
+        },
+        "required": [
+          "idempotency_key"
+        ]
+      },
+      "PaymentRefundResponse": {
+        "type": "object",
+        "description": "A refund and its provider status.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Refund UUID"
+          },
+          "payment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The refunded payment"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "description": "Refunded amount"
+          },
+          "status": {
+            "type": "string",
+            "description": "pending | succeeded | failed"
+          },
+          "provider_ref": {
+            "type": "string",
+            "description": "The provider's refund id"
+          },
+          "created_at": {
+            "type": "string",
+            "description": "ISO 8601"
+          }
+        },
+        "required": [
+          "amount_minor",
+          "created_at",
+          "id",
+          "payment_id",
+          "provider_ref",
+          "status"
+        ]
+      },
+      "PaymentResponse": {
+        "type": "object",
+        "description": "A payment and its measured state.\n\n``status`` is the provider's verdict (created, pending, succeeded,\nfailed, cancelled, expired); ``settlement_status`` is what the\nreference owner did with the money (pending, settled, needs_review).\nA succeeded payment is not \"paid off\" until it is settled.\n``needs_review`` marks a provider answer that contradicted the record\n(``review_reason``: late_success, amount_mismatch, currency_mismatch,\nrecipient_mismatch, status_after_success, repeat_reference_payment,\nheld_amount_mismatch).",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Payment UUID"
+          },
+          "status": {
+            "type": "string",
+            "description": "Bank status"
+          },
+          "status_reason": {
+            "type": "string",
+            "description": "Provider's reason for a failure/cancellation, when given"
+          },
+          "settlement_status": {
+            "type": "string",
+            "description": "Reference owner's settlement result"
+          },
+          "needs_review": {
+            "type": "boolean",
+            "description": "A contradiction is waiting for a person"
+          },
+          "review_reason": {
+            "type": "string",
+            "description": "Why"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "description": "Total in minor units"
+          },
+          "currency": {
+            "type": "string",
+            "description": "ISO 4217"
+          },
+          "method": {
+            "type": "string",
+            "description": "Payment method"
+          },
+          "provider": {
+            "type": "string",
+            "description": "Provider name"
+          },
+          "provider_ref": {
+            "type": "string",
+            "description": "The provider's payment id (for reconciliation)"
+          },
+          "scope_key": {
+            "type": "string",
+            "description": "The recipient's scope"
+          },
+          "payer_id": {
+            "type": "string",
+            "description": "Who paid"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PaymentItemResponse"
+            },
+            "description": "What was paid for"
+          },
+          "confirmation": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PaymentConfirmationResponse"
+              }
+            ],
+            "nullable": true,
+            "description": "What to open to pay (absent once finished or before the provider answered)"
+          },
+          "refunded_minor": {
+            "type": "integer",
+            "description": "Refunded so far"
+          },
+          "test": {
+            "type": "boolean",
+            "description": "The recipient's account is a test account"
+          },
+          "simulated": {
+            "type": "boolean",
+            "description": "Mock provider; no money moved"
+          },
+          "created_at": {
+            "type": "string",
+            "description": "ISO 8601"
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "ISO 8601"
+          },
+          "succeeded_at": {
+            "type": "string",
+            "nullable": true,
+            "description": "ISO 8601 when the provider confirmed the money"
+          },
+          "finished_at": {
+            "type": "string",
+            "nullable": true,
+            "description": "ISO 8601 when the payment reached a final status"
+          }
+        },
+        "required": [
+          "amount_minor",
+          "confirmation",
+          "created_at",
+          "currency",
+          "id",
+          "items",
+          "method",
+          "needs_review",
+          "payer_id",
+          "provider",
+          "provider_ref",
+          "refunded_minor",
+          "review_reason",
+          "scope_key",
+          "settlement_status",
+          "simulated",
+          "status",
+          "status_reason",
+          "test",
+          "updated_at"
+        ]
       },
       "PlanResponse": {
         "type": "object",

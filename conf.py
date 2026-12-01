@@ -148,6 +148,59 @@ DEFAULTS = {
     # wallet instead of moved; the survivor keeps its own grants. An empty
     # list moves every lot.
     "MERGE_FORFEIT_LOT_SOURCES": ["grant"],
+    # ── Reference payments (payments.py, since 0.26.0) ──────────────────
+    # MERGE registry {reference_type: {quote_function | quote_callable,
+    # allow_repeat_payments?}}. A type not declared here cannot be paid for.
+    "REFERENCE_TYPES": {},
+    # MERGE registry {name: dotted path to a PaymentProvider} over the
+    # built-ins "mock" and "yookassa"; a merchant names its provider by key.
+    "REFERENCE_PROVIDERS": {},
+    # callable(scope_key) -> Merchant | mapping | None. The default reads
+    # MERCHANTS below; secrets come from the environment per call.
+    "MERCHANT_RESOLVER": "stapel_billing.merchants.settings_merchant_resolver",
+    # {scope_key | "*": {provider, account_id, secret_env, methods, enabled,
+    # test, recipient_name, currency, options}} for the default resolver.
+    "MERCHANTS": {},
+    # Who may see a scope's payments and refund them: dotted path to a
+    # payments.PaymentScopeProvider (has_capability(request, scope_key, cap)).
+    "PAYMENT_SCOPE_PROVIDER": "stapel_billing.payments.StaffPaymentScopeProvider",
+    "PAYMENTS_VIEW_CAPABILITY": "billing.payments.view",
+    "PAYMENTS_REFUND_CAPABILITY": "billing.payments.refund",
+    # Where the payer returns after the provider page when the request names
+    # no return_url. Empty -> FRONTEND_URL + "/billing/payments".
+    "PAYMENT_RETURN_URL": "",
+    # Exact prefixes a request-supplied return_url may start with on top of
+    # the redirect origin allowlist — the app deep link ("acme://payments/").
+    "PAYMENT_RETURN_URL_PREFIXES": [],
+    # Polling for lost callbacks: first check this many seconds after
+    # creation, then doubling up to the ceiling; stop after GIVE_UP.
+    "PAYMENT_POLL_FIRST_SECONDS": 60,
+    "PAYMENT_POLL_MAX_INTERVAL_SECONDS": 1800,
+    "PAYMENT_POLL_GIVE_UP_SECONDS": 3 * 24 * 3600,
+    # One poll run stops after this many payments or seconds (whichever first).
+    "PAYMENT_POLL_BATCH": 100,
+    "PAYMENT_POLL_BUDGET_SECONDS": 50,
+    # A payer's "refresh status" asks the provider at most this often.
+    "PAYMENT_REFRESH_MIN_SECONDS": 10,
+    # YooKassa: API root, timeout, callback source networks, and what to do
+    # with a payment the provider holds for capture although it was created
+    # with capture=true: "capture" (take it — the payer already paid) or
+    # "wait" (leave pending; the provider cancels it at its deadline).
+    "YOOKASSA_API_URL": "https://api.yookassa.ru/v3",
+    "YOOKASSA_TIMEOUT_SECONDS": 15,
+    "YOOKASSA_CALLBACK_NETWORKS": [
+        "185.71.76.0/27",
+        "185.71.77.0/27",
+        "77.75.153.0/25",
+        "77.75.156.11/32",
+        "77.75.156.35/32",
+        "77.75.154.128/25",
+        "2a02:5180::/32",
+    ],
+    "YOOKASSA_WAITING_FOR_CAPTURE": "capture",
+    # Optional callable(payment, merchant) -> dict | None: the fiscal receipt
+    # object sent with a create, for merchants whose account requires one.
+    "YOOKASSA_RECEIPT_BUILDER": "",
 }
 
 billing_settings = AppSettings(
@@ -157,6 +210,8 @@ billing_settings = AppSettings(
         "PAYMENT_PROVIDER",
         "PLAN_BUNDLE_ENTITLEMENTS",
         "INTERNAL_ACCOUNT_RESOLVER",
+        "MERCHANT_RESOLVER",
+        "PAYMENT_SCOPE_PROVIDER",
     ),
     # PAYMENT_PROVIDER decides which class handles money — checkout,
     # subscriptions, webhook verification. The name is generic enough that a
@@ -177,6 +232,14 @@ billing_settings = AppSettings(
         "PAYMENT_PROVIDER",
         "PLAN_BUNDLE_ENTITLEMENTS",
         "INTERNAL_ACCOUNT_RESOLVER",
+        # Where money goes and who may see it: same authority, same rule.
+        "MERCHANT_RESOLVER",
+        "MERCHANTS",
+        "REFERENCE_TYPES",
+        "REFERENCE_PROVIDERS",
+        "PAYMENT_SCOPE_PROVIDER",
+        "YOOKASSA_API_URL",
+        "YOOKASSA_CALLBACK_NETWORKS",
     ),
 )
 

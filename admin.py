@@ -12,6 +12,12 @@ from .models import (
     CreditDebt,
     CreditHold,
     CreditLot,
+    MockProviderObject,
+    Payment,
+    PaymentItem,
+    PaymentProviderEvent,
+    PaymentRefund,
+    PaymentStatusChange,
     StripeWebhookEvent,
     Subscription,
     Transaction,
@@ -489,3 +495,67 @@ class StripeWebhookEventAdmin(StapelModelAdmin):
     list_display = ["stripe_event_id", "event_type", "processed_at", "received_at"]
     list_filter = ["event_type"]
     search_fields = ["stripe_event_id"]
+
+
+# ─── Reference payments: read-only ────────────────────────────────────
+#
+# A payment's status moves only through payments.apply_snapshot, under the
+# row lock and with its fact emitted in the same transaction. An admin edit
+# would change the status without the fact and without the measurement, so
+# every field here is read-only and nothing is added or deleted by hand.
+
+
+class _ReadOnlyAdminMixin:
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class PaymentItemInline(_ReadOnlyAdminMixin, admin.TabularInline):
+    model = PaymentItem
+    extra = 0
+    fields = ["reference_type", "reference_key", "amount_minor", "description"]
+    readonly_fields = fields
+
+
+class PaymentStatusChangeInline(_ReadOnlyAdminMixin, admin.TabularInline):
+    model = PaymentStatusChange
+    extra = 0
+    fields = ["created_at", "from_status", "to_status", "applied", "reason", "source", "provider_status"]
+    readonly_fields = fields
+
+
+@admin.register(Payment)
+class PaymentAdmin(_ReadOnlyAdminMixin, StapelModelAdmin):
+    list_display = ["id", "scope_key", "status", "settlement_status", "needs_review",
+                    "amount_minor", "currency", "method", "provider", "created_at"]
+    list_filter = ["status", "settlement_status", "needs_review", "provider", "method"]
+    search_fields = ["id", "provider_ref", "scope_key", "payer_id"]
+    inlines = [PaymentItemInline, PaymentStatusChangeInline]
+
+    def get_readonly_fields(self, request, obj=None):
+        return [f.name for f in Payment._meta.fields]
+
+
+@admin.register(PaymentRefund)
+class PaymentRefundAdmin(_ReadOnlyAdminMixin, StapelModelAdmin):
+    list_display = ["id", "payment", "amount_minor", "status", "created_at"]
+    list_filter = ["status"]
+
+
+@admin.register(PaymentProviderEvent)
+class PaymentProviderEventAdmin(_ReadOnlyAdminMixin, StapelModelAdmin):
+    list_display = ["received_at", "provider", "provider_ref", "event_type", "source",
+                    "source_ip", "verified", "outcome", "reason"]
+    list_filter = ["provider", "source", "outcome", "verified"]
+    search_fields = ["provider_ref"]
+
+
+@admin.register(MockProviderObject)
+class MockProviderObjectAdmin(_ReadOnlyAdminMixin, StapelModelAdmin):
+    list_display = ["provider_ref", "payment_id", "status", "amount_minor", "currency"]

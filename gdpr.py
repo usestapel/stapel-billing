@@ -102,8 +102,29 @@ class BillingGDPRProvider(GDPRProvider):
         except Subscription.DoesNotExist:
             sub_data = {}
 
+        from .models import Payment
+
+        payments = []
+        for p in Payment.objects.filter(payer_id=str(user_id)).prefetch_related('items'):
+            payments.append({
+                'id': str(p.id),
+                'status': p.status,
+                'amount_minor': p.amount_minor,
+                'currency': p.currency,
+                'method': p.method,
+                'scope_key': p.scope_key,
+                'created_at': p.created_at.isoformat(),
+                'succeeded_at': p.succeeded_at.isoformat() if p.succeeded_at else None,
+                'items': [
+                    {'reference_type': i.reference_type, 'reference_key': i.reference_key,
+                     'amount_minor': i.amount_minor, 'description': i.description}
+                    for i in p.items.all()
+                ],
+            })
+
         return {
             'wallet':       wallet_data,
+            'payments':     payments,
             'credit_lots':  _serialize_dates(lots),
             'credit_holds': _serialize_dates(holds),
             'credit_debts': _serialize_dates(debts),
@@ -326,6 +347,7 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
         'credit_holds': 0,
         'credit_debts': 0,
         'webhook_events': 0,
+        'payments': 0,
     }
 
     customer_ids: list[str] = []
@@ -359,6 +381,13 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
         )
 
     counts['webhook_events'] = _scrub_webhook_payloads(customer_ids, subscription_ids)
+    # Reference payments: the payer is detached, the payment (amounts,
+    # references, provider ids, statuses) is the recipient's financial record.
+    from .models import Payment
+
+    counts['payments'] = Payment.objects.filter(payer_id=key).update(
+        payer_id=pseudonymize(key)
+    )
     return counts
 
 

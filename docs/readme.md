@@ -18,6 +18,17 @@ Register the beat schedule (or run the three callables in `stapel_billing.tasks`
 from your own cron): credits granted with an expiry only expire because
 something runs. System check `stapel_billing.W105` says so if nothing does.
 
+## Paying for host references
+
+Besides credits, a payment can pay for **N references the host owns** in one
+go (an invoice, a fee, a booking — billing never learns which). The host
+declares each reference type with a quote Function, billing prices every item
+server-side, sends the payment to the scope's merchant (`MERCHANT_RESOLVER`),
+and announces `payment.completed` / `payment.failed` / `payment.needs_review`
+with the items; the host settles. Providers: `mock` (prototype posture) and
+`yookassa` (`pip install "stapel-billing[yookassa]"`). See MODULE.md,
+**Reference payments**.
+
 ## Wallets are lots
 
 A wallet is a set of `CreditLot` rows — each one knows where its credits came
