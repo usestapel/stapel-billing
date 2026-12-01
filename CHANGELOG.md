@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.26.0] — unreleased
+## [0.26.0] — 2026-12-02
 
 Minor: reference payments — one payment for N host-owned references, through a
 per-scope merchant. New tables (migration `0011`, expand-only), new endpoints,
