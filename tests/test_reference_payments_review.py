@@ -276,3 +276,27 @@ def test_two_payments_for_one_reference_succeeding_together_raise_review(setting
     review = _ref_events("payment.needs_review")
     assert len(completed) == 1, completed
     assert len(review) == 1 and review[0][1]["review_reason"] == "repeat_reference_payment"
+
+
+# ─── The seam other modules read ─────────────────────────────────────
+
+
+def test_only_a_single_item_payment_carries_the_top_level_reference(setup):
+    """Order/reservation consumers act on the top-level ``reference_type`` only.
+
+    It is the declared type of the payment's ONLY item, priced by that type's
+    quote — never another type's, never one of several items.
+    """
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    host.add_invoice("inv-2", scope=host.SCOPE_B)
+    single, _ = _create(keys=("inv-1",), key="k-1")
+    double, _ = _create(keys=("inv-1", "inv-2"), key="k-2")
+    for p in (single, double):
+        STATE.set_status(p.provider_ref, "succeeded")
+        _callback(STATE.notification(p.provider_ref))
+    by_id = {pl["payment_id"]: pl for _, pl in _ref_events()}
+    one, two = by_id[str(single.id)], by_id[str(double.id)]
+    assert (one["reference_type"], one["reference_key"]) == (host.REFERENCE_TYPE, "inv-1")
+    assert one["amount"] == "4500.00" and one["currency"] == "RUB"
+    assert "reference_type" not in two and "reference_key" not in two
+    assert [i["reference_key"] for i in two["items"]] == ["inv-1", "inv-2"]

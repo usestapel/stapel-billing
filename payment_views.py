@@ -605,6 +605,11 @@ class MockCheckoutPageView(View):
     and answers 404 everywhere else.
     """
 
+    stapel_contract_exempt = (
+        "an HTML tester page standing in for a provider's checkout page; "
+        "prototype stage only, never called by a generated client"
+    )
+
     def _payment(self, provider_ref):
         from .models import Payment
         from .providers.mock import mock_allowed
