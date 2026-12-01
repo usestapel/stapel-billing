@@ -20,7 +20,6 @@ config, not a second copy of it").
 """
 from __future__ import annotations
 
-import os
 
 from stapel_core.testing import test_database
 
@@ -99,6 +98,10 @@ def settings_kwargs(
         # verbatim by this extraction (the pre-extraction conftest never set it).
         rest_framework = None
 
+    # stapel_core.testing owns the STAPEL_TEST_DATABASE_URL switch; whether a
+    # real server was chosen is read from its answer, not from a second read
+    # of the environment.
+    database = test_database()
     kwargs = dict(
         SECRET_KEY="test-secret-key-not-for-production",
         INSTALLED_APPS=installed_apps,
@@ -109,7 +112,7 @@ def settings_kwargs(
         # while Postgres refused the INSERT and the webhook answered 500.
         # The column-width regression therefore has to be able to run
         # against a real server; it marks itself to skip without one.
-        DATABASES={"default": test_database()},
+        DATABASES={"default": database},
         DEFAULT_AUTO_FIELD="django.db.models.BigAutoField",
         USE_TZ=True,
         ROOT_URLCONF=root_urlconf,
@@ -155,7 +158,7 @@ def settings_kwargs(
         # the AlterField that widens a column is actually executed.
         **(
             {}
-            if os.environ.get("STAPEL_TEST_DATABASE_URL")
+            if "sqlite" not in database["ENGINE"]
             else {"MIGRATION_MODULES": {"users": None, "billing": None}}
         ),
     )
