@@ -465,6 +465,10 @@ def _resume(payment, fingerprint: str):
     if payment.request_fingerprint != fingerprint:
         raise PaymentError(409, "error.409.idempotency_key_reused")
     if payment.status == PaymentStatus.CREATED and not payment.provider_ref:
+        if timezone.now() - payment.created_at > RESUBMIT_WINDOW:
+            # The provider no longer remembers the key: a re-submit could
+            # open a second provider payment for the same request.
+            return payment
         merchant = resolve_merchant(payment.scope_key)
         if merchant is None:
             raise PaymentError(409, "error.409.payments_unavailable", "not_configured",
@@ -623,6 +627,30 @@ def _repeat_reference(payment) -> bool:
     return False
 
 
+def _lock_reference_peers(payment_id) -> None:
+    """Lock every payment sharing a reference with *payment_id*, in pk order.
+
+    Two payments for one reference that succeed at the same moment must not
+    both find "not paid yet" (``_repeat_reference``) before either commits.
+    Taking the whole group's row locks first, always in the same order,
+    serialises them without a deadlock.
+    """
+    from django.db.models import Q
+
+    from .models import Payment, PaymentItem
+
+    pairs = list(PaymentItem.objects.filter(payment_id=payment_id)
+                 .values_list("reference_type", "reference_key"))
+    if not pairs:
+        return
+    match = Q()
+    for ref_type, ref_key in pairs:
+        match |= Q(reference_type=ref_type, reference_key=ref_key)
+    ids = set(PaymentItem.objects.filter(match).values_list("payment_id", flat=True))
+    list(Payment.objects.select_for_update().filter(pk__in=ids).order_by("pk")
+         .values_list("pk", flat=True))
+
+
 def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
                    merchant: Optional[Merchant] = None) -> str:
     """Apply one MEASURED provider object to the payment. Returns the outcome.
@@ -637,17 +665,27 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
     from .models import Payment
 
     with transaction.atomic():
+        if snapshot.status == "succeeded":
+            _lock_reference_peers(payment_id)
         payment = Payment.objects.select_for_update().get(pk=payment_id)
         if snapshot.payment_id and snapshot.payment_id != str(payment.id):
             return "rejected"
         if payment.provider_ref and snapshot.provider_ref and payment.provider_ref != snapshot.provider_ref:
             return "rejected"
         if not payment.provider_ref and snapshot.provider_ref:
+            # Only the create's own answer, or an object whose metadata names
+            # this payment, may become its provider object: anything else
+            # visible at the same account is somebody else's money.
+            if source != SOURCE_CREATE and snapshot.payment_id != str(payment.id):
+                return "rejected"
             payment.provider_ref = snapshot.provider_ref
         now = timezone.now()
         payment.provider_status = snapshot.provider_status or payment.provider_status
         payment.provider_amount_minor = snapshot.amount_minor
         payment.provider_currency = (snapshot.currency or "").upper()[:3]
+        # The provider's word on test money is a measurement; the merchant's
+        # ``test`` flag is only what the host configured.
+        payment.test = bool(payment.test or snapshot.test)
         payment.last_checked_at = now
         payment.last_error = ""
         if snapshot.confirmation and not (payment.confirmation or {}).get("url") and not (
@@ -1065,6 +1103,16 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
             if amount_minor is not None and int(amount_minor) != existing.amount_minor:
                 raise PaymentError(409, "error.409.idempotency_key_reused")
             refund = existing
+            if (refund.status == RefundStatus.PENDING
+                    and timezone.now() - refund.created_at > RESUBMIT_WINDOW):
+                # The provider no longer remembers this key: re-sending
+                # could pay the refund out twice. A person checks it.
+                logger.error(
+                    "billing: refund %s of payment %s is unconfirmed past the "
+                    "provider's idempotence window; not re-sent — check it at "
+                    "the provider", refund.id, payment.id,
+                )
+                raise PaymentError(502, "error.502.payment_provider_unavailable")
         else:
             if payment.status != "succeeded":
                 raise PaymentError(409, "error.409.payment_not_refundable")

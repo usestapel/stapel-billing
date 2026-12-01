@@ -65,6 +65,23 @@ untouched. Optional extra `[yookassa]` (requests + pydantic).
 - GDPR: export lists the subject's payments; erasure replaces `payer_id`
   with the pseudonym and keeps the payment (`counts.payments`).
 
+### Fixed before release (independent review)
+
+- A provider object is adopted by a payment only from the create's own
+  answer or when its metadata names that payment: a callback could otherwise
+  bind an unrelated object visible at the same merchant account.
+- `Payment.test` (and the facts' `test`) records the provider's measured
+  test-mode flag, not only the merchant's configuration.
+- Neither a client retry of a create nor a retry of a refund re-sends to the
+  provider after its idempotence window (`RESUBMIT_WINDOW`): the provider no
+  longer remembers the key, so a re-send could create a second payment or pay
+  a refund out twice. A stale pending refund answers 502 and logs an error.
+- Two payments for one reference succeeding at the same moment are
+  serialised (row locks over every payment sharing a reference, in pk
+  order): one completes, the other raises `repeat_reference_payment`. Both
+  this and exactly-once emission under concurrent callback + poll + refresh
+  are tested against PostgreSQL.
+
 ## [0.25.2] — 2026-11-27
 
 Patch. No migration, no consumer edit.
