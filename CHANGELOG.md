@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.26.2] — 2026-12-02
+
+Contract artifacts regenerated under stapel-core 0.100.0; floor raised.
+
 ## [0.26.1] — 2026-12-02
 
 Patch: additive and opt-in, no migration, no consumer edit. A host that

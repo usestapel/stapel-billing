@@ -1,6 +1,6 @@
 # Errors — Español
 
-`78` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.es.json`.
+`79` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.es.json`.
 
 | Código | Estado | Parámetros | Acción | Texto |
 |---|---|---|---|---|
@@ -42,6 +42,7 @@
 | `error.401.unauthorized` | 401 | — | `reauthenticate` | Se requiere autenticación |
 | `error.402.insufficient_credits` | 402 | — | `fix_input` | Créditos insuficientes |
 | `error.402.payment_required` | 402 | — | `retry` | Se requiere pago |
+| `error.403.delegation_scope` | 403 | — | `bug` | El acceso delegado no cubre esta solicitud |
 | `error.403.forbidden` | 403 | — | `retry` | No tienes permiso para realizar esta acción |
 | `error.403.forbidden_billing` | 403 | — | `contact_support` | Prohibido: no puedes gestionar esta cuenta de facturación |
 | `error.403.network_blocked` | 403 | — | `contact_support` | No se permiten solicitudes desde esta red. |

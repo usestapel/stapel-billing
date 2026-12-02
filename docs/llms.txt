@@ -1,8 +1,8 @@
-# stapel-billing 0.26.1
+# stapel-billing 0.26.2
 
 Payments and billing: per-user credit wallets held as expiry-aware credit lots over an immutable ledger, reservations (hold/capture/release) for work priced only after it runs, partial charges that record what a wallet could not cover as a collectable debt, plan bundles granted with or without a payment provider, one-off credit packages and subscription plans, Stripe-backed checkout, customer portal and refund clawback, idempotent webhooks and a service-to-service debit endpoint.
 
-Contract: axes 1 · surface 71 · extension points 6 · operations 20 · error codes 78.
+Contract: axes 1 · surface 71 · extension points 6 · operations 20 · error codes 79.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Configuration axes — what a product switches on
@@ -244,7 +244,7 @@ Paths are relative to `/billing/api/v1/`.
 ### Webhooks
 - POST /webhooks/stripe — billing_api_v1_webhooks_stripe_create
 
-## Error codes (78) — the StapelError envelope
+## Error codes (79) — the StapelError envelope
 Render `t(code, params)`; branch UX on the remediation. Localized text lives in docs/errors.<lang>.md, not here.
 - error.400.amount_invalid [400] fix_input
 - error.400.bad_request [400] fix_input
@@ -284,6 +284,7 @@ Render `t(code, params)`; branch UX on the remediation. Localized text lives in 
 - error.401.unauthorized [401] reauthenticate
 - error.402.insufficient_credits [402] fix_input
 - error.402.payment_required [402] retry
+- error.403.delegation_scope [403] bug
 - error.403.forbidden [403] retry
 - error.403.forbidden_billing [403] contact_support
 - error.403.network_blocked [403] contact_support

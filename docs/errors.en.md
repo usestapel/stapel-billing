@@ -1,6 +1,6 @@
 # Errors — English
 
-`78` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.en.json`.
+`79` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.en.json`.
 
 | Code | Status | Params | Remediation | Text |
 |---|---|---|---|---|
@@ -42,6 +42,7 @@
 | `error.401.unauthorized` | 401 | — | `reauthenticate` | Authentication required |
 | `error.402.insufficient_credits` | 402 | — | `fix_input` | Insufficient credits |
 | `error.402.payment_required` | 402 | — | `retry` | Payment required |
+| `error.403.delegation_scope` | 403 | — | `bug` | This delegated access does not cover this request |
 | `error.403.forbidden` | 403 | — | `retry` | You do not have permission to perform this action |
 | `error.403.forbidden_billing` | 403 | — | `contact_support` | Forbidden: cannot manage this billing account |
 | `error.403.network_blocked` | 403 | — | `contact_support` | Requests from this network are not allowed |
