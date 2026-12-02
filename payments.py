@@ -1140,6 +1140,11 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
             if amount <= 0 or amount > remaining:
                 raise PaymentError(409, "error.409.refund_amount_invalid",
                                    data={"refundable_minor": max(remaining, 0)})
+            # No row without a merchant: a pending row is what the polling
+            # job re-sends, and this caller is told nothing was refunded.
+            if resolve_merchant(payment.scope_key) is None:
+                raise PaymentError(409, "error.409.payments_unavailable", "not_configured",
+                                   data={"reason": "not_configured"})
             refund = PaymentRefund.objects.create(
                 payment=payment, amount_minor=amount, idempotency_key=key,
                 requested_by=str(requested_by)[:64], reason=str(reason)[:255],

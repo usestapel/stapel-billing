@@ -49,6 +49,9 @@ the refund. Now:
   `refund_reason`) — including a refusal at create, which used to be silent.
   A refund measured for another amount raises `needs_review`
   (`refund_amount_mismatch`).
+- A refund refused for a scope without a merchant (`409
+  payments_unavailable`) leaves no pending row: the provider was never
+  asked, so the polling job must not send it later.
 - The mock provider keeps refund objects: `merchant.options["refund_status"]
   = "pending"` and `payments.drive_mock_refund(refund, outcome,
   deliver=True)` exercise the whole path on a prototype stand.

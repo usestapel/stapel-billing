@@ -349,6 +349,27 @@ class TestRefundFinalisation:
         _age(refund, 5 * 24 * 3600)
         assert payments.poll_payments()["refunds_due"] == 0
 
+    def test_a_refund_refused_for_a_missing_merchant_is_never_sent_later(self, setup, fake,
+                                                                          settings, events):
+        # The caller is told "payments unavailable"; the provider was never
+        # asked. Nothing may send that refund behind the caller's back once
+        # the merchant is back (they may have refunded by other means).
+        p = _paid(fake)
+        merchants = settings.STAPEL_BILLING["MERCHANTS"]
+        saved = merchants.pop(host.SCOPE_B)
+        with pytest.raises(payments.PaymentError) as exc:
+            payments.refund_payment(p.id, idempotency_key="r-1", amount_minor=100000)
+        assert exc.value.status == 409
+        merchants[host.SCOPE_B] = saved
+        past = timezone.now() - timedelta(seconds=600)
+        PaymentRefund.objects.filter(payment=p).update(created_at=past, updated_at=past)
+        payments.poll_payments()
+        assert not PaymentRefund.objects.filter(payment=p).exists()
+        assert fake.ops("refund") == []
+        p.refresh_from_db()
+        assert p.refunded_minor == 0
+        assert "payment.refunded" not in _names(events)
+
     def test_another_measured_amount_raises_review(self, setup, fake, events):
         p = _paid(fake)
         fake.refund_status = "pending"
@@ -515,3 +536,31 @@ def test_refund_callbacks_and_poll_racing_emit_refunded_exactly_once(settings, e
     p.refresh_from_db()
     assert p.refunded_minor == 100000
     assert [pl["refund_id"] for n, pl in events if n == "payment.refunded"] == [str(refund.id)]
+
+
+@pytest.mark.skipif(not __import__("os").environ.get("STAPEL_TEST_DATABASE_URL"),
+                    reason="needs a real Postgres: set STAPEL_TEST_DATABASE_URL")
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_partial_refunds_never_exceed_the_paid_amount(settings, events):
+    from django.db import connection
+
+    from stapel_billing.tests.test_reference_payments_review import _run_together
+
+    assert connection.vendor == "postgresql"
+    host.reset()
+    STATE.reset()
+    settings.STAPEL_BILLING = {**host.billing_settings(settings.STAPEL_BILLING),
+                               "REFERENCE_PROVIDERS": FAKE}
+    settings.STAPEL_POSTURE = host.PROTOTYPE
+    p = _paid(STATE, amount=450000)
+    fns = [
+        lambda i=i: payments.refund_payment(p.id, idempotency_key=f"r-{i}", amount_minor=300000)
+        for i in range(3)
+    ]
+    results, errors = _run_together(fns)
+    assert sum(1 for r in results if r is not None) == 1
+    assert len(errors) == 2
+    assert {(e.status, e.key) for e in errors} == {(409, "error.409.refund_amount_invalid")}
+    p.refresh_from_db()
+    assert p.refunded_minor == 300000
+    assert len(STATE.ops("refund")) == 1
