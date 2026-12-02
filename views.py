@@ -82,6 +82,7 @@ from .errors import (
     ERR_404_WALLET_NOT_FOUND,
     ERR_409_NO_BILLING_ACCOUNT,
     ERR_409_SUBSCRIPTION_NOT_PAID,
+    ERR_501_CREDIT_PURCHASES_DISABLED,
 )
 from .models import (
     CreditHold,
@@ -90,6 +91,7 @@ from .models import (
     Subscription,
     Wallet,
 )
+from .conf import credit_purchases_disabled
 from .providers.base import NoProviderCustomerError, ProviderNotConfiguredError
 from .serializers import (
     SimulatedCheckoutRequestSerializer,
@@ -120,6 +122,16 @@ def _provider_unavailable(operation: str):
     return StapelResponse(  # noqa: R006
         {"status": "error"}, status=status.HTTP_502_BAD_GATEWAY
     )
+
+
+def _credit_purchases_disabled_response():
+    """Answer for a host that sells no credits (``PAYMENT_PROVIDER = None``).
+
+    501 with a typed key: the deployment does not offer this at all, which
+    is neither a broken provider (502) nor something a retry changes. Never
+    a fabricated session.
+    """
+    return StapelErrorResponse(501, ERR_501_CREDIT_PURCHASES_DISABLED)
 
 
 # ─── Serializer seams ────────────────────────────────────────
@@ -393,9 +405,11 @@ class CheckoutView(SerializerSeamMixin, GuestDeniedMixin, APIView):
 
     @extend_schema(
         request=CheckoutRequestSerializer,
-        responses={200: CheckoutResponseSerializer},
+        responses={200: CheckoutResponseSerializer, 501: StapelErrorSerializer},
     )
     def post(self, request):  # noqa: R007
+        if credit_purchases_disabled():
+            return _credit_purchases_disabled_response()
         ser = self.get_request_serializer_class()(data=request.data)
         ser.is_valid(raise_exception=True)
         data = ser.validated_data
@@ -425,14 +439,18 @@ class CustomerPortalView(SerializerSeamMixin, GuestDeniedMixin, APIView):
     response_serializer_class = CustomerPortalResponseSerializer
 
     @extend_schema(
-        responses={200: CustomerPortalResponseSerializer},
+        responses={200: CustomerPortalResponseSerializer, 501: StapelErrorSerializer},
         description=(
             "A one-time customer-portal link. 409 `error.409.no_billing_account` "
             "when the account never paid (offer it only when `is_paid`); 502 "
-            "when the provider cannot open one."
+            "when the provider cannot open one; 501 "
+            "`error.501.credit_purchases_disabled` when this deployment sells "
+            "no credits."
         ),
     )
     def get(self, request):  # noqa: R007
+        if credit_purchases_disabled():
+            return _credit_purchases_disabled_response()
         sub = getattr(request.user, "subscription", None)
         customer_id = sub.stripe_customer_id if sub else ""
         # The return URL is validated first: a foreign origin is refused the
@@ -495,10 +513,13 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
             200: SubscriptionResponseSerializer,
             404: StapelErrorSerializer,
             409: StapelErrorSerializer,
+            501: StapelErrorSerializer,
             502: OpenApiTypes.OBJECT,
         },
     )
     def post(self, request):  # noqa: R007
+        if credit_purchases_disabled():
+            return _credit_purchases_disabled_response()
         sub = Subscription.objects.filter(user=request.user).first()
         if not sub:
             return StapelErrorResponse(404, ERR_404_SUBSCRIPTION_NOT_FOUND)
@@ -567,6 +588,7 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
         200: OpenApiTypes.OBJECT,
         400: StapelErrorSerializer,
         500: OpenApiTypes.OBJECT,
+        501: StapelErrorSerializer,
     },
 )
 class StripeWebhookView(SerializerSeamMixin, APIView):
@@ -587,6 +609,10 @@ class StripeWebhookView(SerializerSeamMixin, APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
+        if credit_purchases_disabled():
+            # Nothing here sells credits, so no provider may post credit
+            # events: refuse before the body is parsed or journaled.
+            return _credit_purchases_disabled_response()
         sig = request.headers.get("Stripe-Signature", "")
         try:
             event = services.verify_stripe_signature(request.body, sig)
@@ -672,9 +698,11 @@ class SimulatedCheckoutView(SerializerSeamMixin, GuestDeniedMixin, APIView):
 
     @extend_schema(
         request=SimulatedCheckoutRequestSerializer,
-        responses={200: SimulatedCheckoutResponseSerializer},
+        responses={200: SimulatedCheckoutResponseSerializer, 501: StapelErrorSerializer},
     )
     def post(self, request):  # noqa: R007
+        if credit_purchases_disabled():
+            return _credit_purchases_disabled_response()
         ser = self.get_request_serializer_class()(data=request.data)
         ser.is_valid(raise_exception=True)
         data = ser.validated_data

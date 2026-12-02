@@ -37,6 +37,9 @@ ERR_409_REFUND_AMOUNT_INVALID = "error.409.refund_amount_invalid"
 ERR_409_PAYMENT_NOT_SUBMITTED = "error.409.payment_not_submitted"
 ERR_502_PAYMENT_PROVIDER_UNAVAILABLE = "error.502.payment_provider_unavailable"
 ERR_503_QUOTE_UNAVAILABLE = "error.503.quote_unavailable"
+ERR_400_PAYMENT_ITEMS_SINGLE_ONLY = "error.400.payment_items_single_only"
+# A host that sells no credits (PAYMENT_PROVIDER = None, since 0.26.1)
+ERR_501_CREDIT_PURCHASES_DISABLED = "error.501.credit_purchases_disabled"
 
 BILLING_ERRORS = {
     ERR_404_WALLET_NOT_FOUND: "Wallet not found",
@@ -78,6 +81,8 @@ BILLING_ERRORS = {
     ERR_409_PAYMENT_NOT_SUBMITTED: "The payment has not reached the provider yet",
     ERR_502_PAYMENT_PROVIDER_UNAVAILABLE: "The payment provider did not answer; retry with the same idempotency key",
     ERR_503_QUOTE_UNAVAILABLE: "The amount due could not be determined right now",
+    ERR_400_PAYMENT_ITEMS_SINGLE_ONLY: "One of these items can only be paid for on its own",
+    ERR_501_CREDIT_PURCHASES_DISABLED: "Credits cannot be bought on this service",
 }
 
 # Machine-readable recovery hints (remediation) — the canonical "what to do"
@@ -170,6 +175,11 @@ BILLING_REMEDIATION = {
     ERR_409_PAYMENT_NOT_SUBMITTED: "wait_and_retry",
     ERR_502_PAYMENT_PROVIDER_UNAVAILABLE: "retry",
     ERR_503_QUOTE_UNAVAILABLE: "wait_and_retry",
+    # A single-only item in a multi-item payment: pay it separately.
+    ERR_400_PAYMENT_ITEMS_SINGLE_ONLY: "fix_input",
+    # The deployment sells no credits at all (PAYMENT_PROVIDER = None): a
+    # deployment fact no retry changes, like payments_unavailable.
+    ERR_501_CREDIT_PURCHASES_DISABLED: "contact_support",
 }
 
 register_service_errors(BILLING_ERRORS, remediation=BILLING_REMEDIATION)

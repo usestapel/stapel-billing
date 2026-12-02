@@ -1891,10 +1891,19 @@ def _live_lot_filter_for_join(now) -> Q:
 
 
 def get_provider() -> PaymentProvider:
-    """Instantiate the configured PaymentProvider (Stripe by default)."""
+    """Instantiate the configured PaymentProvider (Stripe by default).
+
+    Raises :class:`~stapel_billing.providers.base.CreditPurchasesDisabled`
+    when the host declared ``PAYMENT_PROVIDER = None`` (no credit sales).
+    """
     from .conf import billing_settings
+    from .providers.base import CreditPurchasesDisabled
 
     cls = billing_settings.PAYMENT_PROVIDER
+    if cls is None:
+        raise CreditPurchasesDisabled(
+            "STAPEL_BILLING['PAYMENT_PROVIDER'] is None: this deployment sells no credits"
+        )
     if not (isinstance(cls, type) and issubclass(cls, PaymentProvider)):
         raise TypeError(
             "STAPEL_BILLING['PAYMENT_PROVIDER'] must point to a "

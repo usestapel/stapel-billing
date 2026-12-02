@@ -30,6 +30,17 @@ class ProviderNotConfiguredError(RuntimeError):
     """
 
 
+class CreditPurchasesDisabled(ProviderNotConfiguredError):
+    """This deployment sells no credits: ``PAYMENT_PROVIDER`` is ``None``.
+
+    A host that uses billing only for reference payments declares it has no
+    credit-purchase provider at all. Every credit-purchase entry point then
+    refuses with ``error.501.credit_purchases_disabled`` instead of reaching
+    a provider. A subclass of :class:`ProviderNotConfiguredError`, so a call
+    site that does not know it still refuses (502) and never fabricates.
+    """
+
+
 class NoProviderCustomerError(LookupError):
     """The account has no customer at the payment provider.
 
@@ -118,6 +129,9 @@ class ProviderRefund:
     provider_status: str
     amount_minor: Optional[int]
     reason: str = ""
+    #: The payment this refund belongs to, as the provider reports it
+    #: (``fetch_refund``); checked against the payment before it is applied.
+    payment_ref: str = ""
 
 
 @dataclass(frozen=True)
@@ -134,6 +148,10 @@ class CallbackVerdict:
     event_type: str = ""
     payment_id: str = ""
     reason: str = ""
+    #: Set when the callback is about a REFUND: the provider's refund id.
+    #: ``provider_ref`` then names the refund's payment. The service
+    #: re-fetches the refund (``fetch_refund``) and decides on that.
+    refund_ref: str = ""
 
 
 class PaymentProvider(ABC):
@@ -250,6 +268,15 @@ class PaymentProvider(ABC):
                        currency: str, idempotence_key: str) -> "ProviderRefund":
         """Refund (part of) a succeeded payment; idempotent on the key."""
         self._reference_unsupported("refund_payment")
+
+    def fetch_refund(self, *, merchant, provider_ref: str) -> "ProviderRefund":
+        """Re-read one refund object (since 0.26.1).
+
+        What a pending refund is finalised on — after the provider's refund
+        callback and by the polling job; a callback body is never believed.
+        ``ProviderRefund.payment_ref`` must name the refund's payment.
+        """
+        self._reference_unsupported("fetch_refund")
 
     def verify_callback(self, *, body: bytes, headers: Mapping[str, str],
                         source_ip: Optional[str]) -> "CallbackVerdict":

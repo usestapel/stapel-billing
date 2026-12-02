@@ -1,6 +1,6 @@
 # Errors — Русский
 
-`76` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.ru.json`.
+`78` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.ru.json`.
 
 | Код | Статус | Параметры | Действие | Текст |
 |---|---|---|---|---|
@@ -29,6 +29,7 @@
 | `error.400.mock_outcome_invalid` | 400 | — | `fix_input` | Неизвестный исход тестового платежа. |
 | `error.400.payment_items_invalid` | 400 | — | `fix_input` | Платёж должен содержать от 1 до 50 различных позиций. |
 | `error.400.payment_items_mixed` | 400 | — | `fix_input` | Эти позиции относятся к разным получателям или валютам и не могут быть оплачены вместе. |
+| `error.400.payment_items_single_only` | 400 | — | `fix_input` | Одну из этих позиций можно оплатить только отдельно. |
 | `error.400.payment_method_unavailable` | 400 | — | `fix_input` | Этот способ оплаты недоступен для данного получателя. |
 | `error.400.redirect_url_not_allowed` | 400 | — | `contact_support` | Origin этого URL перенаправления не входит в список разрешённых для данной установки. |
 | `error.400.redirect_url_not_configured` | 400 | — | `contact_support` | redirect_url не передан в запросе, а запасной URL не настроен. |
@@ -77,6 +78,7 @@
 | `error.429.rate_limit` | 429 | `retry_after_display`, `retry_after`, `retry_after_minutes` | `wait_and_retry` | Слишком много попыток. Повторите попытку через {retry_after_display} ({retry_after} с, около {retry_after_minutes} мин). |
 | `error.429.too_many_requests` | 429 | — | `wait_and_retry` | Слишком много запросов. Пожалуйста, повторите попытку позже. |
 | `error.500.internal` | 500 | — | `contact_support` | Что-то пошло не так |
+| `error.501.credit_purchases_disabled` | 501 | — | `contact_support` | В этом сервисе нельзя купить кредиты. |
 | `error.502.payment_provider_unavailable` | 502 | — | `retry` | Платёжный провайдер не ответил; повторите запрос с тем же ключом идемпотентности. |
 | `error.503.mandate_unavailable` | 503 | — | `retry` | Не удалось проверить доступ к рабочему пространству |
 | `error.503.quote_unavailable` | 503 | — | `wait_and_retry` | Сейчас не удалось определить сумму к оплате. |

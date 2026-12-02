@@ -1,5 +1,82 @@
 # Changelog
 
+## [0.26.1] — 2026-12-02
+
+Patch: additive and opt-in, no migration, no consumer edit. A host that
+sets nothing behaves exactly as on 0.26.0 (including `E104` for an
+unconfigured Stripe). Why a patch and not a minor: pre-1.0 a minor is the
+breaking release; everything here is a new optional setting value, a new
+optional per-type flag, a non-abstract provider method with a refusing
+default, defaulted dataclass fields and one new event — the release fixes
+0.26.0's unfinished refund path and a boot refusal.
+
+### Added — a host that sells no credits (`PAYMENT_PROVIDER = None`)
+
+A host that uses billing only for reference payments could not boot:
+`E104` refused the default Stripe provider without keys, and the only way
+round it, `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER`, fabricates checkout
+sessions. An explicit `STAPEL_BILLING["PAYMENT_PROVIDER"] = None` now says
+"no credit-purchase provider": `E104` does not apply, and `POST checkout`,
+`POST checkout/simulate`, `GET portal`, `POST subscription/cancel` and
+`POST webhooks/stripe` answer `501 error.501.credit_purchases_disabled`
+(en/ru/es) before any provider is reached. `services.get_provider()` and
+everything on it raise `CreditPurchasesDisabled` (a
+`ProviderNotConfiguredError`); `billing_reconcile_subscriptions` exits with
+a CommandError. Wallets, `GET subscription`, `GET products` and reference
+payments work as usual. `PAYMENT_PROVIDER` stays `no_env`: no environment
+variable can switch credits off.
+
+### Fixed — pending refunds are finalised
+
+A refund the provider answered `pending` stayed pending for ever: nothing
+re-read it, and the provider's refund callback re-fetched the payment, not
+the refund. Now:
+
+- `PaymentProvider.fetch_refund(*, merchant, provider_ref) -> ProviderRefund`
+  (non-abstract; `ReferencePaymentsUnsupported` by default),
+  `ProviderRefund.payment_ref`, `CallbackVerdict.refund_ref`.
+- A refund callback re-fetches the refund and applies that (never the
+  body); the refund's payment must match.
+- `poll_payments` re-measures pending refunds (back-off from the refund's
+  age; a refund whose create answer was lost is re-sent with its key inside
+  the idempotence window); past the give-up horizon it stops with an ERROR
+  and `last_error = "poll_stopped"`. Its report gains `refunds_due`,
+  `refunds_checked`, `refunds_changed`, `refunds_unavailable`.
+- `payment.refunded` once per refund under the row locks, whichever path
+  measured it first. A refund that ends refused or cancelled is recorded
+  (`failed`, provider reason) and emits the new **`payment.refund_failed`**
+  (`refund_id`, `refund_amount_minor`, `refunded_minor`, `refund_status`,
+  `refund_reason`) — including a refusal at create, which used to be silent.
+  A refund measured for another amount raises `needs_review`
+  (`refund_amount_mismatch`).
+- The mock provider keeps refund objects: `merchant.options["refund_status"]
+  = "pending"` and `payments.drive_mock_refund(refund, outcome,
+  deliver=True)` exercise the whole path on a prototype stand.
+
+### Added — single-only reference types
+
+`REFERENCE_TYPES[type]["single_item_only"] = True` refuses the type inside a
+multi-item payment (`400 error.400.payment_items_single_only`,
+`data.reference_types`) at quote and create. For types whose consumers read
+only the single-reference fact shape (top-level `reference_type` /
+`reference_key`, present only when a payment pays for one reference): such
+an item used to be paid and never settled. Default false; a boot check could
+not see what a subscriber reads, so the refusal is at creation.
+
+### Fixed — no existence oracle on `payments/{id}/refund`
+
+A caller who cannot see a payment now gets 404 `payment_not_found` (as on
+`GET payments/{id}`) instead of 403; 403 remains for a caller who can see it
+and may not refund it.
+
+### Not changed — `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER`
+
+Reviewed: it is an environment-readable `ALLOW_*` switch that fabricates
+checkout sessions in any posture stage (`W104` says so). Gating it by the
+prototype stage would change behaviour for current users of the switch
+outside that stage (scaffolded developer env files, test settings), so it is
+left as is in 0.26.x; a host without credits uses `PAYMENT_PROVIDER = None`.
+
 ## [0.26.0] — 2026-12-02
 
 Minor: reference payments — one payment for N host-owned references, through a

@@ -25,7 +25,11 @@ from . import catalog as _catalog
 #: DEFAULTS lets the capabilities.json emitter introspect axis keys/kinds
 #: without re-parsing the AppSettings() call.
 DEFAULTS = {
-    # Dotted path to a stapel_billing.providers.base.PaymentProvider subclass.
+    # Dotted path to a stapel_billing.providers.base.PaymentProvider subclass
+    # that sells credit packages and plans. ``None`` (set explicitly) means
+    # "this host sells no credits": credit-purchase endpoints refuse with
+    # error.501.credit_purchases_disabled and E104 does not apply; wallets
+    # and reference payments work as usual.
     "PAYMENT_PROVIDER": "stapel_billing.providers.stripe.StripeProvider",
     # Read lazily at call time (never frozen at import).
     "STRIPE_SECRET_KEY": "",
@@ -274,6 +278,17 @@ def allow_unknown_plan_slugs() -> bool:
     return _opened("ALLOW_UNKNOWN_PLAN_SLUGS")
 
 
+def credit_purchases_disabled() -> bool:
+    """True when the host declared it has no credit-purchase provider.
+
+    Only an explicit ``None`` says so. ``PAYMENT_PROVIDER`` is ``no_env``,
+    so the declaration comes from ``settings.STAPEL_BILLING`` or a flat
+    Django setting; a host that sets nothing keeps the Stripe default and
+    its E104.
+    """
+    return billing_settings.PAYMENT_PROVIDER is None
+
+
 def allow_unconfigured_payment_provider() -> bool:
     """``ALLOW_UNCONFIGURED_PAYMENT_PROVIDER`` as a bool (see :data:`_TRUTHY`)."""
     return _opened("ALLOW_UNCONFIGURED_PAYMENT_PROVIDER")
@@ -322,6 +337,7 @@ def legacy_idempotency_json_lookup() -> bool:
 __all__ = [
     "billing_settings",
     "allow_unconfigured_payment_provider",
+    "credit_purchases_disabled",
     "hold_default_ttl_seconds",
     "legacy_idempotency_json_lookup",
     "allow_unknown_entitlement_keys",

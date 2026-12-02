@@ -51,6 +51,19 @@
             },
             "description": ""
           },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "",
+            "x-stapel-errors": [
+              "error.501.credit_purchases_disabled"
+            ]
+          },
           "400": {
             "content": {
               "application/json": {
@@ -115,6 +128,19 @@
               }
             },
             "description": ""
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "",
+            "x-stapel-errors": [
+              "error.501.credit_purchases_disabled"
+            ]
           },
           "400": {
             "content": {
@@ -435,6 +461,7 @@
               "error.400.idempotency_key_invalid",
               "error.400.payment_items_invalid",
               "error.400.payment_items_mixed",
+              "error.400.payment_items_single_only",
               "error.400.payment_method_unavailable",
               "error.400.redirect_url_not_allowed",
               "error.400.redirect_url_not_configured",
@@ -917,6 +944,7 @@
             "x-stapel-errors": [
               "error.400.payment_items_invalid",
               "error.400.payment_items_mixed",
+              "error.400.payment_items_single_only",
               "error.400.reference_type_unknown"
             ]
           },
@@ -1128,7 +1156,7 @@
     "/billing/api/v1/portal": {
       "get": {
         "operationId": "billing_api_v1_portal_retrieve",
-        "description": "A one-time customer-portal link. 409 `error.409.no_billing_account` when the account never paid (offer it only when `is_paid`); 502 when the provider cannot open one.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "A one-time customer-portal link. 409 `error.409.no_billing_account` when the account never paid (offer it only when `is_paid`); 502 when the provider cannot open one; 501 `error.501.credit_purchases_disabled` when this deployment sells no credits.\n\n**Permissions:** `IsAuthenticated`",
         "tags": [
           "Checkout"
         ],
@@ -1150,6 +1178,19 @@
               }
             },
             "description": ""
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "",
+            "x-stapel-errors": [
+              "error.501.credit_purchases_disabled"
+            ]
           },
           "400": {
             "content": {
@@ -1290,6 +1331,19 @@
             "description": "",
             "x-stapel-errors": [
               "error.409.subscription_not_paid"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "",
+            "x-stapel-errors": [
+              "error.501.credit_purchases_disabled"
             ]
           },
           "502": {
@@ -1509,6 +1563,19 @@
               }
             },
             "description": ""
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": "",
+            "x-stapel-errors": [
+              "error.501.credit_purchases_disabled"
+            ]
           }
         }
       }

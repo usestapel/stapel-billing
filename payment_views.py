@@ -454,6 +454,11 @@ class PaymentRefundView(SerializerSeamMixin, GuestDeniedMixin, APIView):
         if not payments.scope_provider().has_capability(
             request, payment.scope_key, str(billing_settings.PAYMENTS_REFUND_CAPABILITY)
         ):
+            # Same answer as GET payments/{id}: a payment the caller may not
+            # see does not exist for them (no existence oracle). 403 only
+            # to someone who can see it and may not refund it.
+            if not payments.can_view_payment(request, payment):
+                return StapelErrorResponse(404, ERR_404_PAYMENT_NOT_FOUND)
             return StapelErrorResponse(403, ERR_403_PAYMENTS_FORBIDDEN)
         ser = self.get_request_serializer_class()(data=request.data)
         ser.is_valid(raise_exception=True)

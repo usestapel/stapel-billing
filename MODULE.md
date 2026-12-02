@@ -20,7 +20,7 @@ registries). Everything below is verifiable against the code in this repo.
 | Catalog (`catalog.py`) | `CreditPackage` / `PlanCatalogEntry` frozen dataclasses (`PlanCatalogEntry.entitlements: dict[str, int \| bool]` — feature switches / ceilings per plan); `CREDIT_PACKAGES`, `PLANS`, `CREDIT_PACKAGES_BY_SLUG`, `PLANS_BY_SLUG` are lazy views that re-read `STAPEL_BILLING` on every access |
 | Entitlements (`entitlements.py`) | comm Functions `billing.check_entitlement` / `billing.debit` / `billing.credit` / `billing.can_afford` / `billing.hold` / `billing.capture` / `billing.release` (see "Events & functions" below); denial-reason constants `REASON_*` |
 | Workers (`tasks.py`) | `expire_credit_lots` (hourly), `expire_holds` (hourly), `reconcile_wallets` (daily), `grant_plan_bundles` (daily, since 0.11.0); `get_billing_beat_schedule()` — the host composes the beat schedule explicitly. Plain callables first, Celery tasks second (cron works too). System checks `stapel_billing.W105` (expiry/holds/reconcile unscheduled) and `W106` (the default plan bundles credits with no grant worker) |
-| Providers (`providers/`) | `PaymentProvider` ABC (`providers/base.py`), `StripeProvider` default implementation (`providers/stripe.py`, lazy credentials; refuses with `ProviderNotConfiguredError` when unconfigured, dev placeholder URLs only under `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER`) |
+| Providers (`providers/`) | `PaymentProvider` ABC (`providers/base.py`), `StripeProvider` default implementation (`providers/stripe.py`, lazy credentials; refuses with `ProviderNotConfiguredError` when unconfigured, dev placeholder URLs only under `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER`); `PAYMENT_PROVIDER = None` = no credit-purchase provider at all (`CreditPurchasesDisabled`, see **A host that sells no credits**) |
 | GDPR (`gdpr.py`, `apps.py`) | `BillingGDPRProvider` (section `"billing"`), registered with `stapel_core.gdpr.gdpr_registry` in `AppConfig.ready()`; export + delete (Stripe IDs cleared, wallet anonymised, ledger retained) |
 | Reference payments (`payments.py`, since 0.26.0) | `Payment` + `PaymentItem` (+ `PaymentItemFacet`, `PaymentStatusChange`, `PaymentRefund`, journal `PaymentProviderEvent`): one provider payment for N host-owned references, quoted server-side, per-scope merchant, state machine on measured provider objects, `needs_review` for contradictions. Built-in provider `mock` (prototype posture); real providers are adapter distributions (`stapel-billing-<name>`) that register through `providers/registry.py`. See **Reference payments** and **Provider registry** below |
 | Public API (`__init__.py`, PEP 562 lazy) | the service primitives (`credit`, `debit`, `can_afford`, `hold`, `capture`, `release`, `grant_plan_bundle`, `claw_back_grant`, `get_provider`), their result types (`DebitResult`, `Affordability`, `ClawbackResult`), the exceptions (`InsufficientCreditsError`, `HoldNotFoundError`, `HoldStateError`, `HoldKeyResolvedError`), the comm Function names (`CHECK_ENTITLEMENT`, `DEBIT`, `CAN_AFFORD`, `HOLD`, `CAPTURE`, `RELEASE`), `check_entitlement`, `billing_settings`, `PaymentProvider`, `get_stripe_handler` / `stripe_handlers` |
@@ -257,7 +257,7 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
 
 | Key | Default | Contract |
 |---|---|---|
-| `REFERENCE_TYPES` | `{}` | MERGE `{type: {"quote_function": "<comm fn>" \| "quote_callable": "<dotted>", "allow_repeat_payments": bool}}`. The quote receives `{reference_type, reference_key, payer_id}` and answers `{payable, amount_minor:int, currency, scope_key, description, facets:{k:v}, reason}`. Access is the host's: a reference the payer may not pay answers `payable: false, reason: "forbidden"`. A payable answer without an integer amount, a currency or a scope is "unmeasured" → 503, nothing created. |
+| `REFERENCE_TYPES` | `{}` | MERGE `{type: {"quote_function": "<comm fn>" \| "quote_callable": "<dotted>", "allow_repeat_payments": bool, "single_item_only": bool}}`. `single_item_only` (since 0.26.1, default false): the type's consumers read only the single-reference fact shape, so the type is refused in a multi-item payment (400 `payment_items_single_only`, `data.reference_types`) instead of being paid and never settled. The quote receives `{reference_type, reference_key, payer_id}` and answers `{payable, amount_minor:int, currency, scope_key, description, facets:{k:v}, reason}`. Access is the host's: a reference the payer may not pay answers `payable: false, reason: "forbidden"`. A payable answer without an integer amount, a currency or a scope is "unmeasured" → 503, nothing created. |
 | `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options)`; `secret` is `repr=False`, never persisted, never logged. `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`). |
 | `MERCHANTS` | `{}` | For the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options}}`; `secret_env` names an env var read per call. |
 | `REFERENCE_PROVIDERS` | `{}` | MERGE `{name: dotted PaymentProvider}` over the registered adapters and the built-ins (`providers/registry.py`). |
@@ -268,14 +268,17 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
 | `HELD_PAYMENT_POLICY` | `"capture"` | A payment the provider holds for capture (`ProviderPayment.awaiting_capture`) although it was created to be taken at once: `capture` takes it (the payer already paid; amount must match, else `held_amount_mismatch`), `wait` leaves it to the provider's deadline. |
 
 `merchant.options` is provider-specific and read by the adapter (see its
-MODULE.md). For the mock: `checkout_base_url` (prefix of the tester page URL).
+MODULE.md). For the mock: `checkout_base_url` (prefix of the tester page URL) and
+`refund_status` (`succeeded` default, or `pending`: finish it with
+`payments.drive_mock_refund(refund, "succeeded" | "canceled" | "pending",
+deliver=True)`; `deliver=False` leaves it to the polling job).
 
 Services (`payments.py`): `create_payment(...) -> (Payment, created)`,
 `quote_items(items, payer_id) -> QuoteSet`, `apply_snapshot(payment_id,
 ProviderPayment, source=)`, `refresh_payment(payment)`,
 `handle_callback(provider, body=, headers=, source_ip=) -> (http_status,
 outcome)`, `poll_payments()`, `refund_payment(payment_id, idempotency_key=,
-amount_minor=)`, `record_settlement(payment_id, status, reason)`,
+amount_minor=)`, `refresh_refund(refund)`, `record_settlement(payment_id, status, reason)`,
 `filter_payments(qs, ...)`, `drive_mock(payment, outcome)`.
 
 ### Provider interface additions (`providers/base.py`)
@@ -291,7 +294,13 @@ serves many merchants.
 | `fetch_payment(*, merchant, provider_ref) -> ProviderPayment` | The only answer a money decision is made on. |
 | `capture_payment(*, merchant, provider_ref, amount_minor, currency, idempotence_key)` | For `ProviderPayment.awaiting_capture`. |
 | `refund_payment(*, merchant, provider_ref, amount_minor, currency, idempotence_key) -> ProviderRefund` | Idempotent on the key (the refund row id). |
+| `fetch_refund(*, merchant, provider_ref) -> ProviderRefund` (since 0.26.1) | Re-read one refund; `ProviderRefund.payment_ref` names its payment. What a pending refund is finalised on. |
 | `verify_callback(*, body, headers, source_ip) -> CallbackVerdict` | Transport check + which object; never a money decision. |
+
+A callback about a refund sets `CallbackVerdict.refund_ref` (the provider's
+refund id; `provider_ref` then names its payment). `ProviderRefund.status`
+uses `pending | succeeded | failed` (`canceled` / `cancelled` / `rejected`
+also read as failed); `reason` carries the provider's reason.
 
 Raise `ProviderUnavailable` for anything that is not the provider's answer
 (transport, 5xx, 429, credentials, unreadable body) — the payment keeps its
@@ -327,7 +336,17 @@ description, facets}], created_at, test, simulated` (+ `reference_type` /
 | `payment.completed` | → `succeeded` with everything matching | — |
 | `payment.failed` | → `failed` / `cancelled` / `expired` | `reason` (provider's word) |
 | `payment.needs_review` | the review flag is first raised | `review_reason`, `provider_amount_minor`, `provider_currency` |
-| `payment.refunded` | a refund succeeded at the provider | `refund_id`, `refund_amount_minor`, `refunded_minor` |
+| `payment.refunded` | a refund succeeded at the provider — once per refund, whichever measurement saw it first (create answer, re-fetch after the refund callback, polling) | `refund_id`, `refund_amount_minor` (measured), `refunded_minor` |
+| `payment.refund_failed` (since 0.26.1) | a refund ended without money going back: refused at create, or measured `canceled`/`failed` later | `refund_id`, `refund_amount_minor` (asked), `refunded_minor`, `refund_status`, `refund_reason` |
+
+Pending refunds are finalised from the provider's refund object only: the
+refund callback is re-fetched (`fetch_refund`, the body is never read for
+status or amount), and `poll_payments` re-measures pending refunds (back-off:
+at least half the refund's age between looks, within the poll interval
+bounds; a refund whose create answer was lost is re-sent with its key inside
+the idempotence window). Past `PAYMENT_POLL_GIVE_UP_SECONDS` polling stops
+with an ERROR and `last_error = "poll_stopped"`. A refund measured for
+another amount raises `needs_review` (`refund_amount_mismatch`).
 
 The reference owner settles on `payment.completed` and records the outcome
 with `record_settlement(payment_id, "settled" | "needs_review", reason)`; on
@@ -344,7 +363,7 @@ subscribers skip facts that carry `payment_id`.
 | `GET payments` | signed in | own payments; filters below |
 | `GET payments/{id}[?refresh=true]` | payer or view capability | detail; `refresh` measures the provider first (throttled) |
 | `GET payments/scope?scope_key=` | view capability | filters `status`, `method`, `settlement_status`, `created_from`, `created_to`, `min_amount_minor`, `max_amount_minor`, `payer_id`, `reference_type`, `reference_key`, `facet=key:value` (repeatable), `needs_review`; `ordering` (`created_at`, `amount_minor`, `status`, `succeeded_at`, `-` for desc); `limit`/`offset` |
-| `POST payments/{id}/refund` | refund capability | `{idempotency_key, amount_minor?, reason?}` |
+| `POST payments/{id}/refund` | refund capability | `{idempotency_key, amount_minor?, reason?}`; 404 (not 403) to a caller who cannot see the payment, as `GET payments/{id}` |
 | `POST payments/callbacks/{provider}` | the provider | 200 processed, 403 not from the provider, 503 measure later |
 | `POST payments/{id}/mock`, `GET/POST payments/mock/{provider_ref}` | payer/staff; bearer link | prototype stage only, 404 otherwise |
 
@@ -356,6 +375,36 @@ without a quote; `W108` reference types declared and a beat host without
 `poll_payments`. `tasks.poll_payments` runs every minute from
 `get_billing_beat_schedule()`; each payment carries its own `next_check_at`
 (backoff), one run is bounded and logs `handling N, budget S` and its report.
+
+### A host that sells no credits (since 0.26.1)
+
+A host that uses billing only for reference payments writes
+
+```python
+STAPEL_BILLING = {"PAYMENT_PROVIDER": None, ...}
+```
+
+(an explicit `None`; `PAYMENT_PROVIDER` is `no_env`, so no environment
+variable can say it). Then `E104` does not apply, and every credit-purchase
+entry point refuses with `501 error.501.credit_purchases_disabled` before any
+provider is reached: `POST checkout`, `POST checkout/simulate`, `GET portal`,
+`POST subscription/cancel`, `POST webhooks/stripe` (nothing journaled). In
+Python, `services.get_provider()` and everything built on it
+(`create_checkout_session`, `create_customer_portal`,
+`cancel_provider_subscription`, `verify_stripe_signature`,
+`reconcile_subscriptions`; the `billing_reconcile_subscriptions` command
+exits with a CommandError) raise `CreditPurchasesDisabled`, a subclass of
+`ProviderNotConfiguredError`, so an older call site still refuses. Wallets,
+the ledger, holds, `GET subscription`, `GET products` and reference payments
+work as usual. A host that sets nothing keeps the Stripe default and its
+`E104`.
+
+`ALLOW_UNCONFIGURED_PAYMENT_PROVIDER` is a different thing: an `ALLOW_*`
+switch (readable from the environment) that makes an unconfigured Stripe
+answer with fabricated sessions in any posture stage, reported by `W104`.
+It is not the way to run without credits; it is kept as is in 0.26.x
+because scaffolded `.env.local` files and consumer test settings rely on it
+outside the prototype stage.
 
 ### Provider registry (`providers/registry.py`)
 
@@ -437,7 +486,7 @@ Two rules the boolean keys and `PAYMENT_PROVIDER` add to that order:
 
 | Key | Default | What it customizes |
 |---|---|---|
-| `PAYMENT_PROVIDER` | `"stapel_billing.providers.stripe.StripeProvider"` | The payment backend. In `import_strings` — resolved via `import_string`, must be a `PaymentProvider` subclass (enforced by `get_provider()`). |
+| `PAYMENT_PROVIDER` | `"stapel_billing.providers.stripe.StripeProvider"` | The payment backend. In `import_strings` — resolved via `import_string`, must be a `PaymentProvider` subclass (enforced by `get_provider()`). An explicit `None` = this host sells no credits (see **A host that sells no credits**). |
 | `STRIPE_SECRET_KEY` | `""` | Stripe API key for the default provider (read lazily per call). Empty means the provider is **unconfigured**: checkout/portal/cancel refuse (502) and boot check `stapel_billing.E104` fails. |
 | `STRIPE_WEBHOOK_SECRET` | `""` | Stripe webhook signature secret (read lazily per call). |
 | `CREDIT_PACKAGES` | `catalog.DEFAULT_CREDIT_PACKAGES` (starter/standard/bulk) | One-off credit package catalog. List of dicts or `CreditPackage` instances. |
@@ -527,7 +576,7 @@ live in `schemas/emits/`, `schemas/consumes/` and `schemas/functions/`.
 | Event | Payload (required) | When |
 |---|---|---|
 | `payment.completed` | `user_id`, `amount_cents`, `currency`, `transaction_id`, `created_at` (+ optional `package` / `plan`) | Package purchase, initial plan bonus, plan renewal grant |
-| `payment.completed` / `payment.failed` / `payment.needs_review` / `payment.refunded` (reference payments, since 0.26.0) | `payment_id`, `items`, … — see **Reference payments** | Provider-measured transitions of a reference payment |
+| `payment.completed` / `payment.failed` / `payment.needs_review` / `payment.refunded` (reference payments, since 0.26.0), `payment.refund_failed` (since 0.26.1) | `payment_id`, `items`, … — see **Reference payments** | Provider-measured transitions of a reference payment |
 | `subscription.changed` | `user_id`, `plan`, `status` (+ `current_period_end`) | Subscription created / status updated / deleted |
 | `gdpr.section.erased` | `owner`, `subject_type`, `subject_key`, `correlation_id`, `receipt_id`, `counts` | Receipt for one erasure — same transaction as the erasure (see **Erasure**) |
 | `gdpr.owner.alive` | `owner`, `subject_types` (+ `correlation_id`) | Answer to the liveness probe |

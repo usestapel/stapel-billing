@@ -109,6 +109,10 @@ _MACHINE_RU = {
         "Платёжный провайдер не ответил; повторите запрос с тем же ключом идемпотентности.",
     "error.503.quote_unavailable":
         "Сейчас не удалось определить сумму к оплате.",
+    "error.400.payment_items_single_only":
+        "Одну из этих позиций можно оплатить только отдельно.",
+    "error.501.credit_purchases_disabled":
+        "В этом сервисе нельзя купить кредиты.",
 }
 
 _MACHINE_ES = {
@@ -154,6 +158,10 @@ _MACHINE_ES = {
         "El proveedor de pagos no respondió; reintente con la misma clave de idempotencia.",
     "error.503.quote_unavailable":
         "No se pudo determinar el importe a pagar en este momento.",
+    "error.400.payment_items_single_only":
+        "Uno de estos conceptos solo puede pagarse por separado.",
+    "error.501.credit_purchases_disabled":
+        "En este servicio no se pueden comprar créditos.",
 }
 
 #: language -> machine-translation table, consulted for the keys the

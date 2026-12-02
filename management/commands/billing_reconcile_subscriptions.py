@@ -13,9 +13,10 @@ Always dry-run first: the output is the same ledger either way, and the
 run that writes should not be the run that tells you what it will write.
 """
 
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 
 from ... import services
+from ...providers.base import CreditPurchasesDisabled
 
 
 def _render(value) -> str:
@@ -51,10 +52,15 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         dry_run = bool(options.get("dry_run"))
-        results = services.reconcile_subscriptions(
-            dry_run=dry_run,
-            stripe_subscription_ids=options.get("subscriptions"),
-        )
+        try:
+            results = services.reconcile_subscriptions(
+                dry_run=dry_run,
+                stripe_subscription_ids=options.get("subscriptions"),
+            )
+        except CreditPurchasesDisabled as exc:
+            raise CommandError(
+                f"{exc} — there is no provider to reconcile subscriptions against"
+            ) from exc
         if not results:
             self.stdout.write(
                 "no provider-backed subscriptions to reconcile "

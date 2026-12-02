@@ -70,6 +70,17 @@ class FakeState:
     def ops(self, op):
         return [c for c in self.calls if c["op"] == op]
 
+    def set_refund(self, rid, status, *, reason="", measured=None):
+        row = self.refunds[rid]
+        row.update({"status": status, "reason": reason})
+        if measured is not None:
+            row["measured"] = measured
+
+    def refund_notification(self, rid, *, payment_ref=None) -> bytes:
+        row = self.refunds.get(rid) or {}
+        return json.dumps({"refund_id": rid, "id": payment_ref or row.get("payment", ""),
+                           "status": "succeeded"}).encode()
+
     def notification(self, ref, *, payment_id=None) -> bytes:
         body = {"id": ref}
         if payment_id is not None:
@@ -168,9 +179,20 @@ class FakeProvider(PaymentProvider):
             STATE.by_key[key] = rid
         if lost:
             raise ProviderUnavailable("fake refund: read timed out after the provider acted")
+        return self._refund(rid)
+
+    def _refund(self, rid) -> ProviderRefund:
         row = STATE.refunds[rid]
         return ProviderRefund(provider_ref=rid, status=row["status"], provider_status=row["status"],
-                              amount_minor=row["amount_minor"])
+                              amount_minor=row.get("measured", row["amount_minor"]),
+                              reason=row.get("reason", ""), payment_ref=row["payment"])
+
+    def fetch_refund(self, *, merchant, provider_ref: str) -> ProviderRefund:
+        self._inject("fetch_refund", merchant)
+        row = STATE.refunds.get(provider_ref)
+        if row is None:
+            raise ProviderUnavailable("fake fetch_refund: not found")
+        return self._refund(provider_ref)
 
     def verify_callback(self, *, body: bytes, headers: Mapping[str, str],
                         source_ip: Optional[str]) -> CallbackVerdict:
@@ -180,6 +202,9 @@ class FakeProvider(PaymentProvider):
             data = json.loads(body or b"{}")
         except ValueError:
             return CallbackVerdict(accepted=False, reason="body_unreadable")
+        if data.get("refund_id"):
+            return CallbackVerdict(accepted=True, provider_ref=str(data.get("id") or ""),
+                                   event_type="refund", refund_ref=str(data["refund_id"]))
         metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
         return CallbackVerdict(accepted=True, provider_ref=str(data.get("id") or ""),
                                event_type="payment", payment_id=str(metadata.get("payment_id") or ""))

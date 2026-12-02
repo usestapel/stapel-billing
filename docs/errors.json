@@ -226,6 +226,14 @@
     "owner": "stapel_billing"
   },
   {
+    "code": "error.400.payment_items_single_only",
+    "status": 400,
+    "params": [],
+    "remediation": "fix_input",
+    "en": "One of these items can only be paid for on its own",
+    "owner": "stapel_billing"
+  },
+  {
     "code": "error.400.payment_method_unavailable",
     "status": 400,
     "params": [],
@@ -624,6 +632,14 @@
     "remediation": "contact_support",
     "en": "Something went wrong",
     "owner": "stapel_core"
+  },
+  {
+    "code": "error.501.credit_purchases_disabled",
+    "status": 501,
+    "params": [],
+    "remediation": "contact_support",
+    "en": "Credits cannot be bought on this service",
+    "owner": "stapel_billing"
   },
   {
     "code": "error.502.payment_provider_unavailable",

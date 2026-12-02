@@ -9,6 +9,11 @@ reference_key)``. The host declares each type in
             "quote_function": "acme.invoice.quote",   # comm Function name
             # or "quote_callable": "acme.billing.quote_invoice",
             "allow_repeat_payments": False,
+            # True when a consumer of this type's payment facts reads only
+            # the single-reference shape (top-level reference_type /
+            # reference_key): such an item is refused in a multi-item
+            # payment instead of being paid and never settled.
+            "single_item_only": False,
         },
     }
 
@@ -158,6 +163,19 @@ def allows_repeat_payments(reference_type_name: str) -> bool:
     return bool(spec and spec.get("allow_repeat_payments"))
 
 
+def single_item_only(reference_type_name: str) -> bool:
+    """Whether *reference_type_name* may only be paid for on its own.
+
+    A payment fact carries the top-level ``reference_type`` /
+    ``reference_key`` only when it pays for exactly one reference. A
+    subscriber that reads only that shape never sees the item inside a
+    multi-item payment, so it would stay unsettled although its money was
+    taken. The host declares such types; the default is permissive.
+    """
+    spec: Optional[dict] = reference_types().get(reference_type_name)
+    return bool(spec and spec.get("single_item_only"))
+
+
 __all__ = [
     "Quote",
     "QuoteUnavailable",
@@ -167,4 +185,5 @@ __all__ = [
     "quote",
     "reference_type",
     "reference_types",
+    "single_item_only",
 ]

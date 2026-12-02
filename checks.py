@@ -86,6 +86,10 @@ def check_payment_provider_configured(app_configs, **kwargs):
     cancel that cancelled nothing. It refuses now, which is right at runtime
     but late: the honest moment to learn that this deployment cannot take
     money is the deploy.
+
+    ``PAYMENT_PROVIDER = None`` is the explicit "this host sells no
+    credits" state: nothing is configured because nothing is sold, and the
+    credit-purchase endpoints refuse (501). Nothing to check.
     """
     from .conf import allow_unconfigured_payment_provider, billing_settings
     from .providers.base import PaymentProvider
@@ -97,6 +101,8 @@ def check_payment_provider_configured(app_configs, **kwargs):
             f"STAPEL_BILLING['PAYMENT_PROVIDER'] could not be imported: {exc}",
             id="stapel_billing.E103",
         )]
+    if cls is None:
+        return []
     if not (isinstance(cls, type) and issubclass(cls, PaymentProvider)):
         return [checks.Error(
             "STAPEL_BILLING['PAYMENT_PROVIDER'] must be a PaymentProvider "
@@ -126,9 +132,10 @@ def check_payment_provider_configured(app_configs, **kwargs):
         f"The payment provider {cls.__name__} is not configured (the default "
         "Stripe provider needs STAPEL_BILLING['STRIPE_SECRET_KEY'] and the "
         "stripe SDK), so every checkout, portal and cancel request fails. "
-        "Configure it, or set "
-        "STAPEL_BILLING['ALLOW_UNCONFIGURED_PAYMENT_PROVIDER'] to accept dev "
-        "placeholders instead.",
+        "Configure it. A deployment that sells no credits sets "
+        "STAPEL_BILLING['PAYMENT_PROVIDER'] = None; a developer's machine may "
+        "set STAPEL_BILLING['ALLOW_UNCONFIGURED_PAYMENT_PROVIDER'] to accept "
+        "dev placeholders instead.",
         id="stapel_billing.E104",
     )]
 

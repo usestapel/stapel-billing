@@ -15,6 +15,10 @@
     "hash": "4a2e8ec1c22fd26c",
     "text": "Эти позиции относятся к разным получателям или валютам и не могут быть оплачены вместе."
   },
+  "error.400.payment_items_single_only": {
+    "hash": "2f04874ee881d08c",
+    "text": "Одну из этих позиций можно оплатить только отдельно."
+  },
   "error.400.payment_method_unavailable": {
     "hash": "c8db345b2b833a18",
     "text": "Этот способ оплаты недоступен для данного получателя."
@@ -78,6 +82,10 @@
   "error.409.refund_amount_invalid": {
     "hash": "6ab782c803e9797d",
     "text": "Сумма возврата превышает доступную к возврату."
+  },
+  "error.501.credit_purchases_disabled": {
+    "hash": "5b6fa309353d7173",
+    "text": "В этом сервисе нельзя купить кредиты."
   },
   "error.502.payment_provider_unavailable": {
     "hash": "e92ad667b7f2175c",

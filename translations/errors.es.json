@@ -8,6 +8,7 @@
   "error.400.mock_outcome_invalid": "Resultado de pago simulado desconocido.",
   "error.400.payment_items_invalid": "El pago debe incluir entre 1 y 50 conceptos distintos.",
   "error.400.payment_items_mixed": "Estos conceptos pertenecen a destinatarios o monedas distintos y no pueden pagarse juntos.",
+  "error.400.payment_items_single_only": "Uno de estos conceptos solo puede pagarse por separado.",
   "error.400.payment_method_unavailable": "Este método de pago no está disponible para este destinatario.",
   "error.400.redirect_url_not_allowed": "El origen de esta URL de redirección no está en la lista de permitidos de esta instalación.",
   "error.400.redirect_url_not_configured": "No se ha proporcionado la URL de redirección y no hay ninguna alternativa configurada.",
@@ -30,6 +31,7 @@
   "error.409.reference_not_payable": "Uno o más conceptos no se pueden pagar en este momento.",
   "error.409.refund_amount_invalid": "El importe del reembolso supera lo que aún se puede reembolsar.",
   "error.409.subscription_not_paid": "No hay ninguna suscripción de pago que cancelar",
+  "error.501.credit_purchases_disabled": "En este servicio no se pueden comprar créditos.",
   "error.502.payment_provider_unavailable": "El proveedor de pagos no respondió; reintente con la misma clave de idempotencia.",
   "error.503.quote_unavailable": "No se pudo determinar el importe a pagar en este momento."
 }

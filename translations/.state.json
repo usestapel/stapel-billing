@@ -36,6 +36,10 @@
       "hash": "4a2e8ec1c22fd26c",
       "origin": "llm"
     },
+    "error.400.payment_items_single_only": {
+      "hash": "2f04874ee881d08c",
+      "origin": "llm"
+    },
     "error.400.payment_method_unavailable": {
       "hash": "c8db345b2b833a18",
       "origin": "llm"
@@ -123,6 +127,10 @@
     "error.409.subscription_not_paid": {
       "hash": "dd0b8642be6296f1",
       "origin": "imported"
+    },
+    "error.501.credit_purchases_disabled": {
+      "hash": "5b6fa309353d7173",
+      "origin": "llm"
     },
     "error.502.payment_provider_unavailable": {
       "hash": "e92ad667b7f2175c",
@@ -170,6 +178,10 @@
       "hash": "4a2e8ec1c22fd26c",
       "origin": "llm"
     },
+    "error.400.payment_items_single_only": {
+      "hash": "2f04874ee881d08c",
+      "origin": "llm"
+    },
     "error.400.payment_method_unavailable": {
       "hash": "c8db345b2b833a18",
       "origin": "llm"
@@ -257,6 +269,10 @@
     "error.409.subscription_not_paid": {
       "hash": "dd0b8642be6296f1",
       "origin": "imported"
+    },
+    "error.501.credit_purchases_disabled": {
+      "hash": "5b6fa309353d7173",
+      "origin": "llm"
     },
     "error.502.payment_provider_unavailable": {
       "hash": "e92ad667b7f2175c",

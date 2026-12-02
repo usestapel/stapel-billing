@@ -48,6 +48,14 @@ def mock_ref(idempotence_key: str) -> str:
     return str(uuid.uuid5(MOCK_NAMESPACE, idempotence_key))
 
 
+#: Prefix of a mock REFUND object's reference (payment objects have none).
+REFUND_PREFIX = "rf-"
+
+
+def mock_refund_ref(idempotence_key: str) -> str:
+    return REFUND_PREFIX + mock_ref(f"refund:{idempotence_key}")
+
+
 def checkout_path(provider_ref: str) -> str:
     from django.urls import NoReverseMatch, reverse
 
@@ -66,6 +74,26 @@ def set_mock_state(provider_ref: str, status: str, *, reason: str = "", amount_d
     if amount_delta:
         update["amount_minor"] = F("amount_minor") + amount_delta
     MockProviderObject.objects.filter(provider_ref=provider_ref).update(**update)
+
+
+def set_mock_refund_state(refund_ref: str, status: str, *, reason: str = "") -> None:
+    """Move a mock refund; a refund that succeeds counts on its payment."""
+    from django.db import transaction
+    from django.db.models import F
+
+    from ..models import MockProviderObject
+
+    with transaction.atomic():
+        obj = MockProviderObject.objects.select_for_update().get(provider_ref=refund_ref)
+        if obj.status == status and status == "succeeded" and obj.reason == "counted":
+            return
+        counted = obj.reason == "counted"
+        MockProviderObject.objects.filter(provider_ref=refund_ref).update(
+            status=status, reason="counted" if status == "succeeded" else reason)
+        if status == "succeeded" and not counted:
+            (MockProviderObject.objects.filter(payment_id=obj.payment_id)
+             .exclude(provider_ref__startswith=REFUND_PREFIX)
+             .update(refunded_minor=F("refunded_minor") + obj.amount_minor))
 
 
 class MockProvider(PaymentProvider):
@@ -141,19 +169,51 @@ class MockProvider(PaymentProvider):
 
     def refund_payment(self, *, merchant, provider_ref: str, amount_minor: int,
                        currency: str, idempotence_key: str) -> ProviderRefund:
-        from django.db.models import F
+        """Idempotent on the key. ``merchant.options["refund_status"]``
+        (``succeeded`` by default, or ``pending``) is what the mock answers;
+        a pending refund is finalised with ``payments.drive_mock_refund``."""
+        from django.db import transaction
 
         from ..models import MockProviderObject
 
         self._require_prototype()
-        MockProviderObject.objects.filter(provider_ref=provider_ref).update(
-            refunded_minor=F("refunded_minor") + amount_minor
-        )
+        payment_obj = MockProviderObject.objects.filter(provider_ref=provider_ref).first()
+        if payment_obj is None:
+            raise ProviderNotConfiguredError(f"mock object {provider_ref} does not exist")
+        status = str(((merchant.options if merchant else None) or {}).get("refund_status")
+                     or "succeeded")
+        with transaction.atomic():
+            obj, created = MockProviderObject.objects.get_or_create(
+                provider_ref=mock_refund_ref(idempotence_key),
+                defaults={
+                    "payment_id": payment_obj.payment_id,
+                    "account_id": payment_obj.account_id,
+                    "status": status,
+                    "amount_minor": amount_minor,
+                    "currency": currency,
+                },
+            )
+            if created and status == "succeeded":
+                set_mock_refund_state(obj.provider_ref, "succeeded")
+        return self.fetch_refund(merchant=merchant, provider_ref=obj.provider_ref)
+
+    def fetch_refund(self, *, merchant, provider_ref: str) -> ProviderRefund:
+        from ..models import MockProviderObject
+
+        self._require_prototype()
+        obj = MockProviderObject.objects.filter(provider_ref=provider_ref).first()
+        if obj is None or not provider_ref.startswith(REFUND_PREFIX):
+            raise ProviderNotConfiguredError(f"mock refund {provider_ref} does not exist")
+        payment_ref = (MockProviderObject.objects.filter(payment_id=obj.payment_id)
+                       .exclude(provider_ref__startswith=REFUND_PREFIX)
+                       .values_list("provider_ref", flat=True).first()) or ""
         return ProviderRefund(
-            provider_ref=mock_ref(idempotence_key),
-            status="succeeded",
-            provider_status="succeeded",
-            amount_minor=amount_minor,
+            provider_ref=obj.provider_ref,
+            status=obj.status,
+            provider_status=obj.status,
+            amount_minor=obj.amount_minor,
+            reason="" if obj.reason == "counted" else obj.reason,
+            payment_ref=payment_ref,
         )
 
     def verify_callback(self, *, body: bytes, headers: Mapping[str, str],
@@ -163,4 +223,13 @@ class MockProvider(PaymentProvider):
         return CallbackVerdict(accepted=False, reason="mock_callbacks_are_in_process")
 
 
-__all__ = ["MockProvider", "checkout_path", "mock_allowed", "mock_ref", "set_mock_state"]
+__all__ = [
+    "MockProvider",
+    "REFUND_PREFIX",
+    "checkout_path",
+    "mock_allowed",
+    "mock_ref",
+    "mock_refund_ref",
+    "set_mock_refund_state",
+    "set_mock_state",
+]

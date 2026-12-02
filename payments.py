@@ -54,12 +54,20 @@ from .providers.base import (
     ProviderNotConfiguredError,
     ProviderPayment,
     ProviderPaymentRequest,
+    ProviderRefund,
     ProviderRejected,
     ProviderUnavailable,
     ReferencePaymentsUnsupported,
 )
 from .providers.registry import provider_class, provider_table, supports_reference_payments
-from .references import Quote, QuoteUnavailable, UnknownReferenceType, allows_repeat_payments, quote
+from .references import (
+    Quote,
+    QuoteUnavailable,
+    UnknownReferenceType,
+    allows_repeat_payments,
+    quote,
+    single_item_only,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +75,7 @@ EVENT_COMPLETED = "payment.completed"
 EVENT_FAILED = "payment.failed"
 EVENT_NEEDS_REVIEW = "payment.needs_review"
 EVENT_REFUNDED = "payment.refunded"
+EVENT_REFUND_FAILED = "payment.refund_failed"
 
 #: How many references one payment may carry.
 MAX_ITEMS = 50
@@ -84,6 +93,11 @@ REVIEW_CURRENCY_MISMATCH = "currency_mismatch"
 REVIEW_RECIPIENT_MISMATCH = "recipient_mismatch"
 REVIEW_REPEAT_REFERENCE = "repeat_reference_payment"
 REVIEW_HELD_MISMATCH = "held_amount_mismatch"
+REVIEW_REFUND_MISMATCH = "refund_amount_mismatch"
+
+#: ``PaymentRefund.last_error`` of a pending refund the polling job stopped
+#: asking about (past the give-up horizon); a person checks it.
+REFUND_POLL_STOPPED = "poll_stopped"
 
 SOURCE_CREATE = "create"
 SOURCE_CALLBACK = "callback"
@@ -250,6 +264,14 @@ def _normalise_items(items: Iterable[Mapping]) -> list[tuple[str, str]]:
         pairs.append((ref_type, ref_key))
     if not pairs or len(pairs) > MAX_ITEMS:
         raise PaymentError(400, "error.400.payment_items_invalid")
+    if len(pairs) > 1:
+        # A single-only type's consumer reads the one-reference shape of the
+        # payment facts, which a multi-item payment does not carry: its item
+        # would be paid and never settled. Refused before anything is quoted.
+        single = sorted({t for t, _ in pairs if single_item_only(t)})
+        if single:
+            raise PaymentError(400, "error.400.payment_items_single_only",
+                               ", ".join(single), data={"reference_types": single})
     return pairs
 
 
@@ -968,6 +990,8 @@ def handle_callback(provider_name: str, *, body: bytes, headers: Mapping[str, st
         logger.warning("billing: %s callback rejected (%s) from %s",
                        provider_name, verdict.reason, source_ip)
         return 403, "rejected"
+    if verdict.refund_ref:
+        return _handle_refund_callback(provider_name, provider, verdict, source_ip)
 
     payment = None
     if verdict.provider_ref:
@@ -1053,6 +1077,7 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
             report["errors"] += 1
             logger.exception("billing.poll_payments: payment %s failed", payment.id)
             _reschedule(payment)
+    _poll_refunds(report, batch=batch, budget=budget, started=started)
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)
     logger.info("billing.poll_payments: %s", report)
     return report
@@ -1138,32 +1163,247 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
         PaymentRefund.objects.filter(pk=refund.pk).update(last_error=str(exc)[:255])
         raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
     except ProviderRejected as exc:
-        result = None
-        rejected = exc.code
+        _apply_refund(refund.pk, None, source=SOURCE_CREATE, rejected=exc.code)
     else:
-        rejected = ""
+        _apply_refund(refund.pk, result, source=SOURCE_CREATE)
+    return PaymentRefund.objects.get(pk=refund.pk)
+
+
+#: Provider refund words billing reads as "the refund will not happen".
+_REFUND_FAILED_WORDS = ("failed", "cancelled", "canceled", "rejected")
+
+
+def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
+                  rejected: str = "") -> str:
+    """Apply one MEASURED refund answer. Returns the outcome.
+
+    Exactly once per refund: under the payment and refund row locks a
+    refund leaves ``pending`` once, and only that transition emits —
+    ``payment.refunded`` on success, ``payment.refund_failed`` when the
+    provider refused or cancelled it (recorded with the provider's reason,
+    never dropped). Outcomes: ``applied``, ``pending`` (still open at the
+    provider), ``duplicate`` (already final), ``rejected`` (the object is
+    not this refund's).
+    """
+    from .models import Payment, PaymentRefund, RefundStatus
+
     with transaction.atomic():
+        payment_id = PaymentRefund.objects.filter(pk=refund_pk).values_list(
+            "payment_id", flat=True).get()
         payment = Payment.objects.select_for_update().get(pk=payment_id)
-        refund = PaymentRefund.objects.select_for_update().get(pk=refund.pk)
+        refund = PaymentRefund.objects.select_for_update().get(pk=refund_pk)
+        if result is not None:
+            if refund.provider_ref and result.provider_ref and refund.provider_ref != result.provider_ref:
+                return "rejected"
+            if result.payment_ref and payment.provider_ref and result.payment_ref != payment.provider_ref:
+                return "rejected"
         if refund.status != RefundStatus.PENDING:
-            return refund
+            return "duplicate"
+        refund.last_error = ""
         if result is None:
-            refund.status = RefundStatus.FAILED
+            target = RefundStatus.FAILED
             refund.reason = (refund.reason or f"provider_rejected:{rejected}")[:255]
         else:
-            refund.provider_ref = result.provider_ref
-            refund.provider_status = result.provider_status
-            refund.status = result.status
-        refund.last_error = ""
+            refund.provider_ref = result.provider_ref or refund.provider_ref
+            refund.provider_status = result.provider_status or refund.provider_status
+            word = str(result.status or "").lower()
+            if word == RefundStatus.SUCCEEDED:
+                target = RefundStatus.SUCCEEDED
+            elif word in _REFUND_FAILED_WORDS:
+                target = RefundStatus.FAILED
+                refund.reason = (result.reason or refund.reason
+                                 or f"provider_{result.provider_status or word}")[:255]
+            else:
+                refund.save()
+                return "pending"
+        refund.status = target
         refund.save()
-        if refund.status == RefundStatus.SUCCEEDED:
-            payment.refunded_minor += refund.amount_minor
-            payment.save(update_fields=["refunded_minor", "updated_at"])
+        if target == RefundStatus.SUCCEEDED:
+            measured = result.amount_minor if result is not None else None
+            amount = refund.amount_minor if measured is None else int(measured)
+            payment.refunded_minor += amount
+            fields = ["refunded_minor", "updated_at"]
+            events = [EVENT_REFUNDED]
+            if measured is None or int(measured) != refund.amount_minor:
+                # The provider returned another sum than was asked for (or
+                # did not say): the money moved, a person reconciles it.
+                if _flag_review(payment, REVIEW_REFUND_MISMATCH, source,
+                                refund.provider_status, payment.status):
+                    events.append(EVENT_NEEDS_REVIEW)
+                fields += ["needs_review", "review_reason"]
+            payment.save(update_fields=fields)
+            for name in events:
+                body = _payload(payment)
+                if name == EVENT_REFUNDED:
+                    body.update({"refund_id": str(refund.id), "refund_amount_minor": amount,
+                                 "refunded_minor": payment.refunded_minor})
+                emit(name, body, key=str(refund.id) if name == EVENT_REFUNDED else str(payment.id))
+        else:
+            logger.warning("billing: refund %s of payment %s failed at the provider (%s)",
+                           refund.id, payment.id, refund.reason)
             body = _payload(payment)
             body.update({"refund_id": str(refund.id), "refund_amount_minor": refund.amount_minor,
-                         "refunded_minor": payment.refunded_minor})
-            emit(EVENT_REFUNDED, body, key=str(refund.id))
-    return refund
+                         "refunded_minor": payment.refunded_minor,
+                         "refund_status": refund.provider_status or "failed",
+                         "refund_reason": refund.reason})
+            emit(EVENT_REFUND_FAILED, body, key=str(refund.id))
+    return "applied"
+
+
+def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
+    """Measure a pending *refund* at its provider and apply the answer.
+
+    A refund whose create never answered is re-sent with its key inside the
+    provider's idempotence window (the same refund, never a second one);
+    past it the refund is left to a person (``unsubmitted``). Raises
+    ``ProviderUnavailable`` when the provider cannot be asked.
+    """
+    from .models import PaymentRefund, RefundStatus
+
+    if refund.status != RefundStatus.PENDING:
+        return "duplicate"
+    payment = refund.payment
+    merchant = resolve_merchant(payment.scope_key)
+    if merchant is None:
+        raise ProviderUnavailable("no merchant for the payment's scope")
+    provider = get_reference_provider(payment.provider)
+    if not refund.provider_ref:
+        if timezone.now() - refund.created_at > RESUBMIT_WINDOW:
+            _stop_refund_polling(refund, "its create never answered and the provider's "
+                                         "idempotence window has passed")
+            return "unsubmitted"
+        try:
+            result = provider.refund_payment(
+                merchant=merchant, provider_ref=payment.provider_ref,
+                amount_minor=refund.amount_minor, currency=payment.currency,
+                idempotence_key=str(refund.id),
+            )
+        except ProviderRejected as exc:
+            _journal(payment.provider, payment, "", "refund", source, None, True,
+                     "rejected", exc.code)
+            return _apply_refund(refund.pk, None, source=source, rejected=exc.code)
+        except (ProviderNotConfiguredError, ReferencePaymentsUnsupported) as exc:
+            raise ProviderUnavailable(str(exc)) from exc
+        _journal(payment.provider, payment, result.provider_ref, "refund", source, None, True,
+                 "accepted", "", result.provider_status)
+        return _apply_refund(refund.pk, result, source=source)
+    try:
+        result = provider.fetch_refund(merchant=merchant, provider_ref=refund.provider_ref)
+    except (ProviderUnavailable, ProviderNotConfiguredError, ReferencePaymentsUnsupported) as exc:
+        PaymentRefund.objects.filter(pk=refund.pk).update(
+            last_error=f"fetch: {exc}"[:255], updated_at=timezone.now())
+        _journal(payment.provider, payment, refund.provider_ref, "refund.fetch", source, None,
+                 False, "error", str(exc))
+        raise ProviderUnavailable(str(exc)) from exc
+    outcome = _apply_refund(refund.pk, result, source=source)
+    _journal(payment.provider, payment, refund.provider_ref, "refund.fetch", source, None, True,
+             outcome[:16], "", result.provider_status)
+    return outcome
+
+
+def _stop_refund_polling(refund, why: str) -> None:
+    from .models import PaymentRefund
+
+    logger.error(
+        "billing: refund %s of payment %s is still pending: %s; polling stops — "
+        "check it at the provider", refund.id, refund.payment_id, why,
+    )
+    PaymentRefund.objects.filter(pk=refund.pk).update(
+        last_error=REFUND_POLL_STOPPED, updated_at=timezone.now())
+
+
+def _refund_due(refund, now) -> bool:
+    """Backoff without a schedule column: wait at least half the refund's
+    age since the last look, between the first interval and the ceiling."""
+    from .conf import billing_settings
+
+    first = _poll_first()
+    ceiling = max(first, int(billing_settings.PAYMENT_POLL_MAX_INTERVAL_SECONDS or 1800))
+    age = (now - refund.created_at).total_seconds()
+    wait = min(ceiling, max(first, age / 2))
+    return (now - refund.updated_at).total_seconds() >= wait
+
+
+def _poll_refunds(report: dict, *, batch: int, budget: float, started: float) -> None:
+    """Re-measure pending refunds (the provider's refund callback may be
+    lost, and a refund that ends cancelled may send none at all)."""
+    from .conf import billing_settings
+    from .models import PaymentRefund, RefundStatus
+
+    now = timezone.now()
+    give_up = int(billing_settings.PAYMENT_POLL_GIVE_UP_SECONDS or 0)
+    candidates = (
+        PaymentRefund.objects.select_related("payment")
+        .filter(status=RefundStatus.PENDING,
+                updated_at__lte=now - timedelta(seconds=_poll_first()))
+        .exclude(last_error=REFUND_POLL_STOPPED)
+        .order_by("updated_at")[: batch * 4]
+    )
+    due = [r for r in candidates if _refund_due(r, now)]
+    report.update({"refunds_due": min(len(due), batch), "refunds_checked": 0,
+                   "refunds_changed": 0, "refunds_unavailable": 0})
+    if len(due) > batch:
+        report["truncated"] = True
+    for refund in due[:batch]:
+        if time.monotonic() - started > budget:
+            report["truncated"] = True
+            break
+        if give_up and (now - refund.created_at).total_seconds() > give_up:
+            _stop_refund_polling(refund, f"no final answer after {give_up}s")
+            continue
+        try:
+            outcome = refresh_refund(refund, source=SOURCE_POLL)
+            report["refunds_checked"] += 1
+            if outcome == "applied":
+                report["refunds_changed"] += 1
+            elif outcome == "pending":
+                PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=timezone.now())
+        except ProviderUnavailable:
+            report["refunds_unavailable"] += 1
+            PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=timezone.now())
+        except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
+            report["errors"] += 1
+            logger.exception("billing.poll_payments: refund %s failed", refund.id)
+            PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=timezone.now())
+
+
+def _handle_refund_callback(provider_name: str, provider, verdict, source_ip) -> tuple[int, str]:
+    """A provider callback about a refund: re-fetch the refund, apply that.
+
+    The body only names the refund; its status and amount are never read.
+    """
+    from .models import PaymentRefund
+
+    refund = (PaymentRefund.objects.select_related("payment")
+              .filter(provider_ref=verdict.refund_ref, payment__provider=provider_name).first())
+    if refund is None:
+        # Unknown, or the create's answer was lost before the id was stored:
+        # the polling job re-sends that refund by its key and learns the id.
+        _journal(provider_name, None, verdict.refund_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "unmatched", "no refund")
+        return 200, "unmatched"
+    payment = refund.payment
+    if verdict.provider_ref and payment.provider_ref and verdict.provider_ref != payment.provider_ref:
+        _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "rejected", "payment mismatch")
+        return 200, "rejected"
+    merchant = resolve_merchant(payment.scope_key)
+    if merchant is None:
+        _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "error", "no merchant")
+        return 503, "error"
+    try:
+        result = provider.fetch_refund(merchant=merchant, provider_ref=verdict.refund_ref)
+    except (ProviderUnavailable, ProviderNotConfiguredError, ReferencePaymentsUnsupported) as exc:
+        PaymentRefund.objects.filter(pk=refund.pk).update(
+            last_error=f"fetch: {exc}"[:255], updated_at=timezone.now())
+        _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "error", str(exc))
+        return 503, "error"
+    outcome = _apply_refund(refund.pk, result, source=SOURCE_CALLBACK)
+    _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
+             SOURCE_CALLBACK, source_ip, True, outcome[:16], "", result.provider_status)
+    return 200, outcome
 
 
 # ─── Settlement (the reference owner's answer) ──────────────────────
@@ -1276,6 +1516,39 @@ def drive_mock(payment, outcome: str) -> str:
     return _deliver_mock(payment)
 
 
+#: What a tester can make the mock provider report about a pending refund.
+MOCK_REFUND_OUTCOMES = ("succeeded", "canceled", "pending")
+
+
+def drive_mock_refund(refund, outcome: str, *, deliver: bool = True) -> str:
+    """Move a mock refund at the "provider" and deliver its callback.
+
+    ``deliver=False`` changes the provider side only (a lost callback — or a
+    cancellation, about which a real provider may send none): the polling
+    job is what finds it.
+    """
+    from .providers.mock import mock_allowed, set_mock_refund_state
+
+    payment = refund.payment
+    if payment.provider != "mock" or not mock_allowed():
+        raise PaymentError(404, "error.404.payment_not_found")
+    if outcome not in MOCK_REFUND_OUTCOMES:
+        raise PaymentError(400, "error.400.mock_outcome_invalid")
+    if not refund.provider_ref:
+        raise PaymentError(409, "error.409.payment_not_submitted")
+    reason = "general_decline" if outcome == "canceled" else ""
+    set_mock_refund_state(refund.provider_ref, outcome, reason=reason)
+    if not deliver:
+        return "silent"
+    merchant = resolve_merchant(payment.scope_key)
+    result = get_reference_provider("mock").fetch_refund(
+        merchant=merchant, provider_ref=refund.provider_ref)
+    outcome = _apply_refund(refund.pk, result, source=SOURCE_MOCK)
+    _journal("mock", payment, refund.provider_ref, "refund.mock", SOURCE_MOCK, None, True,
+             outcome[:16], "", result.provider_status)
+    return outcome
+
+
 def _deliver_mock(payment) -> str:
     from .models import Payment
 
@@ -1295,7 +1568,9 @@ __all__ = [
     "EVENT_FAILED",
     "EVENT_NEEDS_REVIEW",
     "EVENT_REFUNDED",
+    "EVENT_REFUND_FAILED",
     "MOCK_OUTCOMES",
+    "MOCK_REFUND_OUTCOMES",
     "PaymentError",
     "PaymentScopeProvider",
     "QuoteSet",
@@ -1305,6 +1580,7 @@ __all__ = [
     "create_payment",
     "decimal_to_minor",
     "drive_mock",
+    "drive_mock_refund",
     "filter_payments",
     "get_reference_provider",
     "handle_callback",
@@ -1314,6 +1590,7 @@ __all__ = [
     "quote_items",
     "record_settlement",
     "refresh_payment",
+    "refresh_refund",
     "refund_payment",
     "resolve_return_url",
 ]

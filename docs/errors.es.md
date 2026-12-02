@@ -1,6 +1,6 @@
 # Errors — Español
 
-`76` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.es.json`.
+`78` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.es.json`.
 
 | Código | Estado | Parámetros | Acción | Texto |
 |---|---|---|---|---|
@@ -29,6 +29,7 @@
 | `error.400.mock_outcome_invalid` | 400 | — | `fix_input` | Resultado de pago simulado desconocido. |
 | `error.400.payment_items_invalid` | 400 | — | `fix_input` | El pago debe incluir entre 1 y 50 conceptos distintos. |
 | `error.400.payment_items_mixed` | 400 | — | `fix_input` | Estos conceptos pertenecen a destinatarios o monedas distintos y no pueden pagarse juntos. |
+| `error.400.payment_items_single_only` | 400 | — | `fix_input` | Uno de estos conceptos solo puede pagarse por separado. |
 | `error.400.payment_method_unavailable` | 400 | — | `fix_input` | Este método de pago no está disponible para este destinatario. |
 | `error.400.redirect_url_not_allowed` | 400 | — | `contact_support` | El origen de esta URL de redirección no está en la lista de permitidos de esta instalación. |
 | `error.400.redirect_url_not_configured` | 400 | — | `contact_support` | No se ha proporcionado la URL de redirección y no hay ninguna alternativa configurada. |
@@ -77,6 +78,7 @@
 | `error.429.rate_limit` | 429 | `retry_after_display`, `retry_after`, `retry_after_minutes` | `wait_and_retry` | Demasiados intentos. Inténtalo de nuevo en {retry_after_display} ({retry_after} s, unos {retry_after_minutes} min). |
 | `error.429.too_many_requests` | 429 | — | `wait_and_retry` | Demasiadas solicitudes. Inténtalo de nuevo más tarde. |
 | `error.500.internal` | 500 | — | `contact_support` | Algo salió mal |
+| `error.501.credit_purchases_disabled` | 501 | — | `contact_support` | En este servicio no se pueden comprar créditos. |
 | `error.502.payment_provider_unavailable` | 502 | — | `retry` | El proveedor de pagos no respondió; reintente con la misma clave de idempotencia. |
 | `error.503.mandate_unavailable` | 503 | — | `retry` | No se puede verificar el mandato del espacio de trabajo |
 | `error.503.quote_unavailable` | 503 | — | `wait_and_retry` | No se pudo determinar el importe a pagar en este momento. |

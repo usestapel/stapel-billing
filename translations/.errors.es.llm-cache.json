@@ -15,6 +15,10 @@
     "hash": "4a2e8ec1c22fd26c",
     "text": "Estos conceptos pertenecen a destinatarios o monedas distintos y no pueden pagarse juntos."
   },
+  "error.400.payment_items_single_only": {
+    "hash": "2f04874ee881d08c",
+    "text": "Uno de estos conceptos solo puede pagarse por separado."
+  },
   "error.400.payment_method_unavailable": {
     "hash": "c8db345b2b833a18",
     "text": "Este método de pago no está disponible para este destinatario."
@@ -78,6 +82,10 @@
   "error.409.refund_amount_invalid": {
     "hash": "6ab782c803e9797d",
     "text": "El importe del reembolso supera lo que aún se puede reembolsar."
+  },
+  "error.501.credit_purchases_disabled": {
+    "hash": "5b6fa309353d7173",
+    "text": "En este servicio no se pueden comprar créditos."
   },
   "error.502.payment_provider_unavailable": {
     "hash": "e92ad667b7f2175c",

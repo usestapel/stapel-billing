@@ -1,6 +1,6 @@
 # Errors — English
 
-`76` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.en.json`.
+`78` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.en.json`.
 
 | Code | Status | Params | Remediation | Text |
 |---|---|---|---|---|
@@ -29,6 +29,7 @@
 | `error.400.mock_outcome_invalid` | 400 | — | `fix_input` | Unknown mock payment outcome |
 | `error.400.payment_items_invalid` | 400 | — | `fix_input` | The payment must name between 1 and 50 distinct items |
 | `error.400.payment_items_mixed` | 400 | — | `fix_input` | These items belong to different recipients or currencies and cannot be paid together |
+| `error.400.payment_items_single_only` | 400 | — | `fix_input` | One of these items can only be paid for on its own |
 | `error.400.payment_method_unavailable` | 400 | — | `fix_input` | This payment method is not available for this recipient |
 | `error.400.redirect_url_not_allowed` | 400 | — | `contact_support` | Redirect URL origin is not allowlisted for this deployment |
 | `error.400.redirect_url_not_configured` | 400 | — | `contact_support` | Redirect URL not provided and no fallback configured |
@@ -77,6 +78,7 @@
 | `error.429.rate_limit` | 429 | `retry_after_display`, `retry_after`, `retry_after_minutes` | `wait_and_retry` | Too many attempts. Try again in {retry_after_display} ({retry_after} s, about {retry_after_minutes} min). |
 | `error.429.too_many_requests` | 429 | — | `wait_and_retry` | Too many requests. Please try again later. |
 | `error.500.internal` | 500 | — | `contact_support` | Something went wrong |
+| `error.501.credit_purchases_disabled` | 501 | — | `contact_support` | Credits cannot be bought on this service |
 | `error.502.payment_provider_unavailable` | 502 | — | `retry` | The payment provider did not answer; retry with the same idempotency key |
 | `error.503.mandate_unavailable` | 503 | — | `retry` | Cannot verify workspace mandate right now |
 | `error.503.quote_unavailable` | 503 | — | `wait_and_retry` | The amount due could not be determined right now |

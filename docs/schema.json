@@ -46,6 +46,16 @@
               }
             },
             "description": ""
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": ""
           }
         }
       }
@@ -88,6 +98,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SimulatedCheckoutResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
                 }
               }
             },
@@ -762,7 +782,7 @@
     "/billing/api/v1/portal": {
       "get": {
         "operationId": "billing_api_v1_portal_retrieve",
-        "description": "A one-time customer-portal link. 409 `error.409.no_billing_account` when the account never paid (offer it only when `is_paid`); 502 when the provider cannot open one.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "A one-time customer-portal link. 409 `error.409.no_billing_account` when the account never paid (offer it only when `is_paid`); 502 when the provider cannot open one; 501 `error.501.credit_purchases_disabled` when this deployment sells no credits.\n\n**Permissions:** `IsAuthenticated`",
         "tags": [
           "Checkout"
         ],
@@ -777,6 +797,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CustomerPortalResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
                 }
               }
             },
@@ -872,6 +902,16 @@
             "description": ""
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
+                }
+              }
+            },
+            "description": ""
+          },
+          "501": {
             "content": {
               "application/json": {
                 "schema": {
@@ -1065,6 +1105,16 @@
                 "schema": {
                   "type": "object",
                   "additionalProperties": {}
+                }
+              }
+            },
+            "description": ""
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
                 }
               }
             },

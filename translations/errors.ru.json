@@ -8,6 +8,7 @@
   "error.400.mock_outcome_invalid": "Неизвестный исход тестового платежа.",
   "error.400.payment_items_invalid": "Платёж должен содержать от 1 до 50 различных позиций.",
   "error.400.payment_items_mixed": "Эти позиции относятся к разным получателям или валютам и не могут быть оплачены вместе.",
+  "error.400.payment_items_single_only": "Одну из этих позиций можно оплатить только отдельно.",
   "error.400.payment_method_unavailable": "Этот способ оплаты недоступен для данного получателя.",
   "error.400.redirect_url_not_allowed": "Origin этого URL перенаправления не входит в список разрешённых для данной установки.",
   "error.400.redirect_url_not_configured": "redirect_url не передан в запросе, а запасной URL не настроен.",
@@ -30,6 +31,7 @@
   "error.409.reference_not_payable": "Одну или несколько позиций сейчас нельзя оплатить.",
   "error.409.refund_amount_invalid": "Сумма возврата превышает доступную к возврату.",
   "error.409.subscription_not_paid": "Нет платной подписки, которую можно отменить",
+  "error.501.credit_purchases_disabled": "В этом сервисе нельзя купить кредиты.",
   "error.502.payment_provider_unavailable": "Платёжный провайдер не ответил; повторите запрос с тем же ключом идемпотентности.",
   "error.503.quote_unavailable": "Сейчас не удалось определить сумму к оплате."
 }
