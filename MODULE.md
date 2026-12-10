@@ -253,9 +253,9 @@ payment total is `payment_amount_cents`. Optional, when resolvable:
   deliveries. Redelivery is silent; two partial refunds are two facts; an
   event that arrives after a later one is already inside the later fact.
   `refund_id` is a UUID derived from that key, stable across deliveries.
-- Lock order: the wallet row, then the rows under it (lots, debts). It is the
-  only order this module takes; the clawback beside a refund fact locks the
-  same wallet. No user row is locked.
+- Lock order: the wallet row, then the rows under it (lots, debts, ledger
+  rows). It is the only order this module takes; the clawback beside a
+  refund fact locks the same wallet. No user row is locked.
 - Only money this library took is announced: the payer is the wallet of a
   ledger row the refunded or disputed payment matches. A customer or
   subscription match alone is not enough: the same provider account may sell
@@ -270,7 +270,11 @@ payment total is `payment_amount_cents`. Optional, when resolvable:
   is added to `paid_by` on every row of that invoice (a renewal, or the
   checkout that opened the plan), so each partial payment of an invoice is
   attributable. An `invoice_payment.paid` that arrives before its invoice's
-  row is picked up from the stored event when the row is written. A plan
+  row is picked up from the stored event when the row is written, and read
+  again once that row commits, which covers one handled while the row was
+  still uncommitted. A refund names both the charge and its payment intent,
+  so the charge id is added to `paid_by` beside the intent; a later dispute
+  that names only the charge is then found by it. A plan
   checkout also records the session's `payment_intent` there when it has one
   (the provider sets it only in `payment` mode; a subscription checkout's
   first payment is tied through its invoice). A package checkout's row
@@ -286,11 +290,32 @@ payment total is `payment_amount_cents`. Optional, when resolvable:
   made outside the handler's transaction, through the handler's `prepare`
   step, which `apply_stored_event` runs first; a host that overrides
   `charge.refunded` or `charge.dispute.closed` keeps it by setting `prepare` on
-  its handler. A failed call fails the delivery (HTTP 500, redelivered by the
-  provider, replayable); an answer naming no invoice of ours means one
-  WARNING and no fact. A provider that cannot list invoice payments
-  (`NotImplementedError`; the mock provider answers with none) logs and goes
-  on.
+  its handler. Outcomes:
+  - connection error, 409, 429 or 5xx (`ProviderUnavailable`): the delivery
+    fails with HTTP 500 and the provider redelivers it;
+  - any other 4xx (`ProviderRejected`, e.g. a restricted key without access
+    to invoice payments): one WARNING naming the HTTP status, and the event
+    goes on unattributed, so it is not redelivered for days;
+  - an answer naming no invoice of ours: one WARNING, no fact;
+  - a provider that cannot list invoice payments (`NotImplementedError`; the
+    mock provider answers with none): logged, the event goes on.
+- The Stripe lookup goes through the SDK's own HTTP client
+  (`HTTPClient.request_with_retries`, present in every SDK version allowed,
+  stripe `>=8,<12`; `StripeClient.raw_request` exists only from 11.0.0)
+  against `stripe.api_base`. It uses the host's `stripe.default_http_client`
+  when one is set; otherwise a client with `stripe.proxy` and
+  `stripe.verify_ssl_certs`, a 4-second timeout and one retry, because a
+  webhook delivery is waiting and the provider asks for a quick answer
+  without publishing a number. It sends `Stripe-Version: 2025-03-31.basil`,
+  the first version with that endpoint.
+- Known limits: the lookup filters by payment intent only, because the
+  provider's list filter accepts `payment[type]` = `payment_intent` or
+  `payment_record` and has no charge filter, so a dispute naming no payment
+  intent, on a payment never refunded and never looked up, stays
+  unattributed; it reads at most 5 pages of 100; the stored-events read
+  (`invoice_payment.paid` events whose payload names the invoice) filters a
+  JSON path with no index of its own beyond `(event_type, received_at)`, so
+  its cost grows with the events kept.
 - The clawback does not read `paid_by`: a refunded renewal still keeps its
   credits (an owner decision).
 - A dispute is announced when it closes **lost**: only then is the money gone,

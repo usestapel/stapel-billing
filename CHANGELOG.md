@@ -32,10 +32,18 @@ on `payment.completed`, two ledger metadata keys, no migration, no setting.
   the session's `payment_intent` when it has one. `paid_by` is read only to
   attribute refund and dispute facts; the clawback does not read it.
 - `PaymentProvider.fetch_invoice_payments(payment_intent=...)` (Stripe:
-  `GET /v1/invoice_payments`, sent with API version `2025-03-31.basil`;
-  mock: none; default: `NotImplementedError`), and an optional `prepare`
-  step on a webhook handler that `apply_stored_event` runs before the
-  handler's transaction.
+  `GET /v1/invoice_payments`, sent with API version `2025-03-31.basil`
+  through the SDK's HTTP client, so it works on every allowed stripe SDK
+  (`>=8,<12`; tested on 8.0.0 and 11.6.1), with a 4-second timeout, one
+  retry and at most 5 pages; mock: none; default: `NotImplementedError`),
+  and an optional `prepare` step on a webhook handler that
+  `apply_stored_event` runs before the handler's transaction.
+- A transient lookup failure (connection, 409, 429, 5xx) fails the delivery
+  so it is redelivered; a refusal (other 4xx) logs one WARNING with the HTTP
+  status and the event goes on unattributed.
+- A refund records the charge id beside its payment intent in `paid_by`, so
+  a dispute naming only the charge is attributed; `paid_by` is read again
+  from stored events after the invoice's row commits.
 
 ### Added — `payment.refunded` for credit and plan payments
 
