@@ -23,7 +23,7 @@
     "transaction_id": {
       "type": "string",
       "format": "uuid",
-      "description": "The credit ledger row this payment granted. Present for credit-package and plan payments; absent for a reference payment (payment_id), which grants no credits."
+      "description": "The ledger row recording this payment. Present for credit-package and plan payments, including a plan that bundles no credits (its row has credits_delta 0, amount_cents set and no lot); absent for a reference payment (payment_id)."
     },
     "created_at": {
       "type": "string",
@@ -48,6 +48,19 @@
       "type": "string",
       "format": "date-time",
       "description": "End of the service period this payment covers. Present and absent under the same conditions as period_start; the two are always emitted together or not at all."
+    },
+    "invoice_id": {
+      "type": "string",
+      "description": "The provider invoice this payment settled. Present for plan payments whose payload names one (renewals, and the checkout that opened the subscription when the session carries its first invoice); absent for one-off package purchases."
+    },
+    "billing_reason": {
+      "type": "string",
+      "description": "The provider's reason for the invoice, as it sent it: subscription_create (the checkout that opened the plan), subscription_cycle (a renewal), subscription_update (a plan change invoiced at once), manual, or another value the provider adds. Present for plan payments; absent for one-off package purchases. Also written to the ledger row's metadata under the same key."
+    },
+    "attempt_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "How many collection attempts the provider made for this invoice; greater than 1 means it was paid on a retry. Present when the invoice payload carries it."
     },
     "simulated": {
       "type": "boolean",

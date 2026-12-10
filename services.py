@@ -2049,6 +2049,30 @@ def _invoice_period_start(obj: dict):
     return _epoch_to_datetime(obj.get("period_start"))
 
 
+#: What the provider calls the first invoice of a subscription. The checkout
+#: that opens a plan pays it, so the checkout's own fact carries this reason
+#: and the invoice event with it is skipped (see :func:`handle_invoice_paid`).
+_CHECKOUT_BILLING_REASON = "subscription_create"
+
+
+def _invoice_reason(obj: dict) -> dict:
+    """``billing_reason`` and ``attempt_count`` of an invoice, the known ones only.
+
+    Lets a reader tell a renewal (``subscription_cycle``) from a plan change
+    invoiced at once (``subscription_update``) or a manual charge, and a
+    first-try payment from one that succeeded on a retry. Written to the
+    ledger row and onto ``payment.completed`` under the same keys.
+    """
+    out = {}
+    reason = obj.get("billing_reason")
+    if isinstance(reason, str) and reason:
+        out["billing_reason"] = reason
+    attempts = obj.get("attempt_count")
+    if isinstance(attempts, int) and not isinstance(attempts, bool):
+        out["attempt_count"] = attempts
+    return out
+
+
 def _invoice_document_url(obj: dict) -> str:
     """Stripe's own hosted document for an invoice, or ``""``.
 
@@ -2338,6 +2362,41 @@ def _reconcile_checkout_session(
     return None
 
 
+def _record_payment_without_credits(
+    *, user, amount_cents, description: str, metadata: dict
+) -> Optional[Transaction]:
+    """The ledger row for money received that bought no credits, or None.
+
+    A plan that bundles no credits is still paid for, and the payment's fact
+    (``payment.completed``) promises a ``transaction_id`` a consumer can look
+    up — the receipt subscriber is keyed on it. So the payment gets the same
+    row a credit-bundling plan's payment gets (``SUBSCRIPTION_BONUS``, with
+    ``amount_cents``), with ``credits_delta = 0`` and no lot: the wallet's
+    lots, its cached balance and ``reconcile_wallet_balances`` are untouched,
+    and the clawback path, which only reads rows that granted credits, never
+    finds it.
+
+    None when nothing was paid (a trial or a fully discounted invoice): no
+    money, no credits, nothing to record.
+    """
+    if not isinstance(amount_cents, int) or isinstance(amount_cents, bool) or amount_cents <= 0:
+        return None
+    now = timezone.now()
+    wallet = _lock_wallet(user)
+    _expire_due_lots(wallet, now=now)
+    balance = _sync_balance(wallet, now=now)
+    return Transaction.objects.create(
+        wallet=wallet,
+        lot=None,
+        type=TransactionType.SUBSCRIPTION_BONUS,
+        amount_cents=amount_cents,
+        credits_delta=0,
+        balance_after=balance,
+        description=description,
+        metadata=_clean_metadata(metadata),
+    )
+
+
 # ─── Webhook handlers ──────────────────────────────────────
 #
 # Every handler below is `@transaction.atomic`, and that is a property of
@@ -2513,13 +2572,27 @@ def handle_checkout_completed(event: dict) -> None:
         _apply_pending_period(sub)
         # Initial monthly credit grant for plans that bundle credits.
         monthly = plan_entry.monthly_credits_included
-        if monthly:
-            # What the first invoice actually charged (coupon, trial and
-            # proration included) — the row is where a ledger reader learns
-            # this bundle was paid for, and how much.
-            charged = obj.get("amount_total")
-            if not isinstance(charged, int) or isinstance(charged, bool):
-                charged = plan_entry.price_cents
+        # What the first invoice actually charged (coupon, trial and
+        # proration included) — the row is where a ledger reader learns this
+        # bundle was paid for, and how much.
+        charged = obj.get("amount_total")
+        if not isinstance(charged, int) or isinstance(charged, bool):
+            charged = plan_entry.price_cents
+        txn = None
+        if not monthly:
+            txn = _record_payment_without_credits(
+                user=user,
+                amount_cents=charged,
+                description=f"Plan payment: {plan_slug}",
+                metadata={
+                    "plan": plan_slug,
+                    "stripe_subscription_id": sub.stripe_subscription_id,
+                    "stripe_invoice_id": obj.get("invoice"),
+                    "stripe_session_id": obj.get("id"),
+                    "billing_reason": _CHECKOUT_BILLING_REASON,
+                },
+            )
+        else:
             txn = credit(
                 user=user,
                 credits=monthly,
@@ -2541,14 +2614,20 @@ def handle_checkout_completed(event: dict) -> None:
                     # the first month could not find.
                     "stripe_invoice_id": obj.get("invoice"),
                     "stripe_session_id": obj.get("id"),
+                    "billing_reason": _CHECKOUT_BILLING_REASON,
                 },
             )
+        if txn is not None:
             _announce_payment(
                 user=user,
                 txn=txn,
                 amount_cents=charged,
                 currency=plan_entry.currency.lower(),
                 plan=plan_slug,
+                **_announce_extras(
+                    invoice_id=_provider_id(obj.get("invoice")),
+                    billing_reason=_CHECKOUT_BILLING_REASON,
+                ),
             )
         _announce_subscription(sub)
 
@@ -2714,8 +2793,6 @@ def handle_invoice_paid(event: dict) -> None:
         )
         return
     monthly = plan_entry.monthly_credits_included
-    if not monthly:
-        return
     # Idempotency per invoice: at-least-once webhook delivery must not
     # double-grant a renewal. Stripe describes one paid invoice with two
     # event types (invoice.paid and invoice.payment_succeeded), so distinct
@@ -2728,24 +2805,37 @@ def handle_invoice_paid(event: dict) -> None:
     amount = obj.get("amount_paid")
     if not isinstance(amount, int) or isinstance(amount, bool):
         amount = plan_entry.price_cents
-    txn = credit(
-        user=sub.user,
-        credits=monthly,
-        type=TransactionType.SUBSCRIPTION_BONUS,
-        amount_cents=amount,
-        # The renewal's period end is already in hand (_apply_stripe_period),
-        # so the month's bundle expires with the month it belongs to.
-        source=LotSource.SUBSCRIPTION,
-        expires_at=_future_or_none(
-            _invoice_period_end(obj) or sub.current_period_end
-        ),
-        description=f"Plan renewal: {sub.plan}",
-        metadata={
-            "plan": sub.plan,
-            "stripe_subscription_id": subscription_id,
-            "stripe_invoice_id": invoice_id,
-        },
-    )
+    reason = _invoice_reason(obj)
+    metadata = {
+        "plan": sub.plan,
+        "stripe_subscription_id": subscription_id,
+        "stripe_invoice_id": invoice_id,
+        **reason,
+    }
+    if monthly:
+        txn = credit(
+            user=sub.user,
+            credits=monthly,
+            type=TransactionType.SUBSCRIPTION_BONUS,
+            amount_cents=amount,
+            # The renewal's period end is already in hand (_apply_stripe_period),
+            # so the month's bundle expires with the month it belongs to.
+            source=LotSource.SUBSCRIPTION,
+            expires_at=_future_or_none(
+                _invoice_period_end(obj) or sub.current_period_end
+            ),
+            description=f"Plan renewal: {sub.plan}",
+            metadata=metadata,
+        )
+    else:
+        txn = _record_payment_without_credits(
+            user=sub.user,
+            amount_cents=amount,
+            description=f"Plan renewal: {sub.plan}",
+            metadata=metadata,
+        )
+        if txn is None:
+            return
     period_start = _invoice_period_start(obj)
     period_end = _invoice_period_end(obj)
     _announce_payment(
@@ -2758,10 +2848,12 @@ def handle_invoice_paid(event: dict) -> None:
         # paid for, and where the document is. Read from the invoice, which
         # is the only payload that knows both.
         **_announce_extras(
+            invoice_id=invoice_id,
             invoice_url=_invoice_document_url(obj),
             period_start=period_start,
             period_end=period_end,
         ),
+        **reason,
     )
 
 
