@@ -248,19 +248,39 @@ payment total is `payment_amount_cents`. Optional, when resolvable:
 - Exactly once per provider refund. A charge reports refunds cumulatively and,
   on current API versions, does not list them, so each `charge.refunded`
   claims `<charge>:<amount_refunded>` (`ProviderGrant` scope `refund_fact`) and
-  announces the step over the highest total already announced, under the
-  payer's wallet lock (tested against PostgreSQL with racing deliveries). Redelivery is silent; two partial refunds are two facts;
-  an event that arrives after a later one is already inside the later fact.
-  `refund_id` is a UUID derived from that key, stable across deliveries.
-- The payer is the payment row's wallet, else the subscription of the provider
-  customer. A refund nobody can be named for is logged (WARNING) and not
-  announced. A refund of a renewal on current API versions matches no row
-  (see above), so it is announced without `transaction_id`.
+  announces the step over the highest total already announced, under a lock on
+  the payer's user row (not the wallet, which would create one for a payer who
+  never had credits). Tested against PostgreSQL with racing deliveries.
+  Redelivery is silent; two partial refunds are two facts; an event that
+  arrives after a later one is already inside the later fact. `refund_id` is a
+  UUID derived from that key, stable across deliveries.
+- Only money this library took is announced. The payer is the wallet of a
+  matching ledger row, else the user of a subscription this deployment knows
+  that the charge itself names. A customer match alone is not enough: the same
+  provider account may sell other things, and their refunds are not facts of
+  this module. Anything else is one WARNING line and no fact.
+- A ledger row matches by the clawback's keys (`stripe_invoice_id`,
+  `stripe_payment_intent`, `stripe_charge_id`) or by two keys a plan invoice's row records for this
+  purpose only: `paid_by_charge` and `paid_by_payment_intent` (read from the
+  invoice's `charge` / `payment_intent`, or `payments.data[].payment` on API
+  versions from 2025-03-31). On current API versions a charge or a dispute
+  names neither its invoice nor its customer's subscription, so these keys
+  are what tie a renewal's refund or dispute to its row. The clawback does
+  not read them: a refunded renewal still keeps its credits (an owner
+  decision). Renewal rows written before these keys existed have none, so a
+  dispute on such a renewal is not announced; a refund is, when its charge
+  names the invoice (older API versions).
 - A dispute is announced when it closes **lost**: only then is the money gone,
   and a won one returned nothing, so no fact has to be taken back. The credits
   are still clawed back when it opens. `credit_note.created` is not announced:
   a credit note that returns money does so through a refund of the charge,
   which is announced.
+
+**Not handled.** A refund that later fails at the provider stays announced:
+the claim is the charge's cumulative `amount_refunded`, refund status is not
+checked, and there is no `charge.refund.updated` / `refund.*` handler. `full` on
+a dispute compares the disputed amount with the recorded payment, so a dispute
+after a partial refund reads `false`.
 
 **Known defect, not changed here: a mid-period plan change invoice.** An invoice
 with `billing_reason = subscription_update` grants the plan's whole monthly

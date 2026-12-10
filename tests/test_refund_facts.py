@@ -14,7 +14,9 @@ from stapel_billing import services
 from . import money_events
 from .money_events import (
     _dispute_event,
+    _invoice_event,
     _package_purchase,
+    _paid_through,
     _payloads,
     _post,
     _redeliver,
@@ -22,6 +24,7 @@ from .money_events import (
     _subscription,
     sid,
 )
+from .plans import HOST_PLAN
 
 _json_provider = pytest.fixture(autouse=True)(money_events.json_provider)
 facts = pytest.fixture(money_events.record_facts)
@@ -104,22 +107,6 @@ class TestRefundFact:
         assert payload["provider_refund_id"] == sid("re", "listed")
         assert payload["reason"] == "requested_by_customer"
         assert payload["created_at"].startswith("2026-")
-
-    def test_a_refund_of_a_payment_with_no_ledger_row_is_still_announced(
-        self, api_client, user, facts
-    ):
-        sub = _subscription(user, plan="pro", seed="unmatched")
-        event = _refund_event(
-            seed="unmatched", amount=1500, refunded=1500, customer=sub.stripe_customer_id
-        )
-
-        _post(api_client, event)
-
-        [payload] = _payloads(facts["payment.refunded"])
-        assert payload["user_id"] == str(user.id)
-        assert payload["refund_amount_minor"] == 1500
-        assert "transaction_id" not in payload
-        assert payload["plan"] == "pro"
 
     def test_a_refund_nobody_can_be_named_for_is_not_announced(
         self, api_client, user, facts, caplog
@@ -240,22 +227,24 @@ needs_postgres = pytest.mark.skipif(
 
 @needs_postgres
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize("recorded", [True, False], ids=["with-ledger-row", "without"])
-def test_refund_events_for_one_charge_racing_announce_each_step_once(user, facts, recorded):
+@pytest.mark.parametrize("granted", [True, False], ids=["credit-grant", "zero-credit-plan"])
+def test_refund_events_for_one_charge_racing_announce_each_step_once(user, facts, granted):
     """Two partial refunds of one charge, each delivered twice, all at once:
-    the money announced adds up to what was refunded, never more. Without a
-    ledger row there is no clawback, so nothing but the fact's own lock
-    serialises the deliveries."""
+    the money announced adds up to what was refunded, never more. A payment
+    that granted no credits has no clawback, so nothing but the fact's own
+    lock serialises the deliveries."""
     from django.db import connection
 
     assert connection.vendor == "postgresql"
-    if recorded:
+    if granted:
         _package_purchase(user, seed="race")
-        extra = {}
     else:
-        extra = {"customer": _subscription(user, plan="pro", seed="race").stripe_customer_id}
+        sub = _subscription(user, plan=HOST_PLAN, seed="race")
+        services.handle_invoice_paid(_invoice_event(
+            sub, seed="race", amount_paid=1000, **_paid_through(sid("pi", "race"))
+        ))
     events = [
-        _refund_event(seed="race", refunded=refunded, event_seed=f"race-{refunded}-{copy}", **extra)
+        _refund_event(seed="race", refunded=refunded, event_seed=f"race-{refunded}-{copy}")
         for refunded in (250, 1000)
         for copy in "ab"
     ]

@@ -2073,6 +2073,39 @@ def _invoice_reason(obj: dict) -> dict:
     return out
 
 
+#: Ledger metadata keys naming the charge and payment intent that paid a
+#: plan invoice. Read ONLY to tie a refund or dispute FACT to its payment
+#: (:func:`_payment_transactions`); the clawback matches
+#: ``stripe_invoice_id`` / ``stripe_payment_intent`` / ``stripe_charge_id``
+#: (:func:`_provider_ref_condition`) and never these, so recording them does
+#: not change which renewals a refund claws credits back from.
+PAID_BY_CHARGE = "paid_by_charge"
+PAID_BY_PAYMENT_INTENT = "paid_by_payment_intent"
+
+
+def _invoice_paid_by(obj: dict) -> dict:
+    """The charge and payment intent an invoice was paid with, the known ones.
+
+    Older provider API versions put them on the invoice (``charge``,
+    ``payment_intent``); from 2025-03-31 they live in ``payments.data[]
+    .payment``. Both shapes are read; the first paid entry wins.
+    """
+    charge = _provider_id(obj.get("charge"))
+    intent = _provider_id(obj.get("payment_intent"))
+    for entry in ((obj.get("payments") or {}).get("data") or []):
+        if not isinstance(entry, dict) or entry.get("status", "paid") != "paid":
+            continue
+        payment = entry.get("payment") or {}
+        charge = charge or _provider_id(payment.get("charge"))
+        intent = intent or _provider_id(payment.get("payment_intent"))
+    out = {}
+    if charge:
+        out[PAID_BY_CHARGE] = charge
+    if intent:
+        out[PAID_BY_PAYMENT_INTENT] = intent
+    return out
+
+
 def _invoice_document_url(obj: dict) -> str:
     """Stripe's own hosted document for an invoice, or ``""``.
 
@@ -2811,6 +2844,7 @@ def handle_invoice_paid(event: dict) -> None:
         "stripe_subscription_id": subscription_id,
         "stripe_invoice_id": invoice_id,
         **reason,
+        **_invoice_paid_by(obj),
     }
     if monthly:
         txn = credit(
@@ -3602,9 +3636,22 @@ def _payment_transactions(obj: dict) -> list[Transaction]:
 
     Wider than :func:`_grant_transactions`: a payment that bought no credits
     (``credits_delta = 0``) is still the payment being returned, and the
-    refund's fact names it, while the clawback has nothing to take from it.
+    refund's fact names it, while the clawback has nothing to take from it;
+    and a renewal is also found by the charge or payment intent that paid it
+    (:data:`PAID_BY_CHARGE`, :data:`PAID_BY_PAYMENT_INTENT`), which the
+    clawback does not read.
     """
     condition = _provider_ref_condition(obj)
+    charge = _provider_id(obj.get("charge"))
+    if charge is None and obj.get("object") == "charge":
+        charge = _provider_id(obj.get("id"))
+    for field, value in (
+        (PAID_BY_CHARGE, charge),
+        (PAID_BY_PAYMENT_INTENT, _provider_id(obj.get("payment_intent"))),
+    ):
+        if value:
+            extra = Q(**{f"metadata__{field}": value})
+            condition = extra if condition is None else condition | extra
     if condition is None:
         return []
     return list(
@@ -3856,15 +3903,29 @@ _REFUND_ID_NAMESPACE = UUID("5f649f71-dfb6-4b7e-ac16-1226124a4b14")
 def _refund_payer(obj: dict, rows: list[Transaction]):
     """``(user, plan)`` a refund belongs to, or ``(None, None)``.
 
-    The payment's own ledger row first — it names the wallet that paid —
-    then the subscription the provider customer opened. Never a guess: a
-    refund nobody can be named for is not announced.
+    Only money this library took: the payment's own ledger row (it names
+    the wallet that paid), else a subscription this deployment knows that
+    the charge itself names (directly, or through an expanded invoice). A
+    customer match alone is not enough — the same provider account may sell
+    other things, and their refunds are not this library's facts.
     """
     for row in rows:
         owner = row.wallet.user if row.wallet.user_id else None
         if owner is not None:
             return owner, (row.metadata or {}).get("plan")
-    return _failed_payment_user(obj)
+    subscription_id = _provider_id(obj.get("subscription"))
+    invoice = obj.get("invoice")
+    if subscription_id is None and isinstance(invoice, dict):
+        subscription_id = _invoice_subscription_id(invoice)
+    if subscription_id:
+        sub = (
+            Subscription.objects.filter(stripe_subscription_id=subscription_id)
+            .select_related("user")
+            .first()
+        )
+        if sub is not None:
+            return sub.user, sub.plan
+    return None, None
 
 
 def _refund_watermark(charge_id: str) -> int:
@@ -3982,7 +4043,9 @@ def _announce_charge_refund(event: dict) -> None:
             charge_id, event.get("id"),
         )
         return
-    _lock_wallet(user)
+    # Serialise the facts of one payer's charges on the user row: locking the
+    # wallet would create one for a payer who never had credits.
+    _get_user_model().objects.select_for_update().filter(pk=user.pk).first()
     amount = refunded - _refund_watermark(charge_id)
     if amount <= 0:
         logger.info(

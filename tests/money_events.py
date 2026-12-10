@@ -94,6 +94,7 @@ def _invoice_event(
     attempt_count=1,
     event_type="invoice.paid",
     event_seed=None,
+    **extra,
 ):
     start = datetime.now(dt_timezone.utc)
     end = start + timedelta(days=30)
@@ -125,8 +126,25 @@ def _invoice_event(
                         }
                     ]
                 },
+                **extra,
             }
         },
+    }
+
+
+def _paid_through(payment_intent):
+    """An invoice's ``payments`` list as current provider API versions send it."""
+    return {
+        "payments": {
+            "object": "list",
+            "data": [
+                {
+                    "object": "invoice_payment",
+                    "status": "paid",
+                    "payment": {"type": "payment_intent", "payment_intent": payment_intent},
+                }
+            ],
+        }
     }
 
 
