@@ -1,11 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "payment.refunded",
-  "description": "Money a payment took went back to the payer. Two shapes share the name, told apart by payment_id. A reference payment (payment_id present): a refund of (part of) it succeeded at the provider; amount_cents is the PAYMENT total, refund_amount_minor this refund, refunded_minor the payment's running total, and the reference owner decides what a refund undoes. A credit-package or plan payment (payment_id absent, refund_kind present): the provider refunded part or all of a charge, or a dispute was lost; amount_cents and refund_amount_minor are both THIS refund. Read refund_amount_minor to count returned money across both shapes. refund_id is stable per provider refund in both shapes: deduplicate on it.",
+  "description": "Money a payment took went back to the payer. Two shapes share the name, told apart by payment_id. A reference payment (payment_id present): a refund of (part of) it succeeded at the provider; amount_cents is the payment total, refunded_minor the payment's running total, and the reference owner decides what a refund undoes. A credit-package or plan payment (payment_id absent, refund_kind present): the provider refunded part or all of a charge, or a dispute was lost; it carries no amount_cents, and the payment's total is payment_amount_cents. In both shapes refund_amount_minor is the amount THIS refund returned and refund_id is stable per provider refund: count on the first, deduplicate on the second.",
   "type": "object",
   "required": [
     "user_id",
-    "amount_cents",
     "currency",
     "created_at",
     "refund_id",
@@ -17,7 +16,7 @@
     },
     "amount_cents": {
       "type": "integer",
-      "description": "Reference payment: the payment total. Credit or plan payment: the amount returned by THIS refund or dispute."
+      "description": "Reference payment only: the payment total (amount_minor carries the same number). Never present on a credit or plan payment's refund."
     },
     "currency": {
       "type": "string"
@@ -140,7 +139,7 @@
     },
     "refund_amount_minor": {
       "type": "integer",
-      "description": "The amount THIS refund returned, in minor units. The same meaning in both shapes."
+      "description": "The amount THIS refund returned, in minor units. Required, and the same meaning in both shapes."
     },
     "refunded_minor": {
       "type": "integer",
@@ -165,7 +164,7 @@
     },
     "payment_amount_cents": {
       "type": "integer",
-      "description": "Credit refund: the charge's original amount."
+      "description": "Credit or plan payment: the refunded payment's total (the charge amount for a refund; the recorded payment for a dispute, when a ledger row names it)."
     },
     "package": {
       "type": "string",
@@ -209,6 +208,7 @@
           "scope_key",
           "status",
           "amount_minor",
+          "amount_cents",
           "items",
           "refunded_minor"
         ]
@@ -218,7 +218,12 @@
           "refund_kind",
           "provider",
           "simulated"
-        ]
+        ],
+        "not": {
+          "required": [
+            "amount_cents"
+          ]
+        }
       }
     }
   ],

@@ -236,10 +236,11 @@ payment is announced once. A zero-amount invoice (trial, full discount) records
 nothing.
 
 **Refunds and lost disputes announce `payment.refunded`** in a second shape of
-the fact: no `payment_id`, `refund_kind` = `refund` | `dispute`. `amount_cents`
-and `refund_amount_minor` are THIS refund (in the reference-payment shape
-`amount_cents` is the payment total: count returned money with
-`refund_amount_minor`, which means the same in both). Optional, when resolvable:
+the fact: no `payment_id`, `refund_kind` = `refund` | `dispute`. No field means
+two things: `refund_amount_minor` is THIS refund in both shapes (count returned
+money with it); `amount_cents`, the payment total, exists only in the
+reference-payment shape, and the schema refuses it on a credit refund, whose
+payment total is `payment_amount_cents`. Optional, when resolvable:
 `transaction_id` of the payment row, `package` / `plan`, `charge_id`,
 `payment_intent_id`, `invoice_id`, `provider_refund_id`, `dispute_id`, `reason`,
 `full`, `refunded_minor`, `payment_amount_cents`.
@@ -248,7 +249,7 @@ and `refund_amount_minor` are THIS refund (in the reference-payment shape
   on current API versions, does not list them, so each `charge.refunded`
   claims `<charge>:<amount_refunded>` (`ProviderGrant` scope `refund_fact`) and
   announces the step over the highest total already announced, under the
-  payer's wallet lock. Redelivery is silent; two partial refunds are two facts;
+  payer's wallet lock (tested against PostgreSQL with racing deliveries). Redelivery is silent; two partial refunds are two facts;
   an event that arrives after a later one is already inside the later fact.
   `refund_id` is a UUID derived from that key, stable across deliveries.
 - The payer is the payment row's wallet, else the subscription of the provider
@@ -632,7 +633,7 @@ live in `schemas/emits/`, `schemas/consumes/` and `schemas/functions/`.
 | Event | Payload (required) | When |
 |---|---|---|
 | `payment.completed` | `user_id`, `amount_cents`, `currency`, `transaction_id`, `created_at` (+ optional `package` / `plan`, `invoice_id`, `billing_reason`, `attempt_count`, `period_start` / `period_end`, `invoice_url`, `simulated`) | Package purchase, a plan's first payment, every paid plan invoice (a plan without credits included) |
-| `payment.refunded` (credit and plan payments) | `user_id`, `amount_cents` (this refund), `refund_amount_minor`, `currency`, `created_at`, `refund_id`, `refund_kind`, `provider`, `simulated` | `charge.refunded` (once per provider refund), a dispute closed lost |
+| `payment.refunded` (credit and plan payments) | `user_id`, `refund_amount_minor` (this refund), `currency`, `created_at`, `refund_id`, `refund_kind`, `provider`, `simulated` | `charge.refunded` (once per provider refund), a dispute closed lost |
 | `payment.completed` / `payment.failed` / `payment.needs_review` / `payment.refunded` (reference payments, since 0.26.0), `payment.refund_failed` (since 0.26.1) | `payment_id`, `items`, … — see **Reference payments** | Provider-measured transitions of a reference payment |
 | `subscription.changed` | `user_id`, `plan`, `status` (+ `current_period_end`) | Subscription created / status updated / deleted |
 | `gdpr.section.erased` | `owner`, `subject_type`, `subject_key`, `correlation_id`, `receipt_id`, `counts` | Receipt for one erasure — same transaction as the erasure (see **Erasure**) |

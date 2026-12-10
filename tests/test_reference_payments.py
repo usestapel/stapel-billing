@@ -545,6 +545,23 @@ class TestRefundsAndSettlement:
         assert p.refunded_minor == 100000
         assert [n for n, _ in _ref_events(events)][-1] == "payment.refunded"
 
+    def test_the_refund_fact_keeps_its_shape(self, setup, fake, events):
+        """The reference shape of payment.refunded: amount_cents is the
+        payment total, refund_amount_minor this refund. Pinned key by key so
+        a change to the credit shape cannot move it."""
+        p = self._paid(fake)
+        payments.refund_payment(p.id, idempotency_key="r-shape", amount_minor=100000)
+        [payload] = [pl for n, pl in _ref_events(events) if n == "payment.refunded"]
+        assert sorted(payload) == sorted([
+            "amount", "amount_cents", "amount_minor", "created_at", "currency",
+            "items", "method", "payment_id", "provider", "provider_ref",
+            "reference_key", "reference_type", "refund_amount_minor", "simulated",
+            "refund_id", "refunded_minor", "scope_key", "status", "test", "user_id",
+        ])
+        assert payload["amount_cents"] == payload["amount_minor"] == p.amount_minor
+        assert payload["refund_amount_minor"] == 100000
+        assert payload["refunded_minor"] == 100000
+
     def test_more_than_was_paid_is_refused(self, setup, fake):
         p = self._paid(fake)
         with pytest.raises(payments.PaymentError) as exc:

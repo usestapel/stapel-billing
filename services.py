@@ -3915,8 +3915,10 @@ def _announce_refund(
     """Emit ``payment.refunded`` for money a credit or plan payment returned.
 
     Inside the webhook's atomic block, through the outbox, like
-    ``payment.completed``. ``amount_cents`` and ``refund_amount_minor`` are
-    THIS refund; ``refund_id`` is stable per provider refund.
+    ``payment.completed``. ``refund_amount_minor`` is THIS refund and
+    ``refund_id`` is stable per provider refund. No ``amount_cents``: in the
+    reference shape of this fact it is the payment total, and one field must
+    not mean two things; the payment's total is ``payment_amount_cents``.
     """
     row = rows[0] if rows else None
     meta = (row.metadata or {}) if row is not None else {}
@@ -3924,7 +3926,6 @@ def _announce_refund(
         "payment.refunded",
         {
             "user_id": str(user.id),
-            "amount_cents": int(amount),
             "refund_amount_minor": int(amount),
             "currency": (currency or "").lower(),
             "created_at": created_at,
@@ -4053,6 +4054,7 @@ def _announce_dispute_lost(event: dict) -> None:
         created_at=_refund_moment(event.get("created"), obj.get("created")),
         kind="dispute",
         full=(amount >= paid) if isinstance(paid, int) and paid > 0 else None,
+        payment_amount_cents=paid,
         dispute_id=dispute_id,
         charge_id=_provider_id(obj.get("charge")),
         payment_intent_id=_provider_id(obj.get("payment_intent")),

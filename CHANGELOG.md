@@ -29,8 +29,8 @@ existing fields are unaffected; see "For consumers" below.
   with or without a matching ledger row; a dispute closed lost emits it with
   `refund_kind: "dispute"`. A refund that cannot be attributed to an
   account, or of zero, is logged and not emitted.
-- Shape (no `payment_id`): required `user_id`, `amount_cents` (this
-  refund), `refund_amount_minor` (the same), `currency`, `created_at`,
+- Shape (no `payment_id`, no `amount_cents`): required `user_id`,
+  `refund_amount_minor` (this refund), `currency`, `created_at`,
   `refund_id` (UUID stable per provider refund), `refund_kind`, `provider`,
   `simulated`; optional `full`, `refunded_minor`, `payment_amount_cents`,
   `transaction_id`, `package`, `plan`, `charge_id`, `payment_intent_id`,
@@ -44,8 +44,11 @@ existing fields are unaffected; see "For consumers" below.
   new shape too: skip a payload without `payment_id` (as the credit receipt
   subscriber skips reference payments on `payment.completed`). The schema
   still requires every reference field when `payment_id` is present.
-- In the reference shape `amount_cents` is the payment total; in the new
-  shape it is the refund. Count returned money with `refund_amount_minor`.
+- `refund_amount_minor` (this refund) is now required at the top level and
+  means the same in both shapes; count returned money with it.
+  `amount_cents` (the payment total) is required only in the reference
+  shape and refused in the credit shape, whose payment total is
+  `payment_amount_cents`. Reference-shape payloads are unchanged.
 - A host with a plan that bundles no credits now receives
   `payment.completed` for its invoices, and the bundled receipt subscriber
   sends `billing.payment_succeeded` for them.

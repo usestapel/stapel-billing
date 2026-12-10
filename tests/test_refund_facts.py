@@ -4,7 +4,11 @@ A refund or a lost dispute used to claw the credits back and announce
 nothing, so a host counting revenue saw the payment and never its return.
 """
 
+import os
+import threading
+
 import pytest
+from django.db import connections
 from stapel_billing import services
 
 from . import money_events
@@ -39,8 +43,9 @@ class TestRefundFact:
 
         [payload] = _payloads(facts["payment.refunded"])
         assert payload["user_id"] == str(user.id)
-        assert payload["amount_cents"] == 1000
+        assert "amount_cents" not in payload
         assert payload["refund_amount_minor"] == 1000
+        assert payload["payment_amount_cents"] == 1000
         assert payload["refunded_minor"] == 1000
         assert payload["currency"] == "usd"
         assert payload["full"] is True
@@ -63,8 +68,8 @@ class TestRefundFact:
         _post(api_client, _refund_event(seed="parts", refunded=1000))
 
         first, second = _payloads(facts["payment.refunded"])
-        assert (first["amount_cents"], first["full"]) == (250, False)
-        assert (second["amount_cents"], second["full"]) == (750, True)
+        assert (first["refund_amount_minor"], first["full"]) == (250, False)
+        assert (second["refund_amount_minor"], second["full"]) == (750, True)
         assert first["refunded_minor"] == 250
         assert second["refunded_minor"] == 1000
         assert first["refund_id"] != second["refund_id"]
@@ -78,7 +83,7 @@ class TestRefundFact:
         _post(api_client, _refund_event(seed="late", refunded=250))
 
         [payload] = _payloads(facts["payment.refunded"])
-        assert payload["amount_cents"] == 1000
+        assert payload["refund_amount_minor"] == 1000
 
     def test_the_provider_refund_id_rides_along_when_the_charge_lists_it(
         self, api_client, user, facts
@@ -112,7 +117,7 @@ class TestRefundFact:
 
         [payload] = _payloads(facts["payment.refunded"])
         assert payload["user_id"] == str(user.id)
-        assert payload["amount_cents"] == 1500
+        assert payload["refund_amount_minor"] == 1500
         assert "transaction_id" not in payload
         assert payload["plan"] == "pro"
 
@@ -157,8 +162,10 @@ class TestDisputeFact:
 
         [payload] = _payloads(facts["payment.refunded"])
         assert payload["refund_kind"] == "dispute"
-        assert payload["amount_cents"] == 1000
+        assert payload["refund_amount_minor"] == 1000
         assert payload["dispute_id"] == sid("dp", "lost")
+        assert "amount_cents" not in payload
+        assert payload["payment_amount_cents"] == 1000
         assert payload["transaction_id"] == str(purchase.id)
         assert payload["full"] is True
 
@@ -195,18 +202,84 @@ class TestRefundContract:
         )
         common = {
             "user_id": "u",
-            "amount_cents": 100,
             "currency": "usd",
             "created_at": "2026-12-01T00:00:00+00:00",
             "refund_id": "5f649f71-dfb6-4b7e-ac16-1226124a4b14",
             "refund_amount_minor": 100,
         }
-        jsonschema.validate(
-            {**common, "refund_kind": "refund", "provider": "stripe", "simulated": False},
-            schema,
-        )
+        credit = {**common, "refund_kind": "refund", "provider": "stripe", "simulated": False}
+        jsonschema.validate(credit, schema)
         with pytest.raises(jsonschema.ValidationError):
-            jsonschema.validate({**common, "provider": "stripe", "simulated": False}, schema)
+            jsonschema.validate({**credit, "refund_kind": None}, schema)
         with pytest.raises(jsonschema.ValidationError):
-            # A reference payment's fact keeps every field it always required.
-            jsonschema.validate({**common, "payment_id": common["refund_id"]}, schema)
+            # amount_cents is the payment total in the reference shape only;
+            # a credit refund never carries it.
+            jsonschema.validate({**credit, "amount_cents": 100}, schema)
+        reference = {
+            **common,
+            "payment_id": common["refund_id"],
+            "scope_key": "s",
+            "status": "succeeded",
+            "amount_minor": 400,
+            "amount_cents": 400,
+            "items": [],
+            "refunded_minor": 100,
+        }
+        jsonschema.validate(reference, schema)
+        without_total = dict(reference)
+        del without_total["amount_cents"]
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(without_total, schema)
+
+
+needs_postgres = pytest.mark.skipif(
+    not os.environ.get("STAPEL_TEST_DATABASE_URL"),
+    reason="needs a real Postgres: set STAPEL_TEST_DATABASE_URL",
+)
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("recorded", [True, False], ids=["with-ledger-row", "without"])
+def test_refund_events_for_one_charge_racing_announce_each_step_once(user, facts, recorded):
+    """Two partial refunds of one charge, each delivered twice, all at once:
+    the money announced adds up to what was refunded, never more. Without a
+    ledger row there is no clawback, so nothing but the fact's own lock
+    serialises the deliveries."""
+    from django.db import connection
+
+    assert connection.vendor == "postgresql"
+    if recorded:
+        _package_purchase(user, seed="race")
+        extra = {}
+    else:
+        extra = {"customer": _subscription(user, plan="pro", seed="race").stripe_customer_id}
+    events = [
+        _refund_event(seed="race", refunded=refunded, event_seed=f"race-{refunded}-{copy}", **extra)
+        for refunded in (250, 1000)
+        for copy in "ab"
+    ]
+    barrier = threading.Barrier(len(events))
+    errors = []
+
+    def deliver(event):
+        try:
+            barrier.wait(timeout=20)
+            services.handle_charge_refunded(event)
+        except Exception as exc:  # noqa: BLE001 — asserted below
+            errors.append(exc)
+        finally:
+            connections.close_all()
+
+    threads = [threading.Thread(target=deliver, args=(e,)) for e in events]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not any(t.is_alive() for t in threads), "a delivery hung"
+    assert not errors, errors
+
+    announced = _payloads(facts["payment.refunded"])
+    assert sum(p["refund_amount_minor"] for p in announced) == 1000
+    assert len({p["refund_id"] for p in announced}) == len(announced)
+    assert announced[-1]["refunded_minor"] == 1000
