@@ -249,27 +249,50 @@ payment total is `payment_amount_cents`. Optional, when resolvable:
   on current API versions, does not list them, so each `charge.refunded`
   claims `<charge>:<amount_refunded>` (`ProviderGrant` scope `refund_fact`) and
   announces the step over the highest total already announced, under a lock on
-  the payer's user row (not the wallet, which would create one for a payer who
-  never had credits). Tested against PostgreSQL with racing deliveries.
-  Redelivery is silent; two partial refunds are two facts; an event that
-  arrives after a later one is already inside the later fact. `refund_id` is a
-  UUID derived from that key, stable across deliveries.
-- Only money this library took is announced. The payer is the wallet of a
-  matching ledger row, else the user of a subscription this deployment knows
-  that the charge itself names. A customer match alone is not enough: the same
-  provider account may sell other things, and their refunds are not facts of
-  this module. Anything else is one WARNING line and no fact.
-- A ledger row matches by the clawback's keys (`stripe_invoice_id`,
-  `stripe_payment_intent`, `stripe_charge_id`) or by two keys a plan invoice's row records for this
-  purpose only: `paid_by_charge` and `paid_by_payment_intent` (read from the
-  invoice's `charge` / `payment_intent`, or `payments.data[].payment` on API
-  versions from 2025-03-31). On current API versions a charge or a dispute
-  names neither its invoice nor its customer's subscription, so these keys
-  are what tie a renewal's refund or dispute to its row. The clawback does
-  not read them: a refunded renewal still keeps its credits (an owner
-  decision). Renewal rows written before these keys existed have none, so a
-  dispute on such a renewal is not announced; a refund is, when its charge
-  names the invoice (older API versions).
+  the wallet the payment went into. Tested against PostgreSQL with racing
+  deliveries. Redelivery is silent; two partial refunds are two facts; an
+  event that arrives after a later one is already inside the later fact.
+  `refund_id` is a UUID derived from that key, stable across deliveries.
+- Lock order: the wallet row, then the rows under it (lots, debts). It is the
+  only order this module takes; the clawback beside a refund fact locks the
+  same wallet. No user row is locked.
+- Only money this library took is announced: the payer is the wallet of a
+  ledger row the refunded or disputed payment matches. A customer or
+  subscription match alone is not enough: the same provider account may sell
+  other things, and their refunds are not facts of this module. Anything else
+  is one WARNING line and no fact.
+- A row matches by the clawback's keys (`stripe_invoice_id`,
+  `stripe_payment_intent`, `stripe_charge_id`) or by `paid_by`, a map of
+  payment intent (or charge, for a payment without one) to amount paid,
+  recorded for this purpose only. On provider API versions from 2025-03-31
+  neither an invoice's events nor a charge or a dispute say which payment
+  paid which invoice; the `invoice_payment.paid` event does, and its payment
+  is added to `paid_by` on every row of that invoice (a renewal, or the
+  checkout that opened the plan), so each partial payment of an invoice is
+  attributable. An `invoice_payment.paid` that arrives before its invoice's
+  row is picked up from the stored event when the row is written. A plan
+  checkout also records the session's `payment_intent` there when it has one
+  (the provider sets it only in `payment` mode; a subscription checkout's
+  first payment is tied through its invoice). A package checkout's row
+  already records its payment intent.
+- **Hosts must subscribe their webhook endpoint to `invoice_payment.paid`.**
+  Without it renewals are still announced, through the fallback below, at
+  the cost of one provider call per refund or dispute.
+- Fallback: a refund or lost dispute whose payment matches no row by any key
+  (a row written before this version, a missed `invoice_payment.paid`) asks
+  the provider once for the invoice payments of its payment intent
+  (`PaymentProvider.fetch_invoice_payments`; Stripe `GET /v1/invoice_payments`)
+  and records the answer in `paid_by` before the handler runs. The call is
+  made outside the handler's transaction, through the handler's `prepare`
+  step, which `apply_stored_event` runs first; a host that overrides
+  `charge.refunded` or `charge.dispute.closed` keeps it by setting `prepare` on
+  its handler. A failed call fails the delivery (HTTP 500, redelivered by the
+  provider, replayable); an answer naming no invoice of ours means one
+  WARNING and no fact. A provider that cannot list invoice payments
+  (`NotImplementedError`; the mock provider answers with none) logs and goes
+  on.
+- The clawback does not read `paid_by`: a refunded renewal still keeps its
+  credits (an owner decision).
 - A dispute is announced when it closes **lost**: only then is the money gone,
   and a won one returned nothing, so no fact has to be taken back. The credits
   are still clawed back when it opens. `credit_note.created` is not announced:

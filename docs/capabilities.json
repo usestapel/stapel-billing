@@ -372,13 +372,19 @@
       "name": "handle_invoice_paid",
       "kind": "gate_function",
       "path": "stapel_billing.services.handle_invoice_paid",
-      "intent": "The renewal grant on invoice.paid — the month-two-onward credits a subscriber would otherwise never receive; skips the initial invoice (already granted at checkout) and claims the invoice through claim_provider_object, so the several distinct events Stripe sends for one paid invoice credit it exactly once, and emits payment.completed for every paid invoice, a plan without credits included. Read it instead of writing a product-side renewal grant, and call it only under the same webhook claim protocol as its siblings."
+      "intent": "The renewal grant on invoice.paid — the month-two-onward credits a subscriber would otherwise never receive; skips the initial invoice (already granted at checkout) and claims the invoice through claim_provider_object, so the several distinct events Stripe sends for one paid invoice credit it exactly once, and emits payment.completed for every paid invoice. Read it instead of writing a product-side renewal grant, and call it only under the same webhook claim protocol as its siblings."
     },
     {
       "name": "handle_invoice_payment_failed",
       "kind": "gate_function",
       "path": "stapel_billing.services.handle_invoice_payment_failed",
       "intent": "Built-in handler for `invoice.payment_failed` — unregistered before 0.14.0, so a declined renewal produced no fact and no letter. Grants and claws back nothing; emits `payment.failed` so the subscriber can be told."
+    },
+    {
+      "name": "handle_invoice_payment_paid",
+      "kind": "gate_function",
+      "path": "stapel_billing.services.handle_invoice_payment_paid",
+      "intent": "Built-in handler for `invoice_payment.paid`: links a payment to its invoice for refund and dispute facts. Subscribe to it."
     },
     {
       "name": "handle_subscription_deleted",

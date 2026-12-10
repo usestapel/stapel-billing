@@ -21,10 +21,21 @@ on `payment.completed`, two ledger metadata keys, no migration, no setting.
   `subscription_create` invoice stays skipped, so the first payment is
   announced once. Lots, the balance cache and `reconcile_wallet_balances`
   are unchanged by the row; a zero-amount invoice records nothing.
-- A plan invoice's ledger row records the charge and payment intent that
-  paid it (`paid_by_charge`, `paid_by_payment_intent`; both API shapes
-  read). These keys are read only to attribute refund and dispute facts;
-  the clawback does not read them.
+- New handler for `invoice_payment.paid` (**hosts must subscribe their
+  webhook endpoint to it**): the payment intent (or charge) and amount of
+  each payment of an invoice are added to `paid_by` on that invoice's
+  ledger rows — a renewal, or the checkout that opened the plan. On provider
+  API versions from 2025-03-31 this event is the only place that says which
+  payment paid which invoice; an invoice paid in parts gets one entry per
+  payment. An event that arrives before the invoice's row is picked up from
+  the stored event when the row is written. A plan checkout also records
+  the session's `payment_intent` when it has one. `paid_by` is read only to
+  attribute refund and dispute facts; the clawback does not read it.
+- `PaymentProvider.fetch_invoice_payments(payment_intent=...)` (Stripe:
+  `GET /v1/invoice_payments`, sent with API version `2025-03-31.basil`;
+  mock: none; default: `NotImplementedError`), and an optional `prepare`
+  step on a webhook handler that `apply_stored_event` runs before the
+  handler's transaction.
 
 ### Added — `payment.refunded` for credit and plan payments
 
@@ -33,11 +44,13 @@ on `payment.completed`, two ledger metadata keys, no migration, no setting.
   `ProviderGrant` scope `refund_fact`), inside the webhook transaction; a
   dispute closed lost emits it with `refund_kind: "dispute"`.
 - Emitted only for money this library took: the charge or dispute matches
-  a ledger row (session, payment intent, charge or invoice keys, or the
-  attribution keys above), or the charge names a subscription this
-  deployment knows. A customer match alone is not enough — the provider
-  account may sell other things. Otherwise, and for a zero refund, one
-  WARNING line and no fact.
+  a ledger row (payment intent, charge or invoice keys, or `paid_by`). When
+  nothing matches, the provider is asked once, outside the transaction, for
+  the invoice of the payment intent and the answer is recorded in `paid_by`
+  (rows written before this version are found this way). A failed call
+  fails the delivery so it is redelivered. A customer or subscription match
+  alone is not enough — the provider account may sell other things.
+  Otherwise, and for a zero refund, one WARNING line and no fact.
 - Shape (no `payment_id`, no `amount_cents`): required `user_id`,
   `refund_amount_minor` (this refund), `currency`, `created_at`,
   `refund_id` (UUID stable per provider refund), `refund_kind`, `provider`,
@@ -46,7 +59,8 @@ on `payment.completed`, two ledger metadata keys, no migration, no setting.
   `invoice_id`, `provider_refund_id`, `dispute_id`, `reason`.
 - `handle_charge_refunded` and `handle_dispute_closed` open their own
   transaction, like the other emitting handlers. The refund fact locks the
-  payer's user row, so it creates no wallet.
+  wallet of the refunded payment's row (the module's one lock order:
+  wallet, then its lots and debts); it never creates a wallet.
 
 ### For consumers
 
@@ -75,9 +89,6 @@ on `payment.completed`, two ledger metadata keys, no migration, no setting.
   `tests/test_proration_invoice.py` pins today's behaviour.
 - A refunded renewal on current provider API versions keeps its credits:
   the clawback still matches only the keys it always matched.
-- Renewal rows written before this version have no attribution keys, so a
-  dispute on such a renewal is not announced (a refund still is when its
-  charge names the invoice).
 
 ### Not handled
 
