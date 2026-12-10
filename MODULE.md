@@ -14,7 +14,7 @@ registries). Everything below is verifiable against the code in this repo.
 
 | Area | Contents |
 |---|---|
-| Models (`models.py`) | `Wallet` (one per user; `balance` = maintained **cache** of the live lots), `CreditLot` (`source`, `credits_initial`/`credits_remaining`, `expires_at`, `granting_transaction`), `CreditHold` (a reservation: `credits`, `status`, `idempotency_key` unique per wallet, `expires_at`) + `HoldAllocation` (which lot each held credit came from), `Transaction` (immutable ledger: `credits_delta`, `balance_after`, `amount_cents`, `lot`, JSON `metadata`), `Subscription` (one per user, Stripe-backed; provider customer/subscription ids unique when set), `StripeWebhookEvent` (webhook idempotency log, `stripe_event_id` unique), `ProviderGrant` (one grant per provider *object* — `(provider, scope, external_id)` unique; since 0.11.0 also scopes `clawback` per refund event and `plan_bundle` per (wallet, plan, period) under `provider="local"`), `CreditDebt` (credits owed — `credits_outstanding`, `reason` `partial_debit`/`clawback`, `settled_at`; collected oldest-first by the next `credit()`), `PendingSubscriptionPeriod` (a billing period that arrived before the subscription it belongs to) |
+| Models (`models.py`) | `Wallet` (one per user; `balance` = maintained **cache** of the live lots), `CreditLot` (`source`, `credits_initial`/`credits_remaining`, `expires_at`, `granting_transaction`), `CreditHold` (a reservation: `credits`, `status`, `idempotency_key` unique per wallet, `expires_at`) + `HoldAllocation` (which lot each held credit came from), `Transaction` (immutable ledger: `credits_delta`, `balance_after`, `amount_cents`, `lot`, JSON `metadata`), `Subscription` (one per user, Stripe-backed; provider customer/subscription ids unique when set), `StripeWebhookEvent` (webhook idempotency log, `stripe_event_id` unique), `ProviderGrant` (one grant per provider *object* — `(provider, scope, external_id)` unique; since 0.11.0 also scopes `clawback` per refund event and `plan_bundle` per (wallet, plan, period) under `provider="local"`; `refund_fact` per announced refund), `CreditDebt` (credits owed — `credits_outstanding`, `reason` `partial_debit`/`clawback`, `settled_at`; collected oldest-first by the next `credit()`), `PendingSubscriptionPeriod` (a billing period that arrived before the subscription it belongs to) |
 | Services (`services.py`) | `credit()` / `debit()` (row-locked wallet ops writing ledger rows; `credit` requires `source` and takes `expires_at`, `debit` walks lots expiring-first and supports `idempotency_key`, raising `InsufficientCreditsError`), `hold()` / `capture()` / `release()` (reservations), `can_afford()` (read-only pre-flight — no lock, no rows), `grant_plan_bundle()` + `plan_bundle_entitlements()` (plan bundles no payment provider sells), `open_debts()` / `outstanding_debt()`, `claw_back_grant()`, `reconcile_wallet_balances()`, `get_provider()`, `create_checkout_session()`, `create_customer_portal()`, `cancel_provider_subscription()`, `verify_stripe_signature()`, `claim_provider_object()` (one grant per provider object), webhook handlers (`handle_checkout_completed`, `handle_invoice_paid`, `handle_subscription_updated`, `handle_subscription_deleted`, `handle_charge_refunded`, `handle_dispute_created`, `handle_credit_note_created`) |
 | HTTP API (`urls.py`, `views.py`) | `wallet` (GET/PATCH), `wallet/transactions`, `products` (public catalog), `checkout`, `portal`, `subscription`, `subscription/cancel`, `webhooks/stripe`, `internal/debit` (service-to-service, `IsServiceRequest \| IsStaffUser`); every wallet/checkout/portal/subscription view denies anonymous (guest) sessions — `GuestDeniedMixin`, `stapel_anonymous_access = ANONYMOUS_DENIED` — while `products` and `webhooks/stripe` are declared `ANONYMOUS_ALLOWED` |
 | Catalog (`catalog.py`) | `CreditPackage` / `PlanCatalogEntry` frozen dataclasses (`PlanCatalogEntry.entitlements: dict[str, int \| bool]` — feature switches / ceilings per plan); `CREDIT_PACKAGES`, `PLANS`, `CREDIT_PACKAGES_BY_SLUG`, `PLANS_BY_SLUG` are lazy views that re-read `STAPEL_BILLING` on every access |
@@ -209,6 +209,62 @@ charge therefore matches nothing: the credits stay with the customer and a
 WARNING names the event, for a person to decide about. Package refunds still
 match through the payment intent; a `credit_note.created` names its invoice and
 still claws a renewal back.
+
+## Money received and money returned, as facts (Unreleased)
+
+A host that reports revenue needs every payment and every refund on the bus,
+and needs to tell them apart.
+
+**Every paid plan invoice announces `payment.completed`.** The fact and the
+ledger row carry the provider's `billing_reason` (`subscription_create` for the
+checkout that opened the plan, `subscription_cycle`, `subscription_update`,
+`manual`, ...) and `attempt_count`; the fact carries `invoice_id`.
+
+**A plan without credits still records its payment.** A paid invoice of a plan
+whose `monthly_credits_included` is 0 used to write nothing and announce
+nothing. It now writes a `SUBSCRIPTION_BONUS` row with `credits_delta = 0`,
+`amount_cents` and no lot, and announces it with that row's `transaction_id`.
+Why a row rather than a fact without one: `payment.completed.transaction_id`
+promises a ledger row, the receipt subscriber is keyed on it, and a consumer that
+looks it up must find it. The row keeps the wallet's invariants: no lot, so
+the lots, the cached balance and `reconcile_wallet_balances` are untouched
+(`balance_after` is the unchanged balance); the clawback reads only rows that
+granted credits, so it never finds this one; `real_money()` counts it, because
+money did arrive. The checkout that opens such a plan writes the same row; its
+`subscription_create` invoice stays skipped, as for a credit plan, so the first
+payment is announced once. A zero-amount invoice (trial, full discount) records
+nothing.
+
+**Refunds and lost disputes announce `payment.refunded`** in a second shape of
+the fact: no `payment_id`, `refund_kind` = `refund` | `dispute`. `amount_cents`
+and `refund_amount_minor` are THIS refund (in the reference-payment shape
+`amount_cents` is the payment total: count returned money with
+`refund_amount_minor`, which means the same in both). Optional, when resolvable:
+`transaction_id` of the payment row, `package` / `plan`, `charge_id`,
+`payment_intent_id`, `invoice_id`, `provider_refund_id`, `dispute_id`, `reason`,
+`full`, `refunded_minor`, `payment_amount_cents`.
+
+- Exactly once per provider refund. A charge reports refunds cumulatively and,
+  on current API versions, does not list them, so each `charge.refunded`
+  claims `<charge>:<amount_refunded>` (`ProviderGrant` scope `refund_fact`) and
+  announces the step over the highest total already announced, under the
+  payer's wallet lock. Redelivery is silent; two partial refunds are two facts;
+  an event that arrives after a later one is already inside the later fact.
+  `refund_id` is a UUID derived from that key, stable across deliveries.
+- The payer is the payment row's wallet, else the subscription of the provider
+  customer. A refund nobody can be named for is logged (WARNING) and not
+  announced. A refund of a renewal on current API versions matches no row
+  (see above), so it is announced without `transaction_id`.
+- A dispute is announced when it closes **lost**: only then is the money gone,
+  and a won one returned nothing, so no fact has to be taken back. The credits
+  are still clawed back when it opens. `credit_note.created` is not announced:
+  a credit note that returns money does so through a refund of the charge,
+  which is announced.
+
+**Known defect, not changed here: a mid-period plan change invoice.** An invoice
+with `billing_reason = subscription_update` grants the plan's whole monthly
+bundle again, on top of the bundle the period already received
+(`tests/test_proration_invoice.py` pins it). The fix is an owner decision.
 
 ## Declined payments (since 0.14.0; final attempt since 0.24.1)
 
@@ -575,7 +631,8 @@ live in `schemas/emits/`, `schemas/consumes/` and `schemas/functions/`.
 
 | Event | Payload (required) | When |
 |---|---|---|
-| `payment.completed` | `user_id`, `amount_cents`, `currency`, `transaction_id`, `created_at` (+ optional `package` / `plan`) | Package purchase, initial plan bonus, plan renewal grant |
+| `payment.completed` | `user_id`, `amount_cents`, `currency`, `transaction_id`, `created_at` (+ optional `package` / `plan`, `invoice_id`, `billing_reason`, `attempt_count`, `period_start` / `period_end`, `invoice_url`, `simulated`) | Package purchase, a plan's first payment, every paid plan invoice (a plan without credits included) |
+| `payment.refunded` (credit and plan payments) | `user_id`, `amount_cents` (this refund), `refund_amount_minor`, `currency`, `created_at`, `refund_id`, `refund_kind`, `provider`, `simulated` | `charge.refunded` (once per provider refund), a dispute closed lost |
 | `payment.completed` / `payment.failed` / `payment.needs_review` / `payment.refunded` (reference payments, since 0.26.0), `payment.refund_failed` (since 0.26.1) | `payment_id`, `items`, … — see **Reference payments** | Provider-measured transitions of a reference payment |
 | `subscription.changed` | `user_id`, `plan`, `status` (+ `current_period_end`) | Subscription created / status updated / deleted |
 | `gdpr.section.erased` | `owner`, `subject_type`, `subject_key`, `correlation_id`, `receipt_id`, `counts` | Receipt for one erasure — same transaction as the erasure (see **Erasure**) |
@@ -693,7 +750,8 @@ Checkout grants are additionally reconciled against the catalog entry the sessio
 metadata names — mode, payment status, currency, amount (net of coupon) and buyer —
 before any credit is written (`STRICT_CHECKOUT_RECONCILIATION`). The refund handlers
 claim per **event** (scope `clawback`), because two partial refunds of one charge are
-two real clawbacks.
+two real clawbacks; their `payment.refunded` is claimed per cumulative refunded total
+of the charge (scope `refund_fact`).
 
 **Ordering is not promised** (0.11.0). `customer.subscription.*` can land before the
 checkout that creates the local row, and that payload is the only one carrying the

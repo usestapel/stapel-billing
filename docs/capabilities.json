@@ -342,7 +342,7 @@
       "name": "handle_charge_refunded",
       "kind": "gate_function",
       "path": "stapel_billing.services.handle_charge_refunded",
-      "intent": "Built-in handler for `charge.refunded`: claws the granted credits back out of that grant's lots, prorated and net of earlier clawbacks. Name it only to wrap or replace it."
+      "intent": "Built-in handler for `charge.refunded`: claws the granted credits back out of that grant's lots, prorated and net of earlier clawbacks, and emits payment.refunded once per provider refund. Name it only to wrap or replace it; a replacement drops the fact."
     },
     {
       "name": "handle_checkout_completed",
@@ -360,7 +360,7 @@
       "name": "handle_dispute_closed",
       "kind": "gate_function",
       "path": "stapel_billing.services.handle_dispute_closed",
-      "intent": "Built-in handler for `charge.dispute.closed`: a won dispute restores what its clawback took."
+      "intent": "Built-in handler for `charge.dispute.closed`: a won dispute restores what its clawback took; a lost one emits payment.refunded."
     },
     {
       "name": "handle_dispute_created",
@@ -372,7 +372,7 @@
       "name": "handle_invoice_paid",
       "kind": "gate_function",
       "path": "stapel_billing.services.handle_invoice_paid",
-      "intent": "The renewal grant on invoice.paid — the month-two-onward credits a subscriber would otherwise never receive; skips the initial invoice (already granted at checkout) and claims the invoice through claim_provider_object, so the several distinct events Stripe sends for one paid invoice credit it exactly once. Read it instead of writing a product-side renewal grant, and call it only under the same webhook claim protocol as its siblings."
+      "intent": "The renewal grant on invoice.paid — the month-two-onward credits a subscriber would otherwise never receive; skips the initial invoice (already granted at checkout) and claims the invoice through claim_provider_object, so the several distinct events Stripe sends for one paid invoice credit it exactly once, and emits payment.completed for every paid invoice, a plan without credits included. Read it instead of writing a product-side renewal grant, and call it only under the same webhook claim protocol as its siblings."
     },
     {
       "name": "handle_invoice_payment_failed",

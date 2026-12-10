@@ -1,5 +1,61 @@
 # Changelog
 
+## [Unreleased]
+
+Additive: new optional fields on `payment.completed`, a second shape of
+`payment.refunded`, no migration, no setting. Consumers that read only the
+existing fields are unaffected; see "For consumers" below.
+
+### Added — every paid plan invoice is a `payment.completed`
+
+- `payment.completed` for a plan payment carries the provider's
+  `billing_reason` (`subscription_create` for the checkout that opened the
+  plan, `subscription_cycle`, `subscription_update`, `manual`, ...),
+  `attempt_count` and `invoice_id`; the ledger row's metadata carries
+  `billing_reason` and `attempt_count`.
+- A paid invoice of a plan that bundles no credits wrote no row and emitted
+  nothing. It now writes a `SUBSCRIPTION_BONUS` row with `credits_delta` 0,
+  `amount_cents` and no lot, and emits `payment.completed` with its
+  `transaction_id`. The checkout that opens such a plan does the same; its
+  `subscription_create` invoice stays skipped, so the first payment is
+  announced once. Lots, the balance cache and `reconcile_wallet_balances`
+  are unchanged by the row; a zero-amount invoice records nothing.
+
+### Added — `payment.refunded` for credit and plan payments
+
+- `charge.refunded` emits `payment.refunded` once per provider refund (the
+  step in the charge's cumulative `amount_refunded`, claimed under
+  `ProviderGrant` scope `refund_fact`), inside the webhook transaction,
+  with or without a matching ledger row; a dispute closed lost emits it with
+  `refund_kind: "dispute"`. A refund that cannot be attributed to an
+  account, or of zero, is logged and not emitted.
+- Shape (no `payment_id`): required `user_id`, `amount_cents` (this
+  refund), `refund_amount_minor` (the same), `currency`, `created_at`,
+  `refund_id` (UUID stable per provider refund), `refund_kind`, `provider`,
+  `simulated`; optional `full`, `refunded_minor`, `payment_amount_cents`,
+  `transaction_id`, `package`, `plan`, `charge_id`, `payment_intent_id`,
+  `invoice_id`, `provider_refund_id`, `dispute_id`, `reason`.
+- `handle_charge_refunded` and `handle_dispute_closed` open their own
+  transaction, like the other emitting handlers.
+
+### For consumers
+
+- `payment.refunded` subscribers written for reference payments receive the
+  new shape too: skip a payload without `payment_id` (as the credit receipt
+  subscriber skips reference payments on `payment.completed`). The schema
+  still requires every reference field when `payment_id` is present.
+- In the reference shape `amount_cents` is the payment total; in the new
+  shape it is the refund. Count returned money with `refund_amount_minor`.
+- A host with a plan that bundles no credits now receives
+  `payment.completed` for its invoices, and the bundled receipt subscriber
+  sends `billing.payment_succeeded` for them.
+
+### Known, not changed
+
+- An invoice with `billing_reason: "subscription_update"` (a plan change
+  invoiced at once) grants the plan's whole monthly bundle again;
+  `tests/test_proration_invoice.py` pins today's behaviour.
+
 ## [0.26.2] — 2026-12-02
 
 Contract artifacts regenerated under stapel-core 0.100.0; floor raised.

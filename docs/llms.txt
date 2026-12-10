@@ -41,17 +41,17 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 - handle_charge_failed — stapel_billing.services.handle_charge_failed
   Built-in handler for `charge.failed`, the one-off-purchase half of the above. A bare charge names no subscription, so an unattributable failure is dropped rather than mailed at a guess.
 - handle_charge_refunded — stapel_billing.services.handle_charge_refunded
-  Built-in handler for `charge.refunded`: claws the granted credits back out of that grant's lots, prorated and net of earlier clawbacks. Name it only to wrap or replace it.
+  Built-in handler for `charge.refunded`: claws the granted credits back out of that grant's lots, prorated and net of earlier clawbacks, and emits payment.refunded once per provider refund. Name it only to wrap or replace it; a replacement drops the fact.
 - handle_checkout_completed — stapel_billing.services.handle_checkout_completed
   The exact reconciliation this module performs when checkout.session.completed fires: award the package's credits, or open/refresh the Subscription and grant the plan's first monthly bundle, each with its payment.completed / subscription.changed announcement. Read it before writing a parallel handler for the same event, and never call it outside StripeWebhookView's StripeWebhookEvent claim + row lock — at-least-once delivery double-grants otherwise.
 - handle_credit_note_created — stapel_billing.services.handle_credit_note_created
   Built-in handler for `credit_note.created`: an invoice credited back takes its bundle back too. Name it only to wrap or replace it.
 - handle_dispute_closed — stapel_billing.services.handle_dispute_closed
-  Built-in handler for `charge.dispute.closed`: a won dispute restores what its clawback took.
+  Built-in handler for `charge.dispute.closed`: a won dispute restores what its clawback took; a lost one emits payment.refunded.
 - handle_dispute_created — stapel_billing.services.handle_dispute_created
   Built-in handler for `charge.dispute.created`: claws back when the dispute OPENS, not when it resolves — a won dispute is restored by handle_dispute_closed.
 - handle_invoice_paid — stapel_billing.services.handle_invoice_paid
-  The renewal grant on invoice.paid — the month-two-onward credits a subscriber would otherwise never receive; skips the initial invoice (already granted at checkout) and claims the invoice through claim_provider_object, so the several distinct events Stripe sends for one paid invoice credit it exactly once. Read it instead of writing a product-side renewal grant, and call it only under the same webhook claim protocol as its siblings.
+  The renewal grant on invoice.paid — the month-two-onward credits a subscriber would otherwise never receive; skips the initial invoice (already granted at checkout) and claims the invoice through claim_provider_object, so the several distinct events Stripe sends for one paid invoice credit it exactly once, and emits payment.completed for every paid invoice, a plan without credits included. Read it instead of writing a product-side renewal grant, and call it only under the same webhook claim protocol as its siblings.
 - handle_invoice_payment_failed — stapel_billing.services.handle_invoice_payment_failed
   Built-in handler for `invoice.payment_failed` — unregistered before 0.14.0, so a declined renewal produced no fact and no letter. Grants and claws back nothing; emits `payment.failed` so the subscriber can be told.
 - handle_subscription_deleted — stapel_billing.services.handle_subscription_deleted
