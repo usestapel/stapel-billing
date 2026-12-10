@@ -228,6 +228,35 @@ class StripeProvider(PaymentProvider):
         # this whole reconciliation is about now lives inside them.
         return json.loads(json.dumps(sub, default=dict))
 
+    #: The first API version with the InvoicePayment list endpoint; sent with
+    #: the lookup so its answer has that shape whatever the account default.
+    INVOICE_PAYMENTS_API_VERSION = "2025-03-31.basil"
+
+    def fetch_invoice_payments(self, *, payment_intent: str) -> list[dict]:
+        """``GET /v1/invoice_payments`` filtered by one payment intent."""
+        stripe = self._configured_stripe()
+        if not stripe:
+            raise ProviderNotConfiguredError(
+                "Stripe is not configured, so a payment cannot be tied to "
+                "its invoice."
+            )
+        if not payment_intent:
+            return []
+        client = stripe.StripeClient(self.api_key)
+        if not hasattr(client, "raw_request"):
+            raise NotImplementedError(
+                "This stripe SDK cannot call /v1/invoice_payments; upgrade it."
+            )
+        response = client.raw_request(
+            "get",
+            "/v1/invoice_payments",
+            payment={"type": "payment_intent", "payment_intent": payment_intent},
+            limit=100,
+            stripe_version=self.INVOICE_PAYMENTS_API_VERSION,
+        )
+        listing = json.loads(response.body)
+        return [entry for entry in listing.get("data") or [] if isinstance(entry, dict)]
+
     # ── webhooks ───────────────────────────────────────────
 
     def verify_webhook(self, payload: bytes, signature: str) -> dict:

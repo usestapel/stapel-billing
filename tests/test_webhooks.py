@@ -653,6 +653,8 @@ class TestStripeHandlerRegistry:
             "invoice.paid",
             "invoice.payment_failed",
             "invoice.payment_succeeded",
+            # Which payment paid which invoice, for refund and dispute facts.
+            "invoice_payment.paid",
         ]
 
     def test_builtin_paths_all_resolve(self):

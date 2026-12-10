@@ -59,6 +59,9 @@ BUILTIN_STRIPE_HANDLERS: dict[str, str] = {
     "checkout.session.completed": "stapel_billing.services.handle_checkout_completed",
     "invoice.paid": "stapel_billing.services.handle_invoice_paid",
     "invoice.payment_succeeded": "stapel_billing.services.handle_invoice_paid",
+    # Which payment paid which invoice: the only link a later refund of a
+    # renewal can be traced back by on current provider API versions.
+    "invoice_payment.paid": "stapel_billing.services.handle_invoice_payment_paid",
     "customer.subscription.created": "stapel_billing.services.handle_subscription_updated",
     "customer.subscription.updated": "stapel_billing.services.handle_subscription_updated",
     "customer.subscription.deleted": "stapel_billing.services.handle_subscription_deleted",

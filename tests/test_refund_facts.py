@@ -16,7 +16,7 @@ from .money_events import (
     _dispute_event,
     _invoice_event,
     _package_purchase,
-    _paid_through,
+    _invoice_payment_event,
     _payloads,
     _post,
     _redeliver,
@@ -150,7 +150,7 @@ class TestDisputeFact:
         [payload] = _payloads(facts["payment.refunded"])
         assert payload["refund_kind"] == "dispute"
         assert payload["refund_amount_minor"] == 1000
-        assert payload["dispute_id"] == sid("dp", "lost")
+        assert payload["dispute_id"] == sid("du", "lost")
         assert "amount_cents" not in payload
         assert payload["payment_amount_cents"] == 1000
         assert payload["transaction_id"] == str(purchase.id)
@@ -240,8 +240,10 @@ def test_refund_events_for_one_charge_racing_announce_each_step_once(user, facts
         _package_purchase(user, seed="race")
     else:
         sub = _subscription(user, plan=HOST_PLAN, seed="race")
-        services.handle_invoice_paid(_invoice_event(
-            sub, seed="race", amount_paid=1000, **_paid_through(sid("pi", "race"))
+        services.handle_invoice_paid(_invoice_event(sub, seed="race", amount_paid=1000))
+        services.handle_invoice_payment_paid(_invoice_payment_event(
+            invoice_id=sid("in", "race"), payment_intent=sid("pi", "race"),
+            amount_paid=1000, seed="race",
         ))
     events = [
         _refund_event(seed="race", refunded=refunded, event_seed=f"race-{refunded}-{copy}")

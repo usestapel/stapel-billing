@@ -2073,37 +2073,93 @@ def _invoice_reason(obj: dict) -> dict:
     return out
 
 
-#: Ledger metadata keys naming the charge and payment intent that paid a
-#: plan invoice. Read ONLY to tie a refund or dispute FACT to its payment
+#: Ledger metadata key mapping each payment that paid a plan invoice — a
+#: payment intent id, or a charge id when the payment has no intent — to
+#: the amount it paid, in minor units. A provider invoice can be paid in
+#: several partial payments, so this is a map that only grows, never one id.
+#: Read ONLY to tie a refund or dispute FACT to its payment
 #: (:func:`_payment_transactions`); the clawback matches
 #: ``stripe_invoice_id`` / ``stripe_payment_intent`` / ``stripe_charge_id``
-#: (:func:`_provider_ref_condition`) and never these, so recording them does
-#: not change which renewals a refund claws credits back from.
-PAID_BY_CHARGE = "paid_by_charge"
-PAID_BY_PAYMENT_INTENT = "paid_by_payment_intent"
+#: (:func:`_provider_ref_condition`) and never this key, so recording it does
+#: not change which payments a refund claws credits back from.
+PAID_BY = "paid_by"
 
 
-def _invoice_paid_by(obj: dict) -> dict:
-    """The charge and payment intent an invoice was paid with, the known ones.
+def _invoice_payment_ref(obj: dict) -> Optional[tuple[str, str, int]]:
+    """``(invoice_id, payment_id, amount_paid)`` of a paid InvoicePayment.
 
-    Older provider API versions put them on the invoice (``charge``,
-    ``payment_intent``); from 2025-03-31 they live in ``payments.data[]
-    .payment``. Both shapes are read; the first paid entry wins.
+    ``payment_id`` is the payment intent, or the charge for a payment that
+    has none. ``None`` for anything not paid or not naming both ends.
     """
-    charge = _provider_id(obj.get("charge"))
-    intent = _provider_id(obj.get("payment_intent"))
-    for entry in ((obj.get("payments") or {}).get("data") or []):
-        if not isinstance(entry, dict) or entry.get("status", "paid") != "paid":
-            continue
-        payment = entry.get("payment") or {}
-        charge = charge or _provider_id(payment.get("charge"))
-        intent = intent or _provider_id(payment.get("payment_intent"))
+    if not isinstance(obj, dict) or obj.get("status") != "paid":
+        return None
+    payment = obj.get("payment") or {}
+    payment_id = _provider_id(payment.get("payment_intent")) or _provider_id(
+        payment.get("charge")
+    )
+    invoice_id = _provider_id(obj.get("invoice"))
+    if not payment_id or not invoice_id:
+        return None
+    amount = obj.get("amount_paid")
+    return invoice_id, payment_id, amount if isinstance(amount, int) else 0
+
+
+def _stamp_paid_by(invoice_id: str, paid_by: dict) -> int:
+    """Merge ``paid_by`` into every payment row of ``invoice_id``.
+
+    Runs inside the caller's transaction; each row is re-read under lock so
+    two partial payments landing at once both survive. Returns how many
+    rows were found.
+    """
+    rows = Transaction.objects.select_for_update().filter(
+        metadata__stripe_invoice_id=invoice_id,
+        credits_delta__gte=0,
+        type__in=(TransactionType.CREDIT_PURCHASE, TransactionType.SUBSCRIPTION_BONUS),
+    )
+    found = 0
+    for row in rows.order_by("created_at", "id"):
+        found += 1
+        current = dict((row.metadata or {}).get(PAID_BY) or {})
+        merged = {**current, **paid_by}
+        if merged != current:
+            row.metadata = {**(row.metadata or {}), PAID_BY: merged}
+            row.save(update_fields=["metadata"])
+    return found
+
+
+def _recorded_invoice_payments(invoice_id: Optional[str]) -> dict:
+    """``paid_by`` for ``invoice_id`` from ``invoice_payment.paid`` events
+    already received — they may arrive before the invoice's own event."""
+    if not invoice_id:
+        return {}
     out = {}
-    if charge:
-        out[PAID_BY_CHARGE] = charge
-    if intent:
-        out[PAID_BY_PAYMENT_INTENT] = intent
+    for payload in StripeWebhookEvent.objects.filter(
+        event_type="invoice_payment.paid",
+        payload__data__object__invoice=invoice_id,
+    ).values_list("payload", flat=True):
+        ref = _invoice_payment_ref(((payload or {}).get("data") or {}).get("object"))
+        if ref is not None:
+            out[ref[1]] = ref[2]
     return out
+
+
+@transaction.atomic
+def handle_invoice_payment_paid(event: dict) -> None:
+    """``invoice_payment.paid`` → record which payment paid which invoice.
+
+    The invoice's own events do not say which payment intent or charge paid
+    it on provider API versions from 2025-03-31, and a charge no longer
+    names its invoice; this event is the one link between them. It changes
+    no balance and emits nothing: it only lets a later refund or dispute of
+    that payment be attributed (:data:`PAID_BY`). When the invoice's row
+    does not exist yet, the row picks the link up from this stored event
+    when it is written (:func:`_recorded_invoice_payments`).
+    """
+    ref = _invoice_payment_ref(((event.get("data") or {}).get("object")))
+    if ref is None:
+        return
+    invoice_id, payment_id, amount = ref
+    _stamp_paid_by(invoice_id, {payment_id: amount})
 
 
 def _invoice_document_url(obj: dict) -> str:
@@ -2611,6 +2667,11 @@ def handle_checkout_completed(event: dict) -> None:
         charged = obj.get("amount_total")
         if not isinstance(charged, int) or isinstance(charged, bool):
             charged = plan_entry.price_cents
+        first_invoice = _provider_id(obj.get("invoice"))
+        paid_by = _recorded_invoice_payments(first_invoice)
+        session_intent = _provider_id(obj.get("payment_intent"))
+        if session_intent:
+            paid_by[session_intent] = charged
         txn = None
         if not monthly:
             txn = _record_payment_without_credits(
@@ -2620,9 +2681,10 @@ def handle_checkout_completed(event: dict) -> None:
                 metadata={
                     "plan": plan_slug,
                     "stripe_subscription_id": sub.stripe_subscription_id,
-                    "stripe_invoice_id": obj.get("invoice"),
+                    "stripe_invoice_id": first_invoice,
                     "stripe_session_id": obj.get("id"),
                     "billing_reason": _CHECKOUT_BILLING_REASON,
+                    **({PAID_BY: paid_by} if paid_by else {}),
                 },
             )
         else:
@@ -2645,9 +2707,10 @@ def handle_checkout_completed(event: dict) -> None:
                     # `invoice.paid` skips subscription_create, so without
                     # this the opening bundle is the one grant a refund of
                     # the first month could not find.
-                    "stripe_invoice_id": obj.get("invoice"),
+                    "stripe_invoice_id": first_invoice,
                     "stripe_session_id": obj.get("id"),
                     "billing_reason": _CHECKOUT_BILLING_REASON,
+                    **({PAID_BY: paid_by} if paid_by else {}),
                 },
             )
         if txn is not None:
@@ -2844,8 +2907,10 @@ def handle_invoice_paid(event: dict) -> None:
         "stripe_subscription_id": subscription_id,
         "stripe_invoice_id": invoice_id,
         **reason,
-        **_invoice_paid_by(obj),
     }
+    paid_by = _recorded_invoice_payments(invoice_id)
+    if paid_by:
+        metadata[PAID_BY] = paid_by
     if monthly:
         txn = credit(
             user=sub.user,
@@ -3036,6 +3101,13 @@ def apply_stored_event(log, event: Optional[dict] = None) -> str:
     """
     from .webhooks import get_stripe_handler
 
+    # A handler may carry a `prepare` step that talks to the provider: it
+    # runs first, outside this function's transaction, and may raise to
+    # have the event redelivered. It must be safe to repeat.
+    handler = get_stripe_handler(log.event_type)
+    prepare = getattr(handler, "prepare", None)
+    if prepare is not None and log.processed_at is None:
+        prepare(log.payload if event is None else event)
     with transaction.atomic():
         locked = StripeWebhookEvent.objects.select_for_update().get(pk=log.pk)
         if locked.processed_at is not None:
@@ -3638,19 +3710,15 @@ def _payment_transactions(obj: dict) -> list[Transaction]:
     (``credits_delta = 0``) is still the payment being returned, and the
     refund's fact names it, while the clawback has nothing to take from it;
     and a renewal is also found by the charge or payment intent that paid it
-    (:data:`PAID_BY_CHARGE`, :data:`PAID_BY_PAYMENT_INTENT`), which the
-    clawback does not read.
+    (:data:`PAID_BY`), which the clawback does not read.
     """
     condition = _provider_ref_condition(obj)
     charge = _provider_id(obj.get("charge"))
     if charge is None and obj.get("object") == "charge":
         charge = _provider_id(obj.get("id"))
-    for field, value in (
-        (PAID_BY_CHARGE, charge),
-        (PAID_BY_PAYMENT_INTENT, _provider_id(obj.get("payment_intent"))),
-    ):
+    for value in (charge, _provider_id(obj.get("payment_intent"))):
         if value:
-            extra = Q(**{f"metadata__{field}": value})
+            extra = Q(**{f"metadata__{PAID_BY}__has_key": value})
             condition = extra if condition is None else condition | extra
     if condition is None:
         return []
@@ -3894,38 +3962,84 @@ def handle_charge_refunded(event: dict) -> None:
     _announce_charge_refund(event)
 
 
+def _attribute_through_provider(obj: dict) -> None:
+    """Ask the provider which invoice a refunded or disputed payment paid.
+
+    For a payment no ledger row is tied to by any id — a renewal written
+    before :data:`PAID_BY` existed, or one whose ``invoice_payment.paid``
+    never arrived or was not subscribed to. The provider's answer is
+    stamped onto that invoice's rows like the event would have been
+    (:func:`_stamp_paid_by`), so the handler then finds them the ordinary
+    way. A failed lookup raises: the webhook is answered with an error and
+    redelivered rather than dropped. A provider that cannot be asked is
+    logged and the event goes on unattributed.
+    """
+    if _payment_transactions(obj):
+        return
+    intent = _provider_id(obj.get("payment_intent"))
+    if not intent:
+        return
+    try:
+        payments = get_provider().fetch_invoice_payments(payment_intent=intent)
+    except NotImplementedError as exc:
+        logger.warning("cannot tie payment %s to an invoice: %s", intent, exc)
+        return
+    with transaction.atomic():
+        for entry in payments:
+            ref = _invoice_payment_ref(entry)
+            if ref is not None and ref[1] == intent:
+                _stamp_paid_by(ref[0], {ref[1]: ref[2]})
+
+
+def _prepare_charge_refunded(event: dict) -> None:
+    obj = (event.get("data") or {}).get("object") or {}
+    refunded = obj.get("amount_refunded")
+    if isinstance(refunded, int) and not isinstance(refunded, bool) and refunded > 0:
+        _attribute_through_provider(obj)
+
+
+#: Run by :func:`apply_stored_event` BEFORE the handler's transaction: the
+#: provider call it may make must not hold the event lock or a DB
+#: transaction open while it waits on the network.
+handle_charge_refunded.prepare = _prepare_charge_refunded
+
+
 #: Namespace of the ``refund_id`` a credit payment's refund fact carries: a
 #: UUID derived from the provider object, so every delivery of one refund
 #: computes the same id and a consumer can deduplicate on it.
 _REFUND_ID_NAMESPACE = UUID("5f649f71-dfb6-4b7e-ac16-1226124a4b14")
 
 
-def _refund_payer(obj: dict, rows: list[Transaction]):
+def _refund_payer(rows: list[Transaction]):
     """``(user, plan)`` a refund belongs to, or ``(None, None)``.
 
-    Only money this library took: the payment's own ledger row (it names
-    the wallet that paid), else a subscription this deployment knows that
-    the charge itself names (directly, or through an expanded invoice). A
-    customer match alone is not enough — the same provider account may sell
-    other things, and their refunds are not this library's facts.
+    Only money this library took: the payment's own ledger row names the
+    wallet that paid. A customer or subscription match alone is not enough
+    — the same provider account may sell other things, and their refunds
+    are not this library's facts.
     """
     for row in rows:
-        owner = row.wallet.user if row.wallet.user_id else None
-        if owner is not None:
-            return owner, (row.metadata or {}).get("plan")
-    subscription_id = _provider_id(obj.get("subscription"))
-    invoice = obj.get("invoice")
-    if subscription_id is None and isinstance(invoice, dict):
-        subscription_id = _invoice_subscription_id(invoice)
-    if subscription_id:
-        sub = (
-            Subscription.objects.filter(stripe_subscription_id=subscription_id)
-            .select_related("user")
-            .first()
-        )
-        if sub is not None:
-            return sub.user, sub.plan
+        if row.wallet.user_id:
+            return row.wallet.user, (row.metadata or {}).get("plan")
     return None, None
+
+
+def _lock_payer_wallet(rows: list[Transaction]) -> None:
+    """Lock the wallet the refunded payment went into.
+
+    The module's one lock order: the wallet row first, then anything under
+    it; the clawback beside a refund fact takes the same wallet. The wallet
+    exists because the payment's row does, so nothing is created here.
+    """
+    Wallet.objects.select_for_update().filter(pk=rows[0].wallet_id).first()
+
+
+def _row_invoice_id(rows: list[Transaction]) -> Optional[str]:
+    for row in rows:
+        invoice_id = (row.metadata or {}).get("stripe_invoice_id")
+        if invoice_id:
+            return invoice_id
+    return None
 
 
 def _refund_watermark(charge_id: str) -> int:
@@ -4013,7 +4127,7 @@ def _announce_charge_refund(event: dict) -> None:
     current API versions lists none of them, so the unit announced is the
     step in that total: each delivery claims ``<charge>:<cumulative>`` and
     announces the difference from the highest total already announced, under
-    the payer's wallet lock. A redelivery finds its claim and stays silent;
+    the paying wallet's lock. A redelivery finds its claim and stays silent;
     two partial refunds are two facts for their own amounts; a refund whose
     event arrives after a later one is already inside the later fact, so the
     money is never counted twice. Announced whether or not a ledger row or a
@@ -4035,7 +4149,7 @@ def _announce_charge_refund(event: dict) -> None:
         )
         return
     rows = _payment_transactions(obj)
-    user, plan = _refund_payer(obj, rows)
+    user, plan = _refund_payer(rows)
     if user is None:
         logger.warning(
             "charge.refunded for %s (event %s): cannot attribute the refund to "
@@ -4043,9 +4157,7 @@ def _announce_charge_refund(event: dict) -> None:
             charge_id, event.get("id"),
         )
         return
-    # Serialise the facts of one payer's charges on the user row: locking the
-    # wallet would create one for a payer who never had credits.
-    _get_user_model().objects.select_for_update().filter(pk=user.pk).first()
+    _lock_payer_wallet(rows)
     amount = refunded - _refund_watermark(charge_id)
     if amount <= 0:
         logger.info(
@@ -4074,7 +4186,7 @@ def _announce_charge_refund(event: dict) -> None:
         payment_amount_cents=total if isinstance(total, int) else None,
         charge_id=charge_id,
         payment_intent_id=_provider_id(obj.get("payment_intent")),
-        invoice_id=_provider_id(obj.get("invoice")),
+        invoice_id=_provider_id(obj.get("invoice")) or _row_invoice_id(rows),
         provider_refund_id=listed.get("id"),
         reason=listed.get("reason"),
     )
@@ -4095,7 +4207,7 @@ def _announce_dispute_lost(event: dict) -> None:
         logger.info("lost dispute %s carries no usable amount — nothing announced", dispute_id)
         return
     rows = _payment_transactions(obj)
-    user, plan = _refund_payer(obj, rows)
+    user, plan = _refund_payer(rows)
     if user is None:
         logger.warning(
             "lost dispute %s (event %s): cannot attribute it to a local "
@@ -4121,8 +4233,15 @@ def _announce_dispute_lost(event: dict) -> None:
         dispute_id=dispute_id,
         charge_id=_provider_id(obj.get("charge")),
         payment_intent_id=_provider_id(obj.get("payment_intent")),
+        invoice_id=_row_invoice_id(rows),
         reason=obj.get("reason"),
     )
+
+
+def _prepare_dispute_closed(event: dict) -> None:
+    obj = (event.get("data") or {}).get("object") or {}
+    if obj.get("status") == "lost":
+        _attribute_through_provider(obj)
 
 
 def handle_dispute_created(event: dict) -> None:
@@ -4179,6 +4298,9 @@ def handle_dispute_closed(event: dict) -> None:
         return
     for row in rows:
         _reverse_clawback(row, event_id=event_id)
+
+
+handle_dispute_closed.prepare = _prepare_dispute_closed
 
 
 @transaction.atomic

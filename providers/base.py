@@ -230,6 +230,24 @@ class PaymentProvider(ABC):
             "subscriptions on this provider cannot be reconciled."
         )
 
+    def fetch_invoice_payments(self, *, payment_intent: str) -> list[dict]:
+        """The provider's invoice payments made by one payment intent.
+
+        Each entry is the provider's own InvoicePayment object as a plain
+        dict (``invoice``, ``status``, ``amount_paid``, ``payment``). Used to
+        tie a refund or dispute to the invoice it paid when no ledger row
+        recorded that link. Must raise on a failed remote call, so the
+        webhook that asked is answered with an error and redelivered; an
+        empty list means the provider knows of no such invoice payment.
+
+        Not abstract: a provider without invoices has nothing to return.
+        Raise :class:`NotImplementedError` when the question cannot be
+        asked at all.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot list invoice payments."
+        )
+
     @abstractmethod
     def verify_webhook(self, payload: bytes, signature: str) -> dict:
         """Parse + verify an incoming webhook. Returns the event dict.

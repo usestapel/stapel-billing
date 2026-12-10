@@ -100,6 +100,10 @@ class MockProvider(PaymentProvider):
     name = "mock"
     reference_payments = True
 
+    def fetch_invoice_payments(self, *, payment_intent: str) -> list[dict]:
+        """Simulated payments carry their own ids on the ledger; no invoices."""
+        return []
+
     def _require_prototype(self):
         if not mock_allowed():
             raise ProviderNotConfiguredError(
