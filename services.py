@@ -3985,6 +3985,15 @@ def handle_charge_refunded(event: dict) -> None:
     _announce_charge_refund(event)
 
 
+def _inside_a_transaction() -> bool:
+    """True inside any atomic block but a test case's own wrapper."""
+    from django.db import connection
+
+    return any(
+        not getattr(block, "_from_testcase", False) for block in connection.atomic_blocks
+    )
+
+
 def _attribute_through_provider(obj: dict) -> None:
     """Ask the provider which invoice a refunded or disputed payment paid.
 
@@ -4001,6 +4010,13 @@ def _attribute_through_provider(obj: dict) -> None:
         return
     intent = _provider_id(obj.get("payment_intent"))
     if not intent:
+        return
+    if _inside_a_transaction():
+        logger.warning(
+            "cannot tie payment %s to an invoice: the webhook runs inside a "
+            "transaction (ATOMIC_REQUESTS?), and the provider is never called "
+            "from one", intent,
+        )
         return
     try:
         payments = get_provider().fetch_invoice_payments(payment_intent=intent)

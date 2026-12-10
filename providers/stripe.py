@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Optional, Tuple
 from urllib.parse import urlencode
 
@@ -238,35 +239,86 @@ class StripeProvider(PaymentProvider):
     #: The first API version with the InvoicePayment list endpoint; sent with
     #: the lookup so its answer has that shape whatever the account default.
     INVOICE_PAYMENTS_API_VERSION = "2025-03-31.basil"
-    #: The lookup runs while a webhook delivery waits for its answer. The
-    #: provider publishes no number for its webhook timeout, only "quickly",
-    #: so one try plus one retry is kept near ten seconds in all.
-    INVOICE_PAYMENTS_TIMEOUT_SECONDS = 4
-    INVOICE_PAYMENTS_RETRIES = 1
-    #: Pages of 100 followed through ``has_more``; one payment intent pays a
-    #: handful of invoices, so more than this is not a real answer.
+    #: The whole lookup, every page included, runs while a webhook delivery
+    #: waits. The provider publishes no webhook timeout, only "quickly", so
+    #: the lookup gets one deadline; running out of it is a transient failure
+    #: and the provider redelivers the event.
+    INVOICE_PAYMENTS_DEADLINE_SECONDS = 8.0
+    INVOICE_PAYMENTS_CONNECT_TIMEOUT_SECONDS = 2.0
     INVOICE_PAYMENTS_MAX_PAGES = 5
+    _lookup_session_cache = None
 
-    def _lookup_http_client(self, stripe):
-        """The host's own SDK client when it set one, else a short-timeout one
-        through the host's proxy and certificate settings."""
-        if stripe.default_http_client is not None:
-            return stripe.default_http_client
-        return stripe.RequestsClient(
-            timeout=self.INVOICE_PAYMENTS_TIMEOUT_SECONDS,
-            proxy=stripe.proxy,
-            verify_ssl_certs=stripe.verify_ssl_certs,
-        )
+    @classmethod
+    def _lookup_session(cls):
+        """The lookup's own HTTP session, built once.
+
+        Not the SDK's ``stripe.default_http_client``: the SDK fills that on its
+        first call with an 80-second timeout and its own retries and
+        ``Retry-After`` sleeps, none of which fit a waiting webhook.
+        """
+        if cls._lookup_session_cache is None:
+            import requests
+
+            cls._lookup_session_cache = requests.Session()
+        return cls._lookup_session_cache
+
+    @staticmethod
+    def _lookup_transport(stripe) -> dict:
+        proxy = stripe.proxy
+        if isinstance(proxy, str):
+            proxy = {"http": proxy, "https": proxy}
+        verify = stripe.ca_bundle_path if stripe.verify_ssl_certs else False
+        return {"proxies": proxy or None, "verify": verify}
+
+    def _lookup_get(self, stripe, url: str, remaining: float):
+        """One GET within ``remaining`` seconds: ``(status, body)``.
+
+        ``STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`` opts into the SDK's client (the
+        host's proxy session, say); its own timeout then applies, not
+        ``remaining``.
+        """
+        from ..conf import billing_settings
+
+        if billing_settings.STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT and stripe.default_http_client:
+            try:
+                body, status, _ = stripe.default_http_client.request(
+                    "get",
+                    url,
+                    {
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Stripe-Version": self.INVOICE_PAYMENTS_API_VERSION,
+                    },
+                )
+            except stripe.APIConnectionError:
+                raise ProviderUnavailable("invoice payments lookup: no connection") from None
+            return status, body
+        import requests
+
+        try:
+            response = self._lookup_session().get(
+                url,
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Stripe-Version": self.INVOICE_PAYMENTS_API_VERSION,
+                },
+                timeout=(min(self.INVOICE_PAYMENTS_CONNECT_TIMEOUT_SECONDS, remaining), remaining),
+                allow_redirects=False,
+                **self._lookup_transport(stripe),
+            )
+        except requests.RequestException as exc:
+            raise ProviderUnavailable(
+                f"invoice payments lookup: {type(exc).__name__}"
+            ) from None
+        return response.status_code, response.content
 
     def fetch_invoice_payments(self, *, payment_intent: str) -> list[dict]:
         """``GET /v1/invoice_payments`` filtered by one payment intent.
 
-        Made through the SDK's HTTP client (``HTTPClient.request_with_retries``,
-        present in every SDK version this package allows) against
-        ``stripe.api_base``, because ``StripeClient.raw_request`` exists only
-        from stripe-python 11.0.0. A 4xx other than 409/429 raises
-        :class:`ProviderRejected` (the question cannot be answered); a
-        connection error, 409, 429 or 5xx raises :class:`ProviderUnavailable`.
+        Raises :class:`ProviderUnavailable` (redeliver) on a connection error,
+        a 3xx, 401, 409, 429, a 5xx, an answer that is not a JSON object, or
+        when :data:`INVOICE_PAYMENTS_DEADLINE_SECONDS` runs out; it never
+        sleeps on ``Retry-After``. Raises :class:`ProviderRejected` on any
+        other 4xx: the question cannot be answered with this key.
         """
         stripe = self._configured_stripe()
         if not stripe:
@@ -276,39 +328,40 @@ class StripeProvider(PaymentProvider):
             )
         if not payment_intent:
             return []
-        client = self._lookup_http_client(stripe)
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Stripe-Version": self.INVOICE_PAYMENTS_API_VERSION,
-        }
         query = [
             ("payment[type]", "payment_intent"),
             ("payment[payment_intent]", payment_intent),
             ("limit", "100"),
         ]
+        started = time.monotonic()
         found: list[dict] = []
         after = None
         for _page in range(self.INVOICE_PAYMENTS_MAX_PAGES):
+            # A tenth of a second is kept back for everything around the call.
+            remaining = self.INVOICE_PAYMENTS_DEADLINE_SECONDS - (time.monotonic() - started) - 0.1
+            if remaining <= 0.1:
+                raise ProviderUnavailable("invoice payments lookup: out of time")
             params = query + ([("starting_after", after)] if after else [])
             url = f"{stripe.api_base}/v1/invoice_payments?{urlencode(params)}"
-            try:
-                body, status, _headers = client.request_with_retries(
-                    "get", url, headers, max_network_retries=self.INVOICE_PAYMENTS_RETRIES
-                )
-            except stripe.APIConnectionError as exc:
-                raise ProviderUnavailable(
-                    "invoice payments lookup: no connection to the provider"
-                ) from exc
-            if status in (409, 429) or status >= 500:
+            status, body = self._lookup_get(stripe, url, remaining)
+            transient = (
+                not 200 <= status < 300 and not 400 <= status < 500
+            ) or status in (401, 409, 429)
+            if transient:
                 raise ProviderUnavailable(f"invoice payments lookup: HTTP {status}")
             if status >= 400:
                 raise ProviderRejected(str(status), f"invoice payments lookup: HTTP {status}")
-            listing = json.loads(body)
+            try:
+                listing = json.loads(body)
+            except ValueError:
+                listing = None
+            if not isinstance(listing, dict):
+                raise ProviderUnavailable("invoice payments lookup: answer is not a JSON object")
             page = [entry for entry in listing.get("data") or [] if isinstance(entry, dict)]
             found.extend(page)
-            if not listing.get("has_more") or not page:
+            after = page[-1].get("id") if page else None
+            if not listing.get("has_more") or not isinstance(after, str) or not after:
                 return found
-            after = page[-1].get("id")
         logger.warning(
             "invoice payments of %s: more than %s pages, the rest not read",
             payment_intent, self.INVOICE_PAYMENTS_MAX_PAGES,

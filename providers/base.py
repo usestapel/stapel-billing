@@ -62,7 +62,8 @@ class ReferencePaymentsUnsupported(NotImplementedError):
 
 
 class ProviderUnavailable(RuntimeError):
-    """The provider did not answer usefully: transport, 5xx, 429, credentials.
+    """The provider did not answer usefully: transport, timeout, 3xx, 401,
+    409, 429, 5xx, or an answer that is not what the endpoint returns.
 
     An infrastructure fact. It is never recorded as a payment status — the
     payment stays where it was and the caller (or the polling job) asks
@@ -238,7 +239,8 @@ class PaymentProvider(ABC):
         tie a refund or dispute to the invoice it paid when no ledger row
         recorded that link. An empty list means the provider knows of no
         such invoice payment. Raise :class:`ProviderUnavailable` on a failure
-        worth retrying (connection, rate limit, 5xx): the webhook that asked
+        worth retrying (connection, timeout, 401, rate limit, 5xx, an
+        unreadable answer): the webhook that asked
         is answered with an error and redelivered. Raise
         :class:`ProviderRejected` when the provider refuses the question
         itself (a permanent 4xx, such as a key without access): the event

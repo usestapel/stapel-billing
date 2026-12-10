@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import threading
+import time
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
@@ -340,34 +341,39 @@ class TestTheClawbackIsUnchanged:
 
 
 class _Wire:
-    """The SDK's lowest seam: an ``HTTPClient`` whose ``request`` answers
-    from a script and records what was sent."""
+    """The lowest seam both the SDK and the lookup reach: ``requests.Session.request``.
 
-    def __init__(self, stripe, answers):
-        recorder = self
+    Answers from a script and records each request's URL, headers and
+    timeout. An answer is ``(status, body)``, ``(status, body, headers,
+    delay)``, or an exception to raise; a delay past the read timeout times
+    out, as requests does.
+    """
+
+    def __init__(self, answers):
         self.sent = []
-        self.built = []
         self.answers = list(answers)
 
-        class Recorder(stripe.HTTPClient):
-            name = "recorder"
+    def request(self, session, method, url, **kwargs):
+        import requests
 
-            def __init__(self, *args, **kwargs):
-                recorder.built.append(kwargs)
-                super().__init__(**{k: kwargs[k] for k in ("verify_ssl_certs", "proxy") if k in kwargs})
-
-            def request(self, method, url, headers, post_data=None, **_):
-                recorder.sent.append((method, url, dict(headers)))
-                answer = recorder.answers.pop(0)
-                if isinstance(answer, Exception):
-                    raise answer
-                status, body = answer
-                return json.dumps(body), status, {}
-
-            def close(self):
-                return None
-
-        self.client_class = Recorder
+        self.sent.append({"method": method.lower(), "url": url, **kwargs})
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        status, body, headers, delay = (tuple(answer) + ({}, 0))[:4]
+        timeout = kwargs.get("timeout")
+        read = timeout[1] if isinstance(timeout, tuple) else timeout
+        if delay and read is not None and delay > read:
+            time.sleep(read)
+            raise requests.ReadTimeout("read timed out")
+        if delay:
+            time.sleep(delay)
+        response = requests.Response()
+        response.status_code = status
+        response._content = body if isinstance(body, bytes) else json.dumps(body).encode()
+        response.headers.update(headers)
+        response.url = url
+        return response
 
 
 def _listing(*entries, has_more=False):
@@ -384,16 +390,22 @@ def _entry(seed):
 @pytest.fixture
 def stripe_wire(monkeypatch):
     stripe = pytest.importorskip("stripe")
+    requests = pytest.importorskip("requests")
     from stapel_billing.providers.stripe import StripeProvider
 
     monkeypatch.setattr(StripeProvider, "api_key", property(lambda self: "sk_test_lookup"))
+    monkeypatch.setattr(StripeProvider, "_lookup_session_cache", None)
+    monkeypatch.setattr(stripe, "api_key", "sk_test_lookup")
     monkeypatch.setattr(stripe, "default_http_client", None)
     monkeypatch.setattr(stripe, "api_base", "https://stripe-gateway.example")
     monkeypatch.setattr(stripe, "proxy", "http://proxy.example:3128")
 
     def wire(*answers):
-        installed = _Wire(stripe, answers)
-        monkeypatch.setattr(stripe, "RequestsClient", installed.client_class)
+        installed = _Wire(answers)
+        monkeypatch.setattr(
+            requests.Session, "request",
+            lambda session, method, url, **kw: installed.request(session, method, url, **kw),
+        )
         return installed
 
     wire.stripe = stripe
@@ -401,19 +413,22 @@ def stripe_wire(monkeypatch):
     return wire
 
 
+def _lookup(stripe_wire):
+    return stripe_wire.provider.fetch_invoice_payments(payment_intent=sid("pi", "sdk"))
+
+
 class TestStripeInvoicePaymentLookup:
     """Runs against whatever stripe SDK is installed: it fails, rather than
     skips, when that SDK cannot make the lookup."""
 
-    def test_the_request_and_its_client(self, stripe_wire):
+    def test_the_request(self, stripe_wire):
         wire = stripe_wire((200, _listing(_entry("sdk"))))
 
-        listed = stripe_wire.provider.fetch_invoice_payments(payment_intent=sid("pi", "sdk"))
+        assert _lookup(stripe_wire) == [_entry("sdk")]
 
-        assert listed == [_entry("sdk")]
-        [(method, url, headers)] = wire.sent
-        assert method == "get"
-        parts = urlsplit(url)
+        [sent] = wire.sent
+        assert sent["method"] == "get"
+        parts = urlsplit(sent["url"])
         assert (parts.scheme, parts.netloc, parts.path) == (
             "https", "stripe-gateway.example", "/v1/invoice_payments"
         )
@@ -422,11 +437,48 @@ class TestStripeInvoicePaymentLookup:
             ("payment[payment_intent]", sid("pi", "sdk")),
             ("limit", "100"),
         ]
-        assert headers["Stripe-Version"] == "2025-03-31.basil"
-        assert headers["Authorization"] == "Bearer sk_test_lookup"
-        [built] = wire.built
-        assert built["timeout"] == 4
-        assert built["proxy"] == "http://proxy.example:3128"
+        assert sent["headers"]["Stripe-Version"] == "2025-03-31.basil"
+        assert sent["headers"]["Authorization"] == "Bearer sk_test_lookup"
+        assert sent["proxies"] == {
+            "http": "http://proxy.example:3128", "https": "http://proxy.example:3128"
+        }
+        assert sent["allow_redirects"] is False
+
+    def test_the_short_timeout_holds_after_the_sdk_built_its_own_client(self, stripe_wire):
+        wire = stripe_wire(
+            (200, {"id": sid("cus", "sdk"), "object": "customer"}),
+            (200, _listing()),
+        )
+        stripe_wire.stripe.Customer.retrieve(sid("cus", "sdk"))
+        assert stripe_wire.stripe.default_http_client is not None
+        assert wire.sent[0]["timeout"] == 80
+
+        _lookup(stripe_wire)
+
+        connect, read = wire.sent[1]["timeout"]
+        assert connect <= 2.0
+        assert read <= stripe_wire.provider.INVOICE_PAYMENTS_DEADLINE_SECONDS
+
+    def test_the_sdk_client_only_by_opt_in(self, stripe_wire, settings):
+        settings.STAPEL_BILLING = {
+            **getattr(settings, "STAPEL_BILLING", {}),
+            "STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT": True,
+        }
+        from stapel_billing.conf import billing_settings
+
+        billing_settings.reload()
+        try:
+            wire = stripe_wire((200, _listing()))
+            stripe_wire.stripe.default_http_client = stripe_wire.stripe.RequestsClient(timeout=30)
+
+            assert _lookup(stripe_wire) == []
+            assert wire.sent[0]["timeout"] == 30
+        finally:
+            settings.STAPEL_BILLING = {
+                k: v for k, v in settings.STAPEL_BILLING.items()
+                if k != "STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT"
+            }
+            billing_settings.reload()
 
     def test_pages_are_followed(self, stripe_wire):
         wire = stripe_wire(
@@ -434,52 +486,100 @@ class TestStripeInvoicePaymentLookup:
             (200, _listing(_entry("p2"))),
         )
 
-        listed = stripe_wire.provider.fetch_invoice_payments(payment_intent=sid("pi", "sdk"))
+        assert [e["invoice"] for e in _lookup(stripe_wire)] == [sid("in", "p1"), sid("in", "p2")]
+        assert dict(parse_qsl(urlsplit(wire.sent[1]["url"]).query))["starting_after"] == (
+            _entry("p1")["id"]
+        )
 
-        assert [e["invoice"] for e in listed] == [sid("in", "p1"), sid("in", "p2")]
-        second = dict(parse_qsl(urlsplit(wire.sent[1][1]).query))
-        assert second["starting_after"] == _entry("p1")["id"]
+    def test_has_more_without_an_id_stops(self, stripe_wire):
+        nameless = {k: v for k, v in _entry("p1").items() if k != "id"}
+        wire = stripe_wire((200, _listing(nameless, has_more=True)))
 
-    def test_the_hosts_own_client_is_used_when_set(self, stripe_wire, monkeypatch):
-        wire = stripe_wire((200, _listing()))
-        own = wire.client_class()
-        wire.built.clear()
-        monkeypatch.setattr(stripe_wire.stripe, "default_http_client", own)
+        assert _lookup(stripe_wire) == [nameless]
+        assert len(wire.sent) == 1
 
-        assert stripe_wire.provider.fetch_invoice_payments(payment_intent=sid("pi", "sdk")) == []
-        assert wire.built == [] and len(wire.sent) == 1
-
-    @pytest.mark.parametrize("status", [400, 401, 403, 404])
+    @pytest.mark.parametrize("status", [400, 403, 404])
     def test_a_refusal_is_permanent(self, stripe_wire, status):
         stripe_wire((status, {"error": {"message": "secret detail"}}))
 
         with pytest.raises(ProviderRejected) as caught:
-            stripe_wire.provider.fetch_invoice_payments(payment_intent=sid("pi", "sdk"))
+            _lookup(stripe_wire)
         assert caught.value.code == str(status)
         assert "secret detail" not in str(caught.value)
 
-    @pytest.mark.parametrize("status", [429, 500, 503])
-    def test_a_busy_or_broken_provider_is_transient(self, stripe_wire, monkeypatch, status):
-        stripe_wire((status, {}), (status, {}))
-        monkeypatch.setattr(
-            stripe_wire.stripe.HTTPClient, "_sleep_time_seconds", lambda *a, **k: 0
-        )
+    @pytest.mark.parametrize("status", [301, 401, 409, 429, 500, 503])
+    def test_a_busy_broken_or_unauthorised_provider_is_transient(self, stripe_wire, status):
+        stripe_wire((status, {}))
 
         with pytest.raises(ProviderUnavailable):
-            stripe_wire.provider.fetch_invoice_payments(payment_intent=sid("pi", "sdk"))
+            _lookup(stripe_wire)
 
-    def test_no_connection_is_transient(self, stripe_wire, monkeypatch):
-        error = stripe_wire.stripe.APIConnectionError("unreachable")
-        stripe_wire(error, error)
-        monkeypatch.setattr(
-            stripe_wire.stripe.HTTPClient, "_sleep_time_seconds", lambda *a, **k: 0
-        )
+    @pytest.mark.parametrize("body", [b"<html>gateway</html>", b"[1, 2]", b"null"])
+    def test_an_answer_that_is_not_a_json_object_is_transient(self, stripe_wire, body):
+        stripe_wire((200, body))
 
         with pytest.raises(ProviderUnavailable):
-            stripe_wire.provider.fetch_invoice_payments(payment_intent=sid("pi", "sdk"))
+            _lookup(stripe_wire)
+
+    def test_no_connection_is_transient(self, stripe_wire):
+        import requests
+
+        stripe_wire(requests.ConnectionError("unreachable"))
+
+        with pytest.raises(ProviderUnavailable) as caught:
+            _lookup(stripe_wire)
+        assert "unreachable" not in str(caught.value)
+
+    def test_retry_after_is_never_slept_on(self, stripe_wire):
+        wire = stripe_wire((503, {}, {"Retry-After": "60"}, 0), (200, _listing()))
+
+        started = time.monotonic()
+        with pytest.raises(ProviderUnavailable):
+            _lookup(stripe_wire)
+        assert time.monotonic() - started < 1
+        assert len(wire.sent) == 1
+
+    def test_slow_pages_stop_at_the_deadline(self, stripe_wire, monkeypatch):
+        from stapel_billing.providers.stripe import StripeProvider
+
+        monkeypatch.setattr(StripeProvider, "INVOICE_PAYMENTS_DEADLINE_SECONDS", 1.0)
+        page = (200, _listing(_entry("slow"), has_more=True), {}, 0.4)
+        wire = stripe_wire(*[page] * 5)
+
+        started = time.monotonic()
+        with pytest.raises(ProviderUnavailable):
+            _lookup(stripe_wire)
+        assert time.monotonic() - started < 1.0
+        assert 2 <= len(wire.sent) < 5
+        assert all(sent["timeout"][1] <= 1.0 for sent in wire.sent)
 
     def test_the_mock_provider_knows_no_invoices(self):
         assert MockProvider().fetch_invoice_payments(payment_intent=sid("pi", "mock")) == []
+
+
+@pytest.mark.django_db
+def test_no_lookup_inside_a_host_transaction(api_client, user, facts, caplog):
+    """With ATOMIC_REQUESTS the delivery runs inside a transaction; the
+    provider is not called from there."""
+    from django.db import transaction as db_transaction
+
+    _renewal_row(api_client, user, seed="atomic")
+    LookupProvider.invoice_payments = {sid("pi", "atomic"): [stripe_payloads.invoice_payment(
+        invoice_id=sid("in", "renewal:atomic"), payment_intent=sid("pi", "atomic"),
+        amount_paid=1500, seed="atomic",
+    )]}
+    caplog.set_level(logging.WARNING, logger="stapel_billing.services")
+    event = _refund_event(seed="atomic", amount=1500, refunded=1500)
+    log = StripeWebhookEvent.objects.create(
+        stripe_event_id=event["id"], event_type=event["type"], payload=event,
+    )
+
+    with db_transaction.atomic():
+        services.apply_stored_event(log, event)
+
+    assert LookupProvider.lookups == []
+    assert facts["payment.refunded"] == []
+    assert sum("inside a transaction" in r.getMessage() for r in caplog.records) == 1
 
 
 needs_postgres = pytest.mark.skipif(

@@ -112,6 +112,11 @@ DEFAULTS = {
     # forking StripeWebhookView; signature verification, the idempotency
     # claim and the processed mark stay the view's and wrap every handler.
     "STRIPE_WEBHOOK_HANDLERS": {},
+    # The invoice-payment lookup a refund webhook may make uses its own HTTP
+    # session with a short overall deadline. True sends it through the
+    # SDK's stripe.default_http_client instead (a host that configured its
+    # own client there); that client's timeout and retries then apply.
+    "STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT": False,
     # Who is entitled to a plan bundle that no payment provider grants —
     # the free tier, an invoiced enterprise agreement, a plan the host
     # assigns from its own admin. A dotted path to a zero-argument callable
