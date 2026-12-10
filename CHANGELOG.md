@@ -5,7 +5,11 @@
 **Needs a minor version.** `payment.refunded` now has two shapes, and a
 subscriber written for reference payments receives the new one too: it must
 skip a payload without `payment_id`. Otherwise additive: new optional fields
-on `payment.completed`, two ledger metadata keys, no migration, no setting.
+on `payment.completed`, one ledger metadata key (`paid_by`), a new handled
+event (`invoice_payment.paid`), one setting
+(`STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`), no migration. `docs/llms.txt` is at
+exactly its 8600-token budget: the next release that adds surface must trim
+or raise the budget deliberately.
 
 ### Added — every paid plan invoice is a `payment.completed`
 
@@ -33,14 +37,18 @@ on `payment.completed`, two ledger metadata keys, no migration, no setting.
   attribute refund and dispute facts; the clawback does not read it.
 - `PaymentProvider.fetch_invoice_payments(payment_intent=...)` (Stripe:
   `GET /v1/invoice_payments`, sent with API version `2025-03-31.basil`
-  through the SDK's HTTP client, so it works on every allowed stripe SDK
-  (`>=8,<12`; tested on 8.0.0 and 11.6.1), with a 4-second timeout, one
-  retry and at most 5 pages; mock: none; default: `NotImplementedError`),
+  through its own `requests` session, so it works on every allowed stripe
+  SDK (`>=8,<12`; tested on 8.0.0 and 11.6.1): one 8-second deadline for
+  every page (at most 5), no retries, no `Retry-After` sleeps, no
+  redirects; skipped with a WARNING inside a host transaction
+  (`ATOMIC_REQUESTS`); new setting `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`
+  (default `False`) opts into the SDK's client; mock: none; default: `NotImplementedError`),
   and an optional `prepare` step on a webhook handler that
   `apply_stored_event` runs before the handler's transaction.
-- A transient lookup failure (connection, 409, 429, 5xx) fails the delivery
-  so it is redelivered; a refusal (other 4xx) logs one WARNING with the HTTP
-  status and the event goes on unattributed.
+- A transient lookup failure (connection, timeout, 3xx, 401, 409, 429, 5xx,
+  an answer that is not a JSON object, the deadline spent) fails the
+  delivery so it is redelivered; a refusal (other 4xx) logs one WARNING with
+  the HTTP status and the event goes on unattributed.
 - A refund records the charge id beside its payment intent in `paid_by`, so
   a dispute naming only the charge is attributed; `paid_by` is read again
   from stored events after the invoice's row commits.

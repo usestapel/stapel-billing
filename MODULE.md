@@ -290,29 +290,44 @@ payment total is `payment_amount_cents`. Optional, when resolvable:
   made outside the handler's transaction, through the handler's `prepare`
   step, which `apply_stored_event` runs first; a host that overrides
   `charge.refunded` or `charge.dispute.closed` keeps it by setting `prepare` on
-  its handler. Outcomes:
-  - connection error, 409, 429 or 5xx (`ProviderUnavailable`): the delivery
-    fails with HTTP 500 and the provider redelivers it;
+  its handler. It is skipped, with one WARNING, when the delivery already
+  runs inside a transaction (`ATOMIC_REQUESTS`): the provider is never
+  called from one, and attribution then relies on the recorded keys only.
+  Outcomes:
+  - connection error, timeout, 3xx, 401, 409, 429, 5xx, an answer that is
+    not a JSON object, or the deadline spent (`ProviderUnavailable`): the
+    delivery fails with HTTP 500 and the provider redelivers it; a broken or
+    rotating key is retried this way, never silently left without a fact;
   - any other 4xx (`ProviderRejected`, e.g. a restricted key without access
     to invoice payments): one WARNING naming the HTTP status, and the event
     goes on unattributed, so it is not redelivered for days;
   - an answer naming no invoice of ours: one WARNING, no fact;
   - a provider that cannot list invoice payments (`NotImplementedError`; the
     mock provider answers with none): logged, the event goes on.
-- The Stripe lookup goes through the SDK's own HTTP client
-  (`HTTPClient.request_with_retries`, present in every SDK version allowed,
-  stripe `>=8,<12`; `StripeClient.raw_request` exists only from 11.0.0)
-  against `stripe.api_base`. It uses the host's `stripe.default_http_client`
-  when one is set; otherwise a client with `stripe.proxy` and
-  `stripe.verify_ssl_certs`, a 4-second timeout and one retry, because a
-  webhook delivery is waiting and the provider asks for a quick answer
-  without publishing a number. It sends `Stripe-Version: 2025-03-31.basil`,
-  the first version with that endpoint.
-- Known limits: the lookup filters by payment intent only, because the
+- The Stripe lookup uses its own `requests` session, not the SDK's client
+  (the SDK fills `stripe.default_http_client` on its first call, with an
+  80-second timeout, retries and `Retry-After` sleeps), so it works on every
+  allowed SDK (stripe `>=8,<12`; `StripeClient.raw_request` exists only from
+  11.0.0). It goes to `stripe.api_base` through `stripe.proxy` and the SDK's
+  CA bundle, follows no redirects, retries nothing and never sleeps. One
+  deadline of 8 seconds covers every page (connect timeout 2 s, read timeout
+  what is left), because a webhook delivery is waiting and the provider
+  asks for a quick answer without publishing a number.
+  `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT = True` sends it through
+  `stripe.default_http_client` instead, with that client's own timeout. It
+  sends `Stripe-Version: 2025-03-31.basil`, the first version with that
+  endpoint. The key is placed in the request inline; still keep
+  `Authorization` on the error tracker's denylist, as for any provider call.
+- A stamp that fails after the invoice's row committed is logged once and
+  not retried; the fallback lookup heals that row when its refund or
+  dispute arrives.
+- Known limits: Connect is not supported (no `Stripe-Account` header; this
+  module makes no call on behalf of a connected account); the lookup
+  filters by payment intent only, because the
   provider's list filter accepts `payment[type]` = `payment_intent` or
   `payment_record` and has no charge filter, so a dispute naming no payment
   intent, on a payment never refunded and never looked up, stays
-  unattributed; it reads at most 5 pages of 100; the stored-events read
+  unattributed; it reads at most 5 pages of 100 within its deadline; the stored-events read
   (`invoice_payment.paid` events whose payload names the invoice) filters a
   JSON path with no index of its own beyond `(event_type, received_at)`, so
   its cost grows with the events kept.
@@ -626,6 +641,7 @@ Two rules the boolean keys and `PAYMENT_PROVIDER` add to that order:
 | `ALLOW_UNKNOWN_PLAN_SLUGS` | `False` | Escape hatch: let a plan slug that is **not** in `PLANS` (a renamed/retired plan still on a live subscription, or a default plan outside the host's ladder) be treated as "no ceilings" again instead of `reason="unknown_plan"` (and silence `E102`). |
 | `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER` | `False` | Escape hatch for a developer's machine: let an unconfigured provider answer with dev placeholders (fake checkout session, portal link to nowhere, cancel that cancels nothing) instead of refusing. Silences `E104`, reported by `W104`. |
 | `HOLD_DEFAULT_TTL_SECONDS` | `3600` | How long a `services.hold()` reservation stays valid when the caller sets no deadline of its own — the bound on how long a crashed pipeline can keep a customer's credits reserved. `expire_holds` releases holds past it. `0` (or `None`) means "never sweep", which is a decision, not a default. |
+| `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT` | `False` | Send the refund webhook's invoice-payment lookup through the SDK's `stripe.default_http_client` (and its timeout) instead of the lookup's own 8-second session. |
 | `STRIPE_WEBHOOK_HANDLERS` | `{}` | Stripe event type → handler, merged **over** `webhooks.BUILTIN_STRIPE_HANDLERS` (last-wins per type — same canon as `STAPEL_NOTIFICATIONS["TYPES"]`). A value is a callable taking the event dict, a dotted path to one, or `None` to switch a built-in off. This is how a host adds an event type the library does not carry, or replaces what `checkout.session.completed` does — without forking the view. An entry that does not import is boot check `stapel_billing.E106`. |
 | `PLAN_BUNDLE_ENTITLEMENTS` | `"stapel_billing.services.default_plan_bundle_entitlements"` | Who receives a plan bundle no payment provider grants. In `import_strings` and `no_env` (it decides who is handed free credits). A zero-argument callable yielding `{"user_id": ..., "plan": <slug>}` mappings — optionally `wallet_id` / `credits` / `period_key` / `expires_at` — or `(user_id, plan_slug)` pairs. Plan membership is HOST knowledge; the default reads the local `Subscription` row and skips Stripe-billed ones. |
 | `LEGACY_IDEMPOTENCY_JSON_LOOKUP` | `True` | Keep answering the pre-0.11.0 spelling of the retry key (`metadata->>'idempotency_key'`) after the indexed `Transaction.idempotency_key` column misses. Expand-only: rows written before 0.11.0 carry the key only in `metadata`, so turning this off before backfilling the column makes every old key a fresh charge. |
