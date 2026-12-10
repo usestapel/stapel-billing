@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.27.0] — 2026-12-10
 
-**Needs a minor version.** `payment.refunded` now has two shapes, and a
+Minor: `payment.refunded` now has two shapes, and a
 subscriber written for reference payments receives the new one too: it must
 skip a payload without `payment_id`. Otherwise additive: new optional fields
 on `payment.completed`, one ledger metadata key (`paid_by`), a new handled
