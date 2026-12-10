@@ -608,6 +608,23 @@ class StripeWebhookView(SerializerSeamMixin, APIView):
     stapel_anonymous_access = ANONYMOUS_ALLOWED
     permission_classes = [AllowAny]
 
+    @classmethod
+    def as_view(cls, **initkwargs):
+        """Opted out of ``ATOMIC_REQUESTS`` on every database alias.
+
+        The view commits the event claim before the handler and the handler
+        commits its own work; a request-wide transaction would hide the
+        stored event from a concurrent delivery and keep the provider lookup
+        of a refund from ever running.
+        """
+        from django.conf import settings as django_settings
+        from django.db import transaction as db_transaction
+
+        view = super().as_view(**initkwargs)
+        for alias in django_settings.DATABASES:
+            view = db_transaction.non_atomic_requests(using=alias)(view)
+        return view
+
     def post(self, request):
         if credit_purchases_disabled():
             # Nothing here sells credits, so no provider may post credit

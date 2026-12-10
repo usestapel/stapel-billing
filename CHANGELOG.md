@@ -38,10 +38,13 @@ or raise the budget deliberately.
 - `PaymentProvider.fetch_invoice_payments(payment_intent=...)` (Stripe:
   `GET /v1/invoice_payments`, sent with API version `2025-03-31.basil`
   through its own `requests` session, so it works on every allowed stripe
-  SDK (`>=8,<12`; tested on 8.0.0 and 11.6.1): one 8-second deadline for
-  every page (at most 5), no retries, no `Retry-After` sleeps, no
-  redirects; skipped with a WARNING inside a host transaction
-  (`ATOMIC_REQUESTS`); new setting `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`
+  SDK (`>=8,<12`; tested on 8.0.0 and 11.6.1): one 8-second deadline
+  checked before each page (at most 5) and after each streamed chunk
+  (answer capped at 1 MiB), 2-second socket waits, so it ends within
+  10 s; DNS resolution is not bounded; no retries, no `Retry-After`
+  sleeps, no redirects, no cookies kept; skipped with a WARNING when the
+  ledger's connection is already in a transaction. `StripeWebhookView`
+  now opts out of `ATOMIC_REQUESTS` on every alias; new setting `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`
   (default `False`) opts into the SDK's client; mock: none; default: `NotImplementedError`),
   and an optional `prepare` step on a webhook handler that
   `apply_stored_event` runs before the handler's transaction.

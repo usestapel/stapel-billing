@@ -11,6 +11,7 @@ The clawback does not read ``paid_by``: whether a refunded renewal gives its
 credits back is not decided here.
 """
 
+import io
 import json
 import logging
 import os
@@ -357,9 +358,16 @@ class _Wire:
         import requests
 
         self.sent.append({"method": method.lower(), "url": url, **kwargs})
+        session.cookies.set("tracker", "seen-before")
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
+        if isinstance(answer, _Drip):
+            response = requests.Response()
+            response.status_code = 200
+            response.raw = answer
+            response.url = url
+            return response
         status, body, headers, delay = (tuple(answer) + ({}, 0))[:4]
         timeout = kwargs.get("timeout")
         read = timeout[1] if isinstance(timeout, tuple) else timeout
@@ -371,9 +379,28 @@ class _Wire:
         response = requests.Response()
         response.status_code = status
         response._content = body if isinstance(body, bytes) else json.dumps(body).encode()
+        response._content_consumed = True
+        response.raw = io.BytesIO(b"")
         response.headers.update(headers)
         response.url = url
         return response
+
+
+class _Drip:
+    """A body that arrives one small chunk at a time, each in time for the
+    read timeout, for as long as anyone reads."""
+
+    def __init__(self, delay):
+        self.delay = delay
+
+    def stream(self, chunk_size, decode_content=True):
+        yield b'{"object": "list", "data": ['
+        while True:
+            time.sleep(self.delay)
+            yield b" "
+
+    def close(self):
+        return None
 
 
 def _listing(*entries, has_more=False):
@@ -553,6 +580,37 @@ class TestStripeInvoicePaymentLookup:
         assert 2 <= len(wire.sent) < 5
         assert all(sent["timeout"][1] <= 1.0 for sent in wire.sent)
 
+    def test_a_dripping_answer_stops_at_the_deadline(self, stripe_wire, monkeypatch):
+        from stapel_billing.providers.stripe import StripeProvider
+
+        monkeypatch.setattr(StripeProvider, "INVOICE_PAYMENTS_DEADLINE_SECONDS", 1.0)
+        stripe_wire(_Drip(0.05))
+
+        started = time.monotonic()
+        with pytest.raises(ProviderUnavailable, match="out of time"):
+            _lookup(stripe_wire)
+        assert time.monotonic() - started < 1.2
+
+    def test_an_oversized_answer_is_transient(self, stripe_wire, monkeypatch):
+        from stapel_billing.providers.stripe import StripeProvider
+
+        monkeypatch.setattr(StripeProvider, "INVOICE_PAYMENTS_MAX_BODY_BYTES", 100)
+        stripe_wire((200, _listing(*[_entry(f"big{i}") for i in range(3)])))
+
+        with pytest.raises(ProviderUnavailable, match="too large"):
+            _lookup(stripe_wire)
+
+    def test_the_session_keeps_no_cookies(self, stripe_wire):
+        stripe_wire((200, _listing(_entry("c1"), has_more=True)), (200, _listing()))
+
+        _lookup(stripe_wire)
+
+        from stapel_billing.providers.stripe import StripeProvider
+
+        session = StripeProvider._lookup_session_cache
+        assert len(session.cookies) == 0
+        assert list(session.cookies.get_policy().allowed_domains()) == []
+
     def test_the_mock_provider_knows_no_invoices(self):
         assert MockProvider().fetch_invoice_payments(payment_intent=sid("pi", "mock")) == []
 
@@ -639,3 +697,38 @@ def test_a_payment_handled_while_its_invoice_row_is_uncommitted_still_lands(user
 
     row = Transaction.objects.get(metadata__stripe_invoice_id=invoice_id)
     assert row.metadata["paid_by"] == {sid("pi", "window"): 1500}
+
+
+@pytest.mark.django_db
+def test_the_lookup_runs_when_the_host_wraps_requests_in_transactions(
+    api_client, user, facts, monkeypatch
+):
+    """``ATOMIC_REQUESTS = True``: the webhook view opts out, so the refund of
+    a row with no recorded link is still looked up and announced."""
+    from django.db import connections as db_connections
+
+    monkeypatch.setitem(db_connections["default"].settings_dict, "ATOMIC_REQUESTS", True)
+    _sub, row = _renewal_row(api_client, user, seed="atomic-requests")
+    LookupProvider.invoice_payments = {sid("pi", "atomic-requests"): [stripe_payloads.invoice_payment(
+        invoice_id=sid("in", "renewal:atomic-requests"), payment_intent=sid("pi", "atomic-requests"),
+        amount_paid=1500, seed="atomic-requests",
+    )]}
+
+    _post(api_client, _refund_event(seed="atomic-requests", amount=1500, refunded=1500))
+
+    assert LookupProvider.lookups == [sid("pi", "atomic-requests")]
+    [payload] = _payloads(facts["payment.refunded"])
+    assert payload["transaction_id"] == str(row.id)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_autocommit_off_counts_as_a_transaction():
+    assert services._inside_a_transaction() is False
+    transaction.set_autocommit(False)
+    try:
+        assert services._inside_a_transaction() is True
+    finally:
+        transaction.rollback()
+        transaction.set_autocommit(True)
+    with transaction.atomic():
+        assert services._inside_a_transaction() is True

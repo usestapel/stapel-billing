@@ -3986,12 +3986,17 @@ def handle_charge_refunded(event: dict) -> None:
 
 
 def _inside_a_transaction() -> bool:
-    """True inside any atomic block but a test case's own wrapper."""
-    from django.db import connection
+    """True when the ledger's database connection is in a transaction.
 
-    return any(
-        not getattr(block, "_from_testcase", False) for block in connection.atomic_blocks
-    )
+    Any atomic block but a test case's own wrapper counts, and so does
+    autocommit switched off outside any atomic block.
+    """
+    from django.db import connections, router
+
+    connection = connections[router.db_for_write(Transaction)]
+    if any(not getattr(block, "_from_testcase", False) for block in connection.atomic_blocks):
+        return True
+    return not connection.in_atomic_block and not connection.get_autocommit()
 
 
 def _attribute_through_provider(obj: dict) -> None:

@@ -290,9 +290,12 @@ payment total is `payment_amount_cents`. Optional, when resolvable:
   made outside the handler's transaction, through the handler's `prepare`
   step, which `apply_stored_event` runs first; a host that overrides
   `charge.refunded` or `charge.dispute.closed` keeps it by setting `prepare` on
-  its handler. It is skipped, with one WARNING, when the delivery already
-  runs inside a transaction (`ATOMIC_REQUESTS`): the provider is never
-  called from one, and attribution then relies on the recorded keys only.
+  its handler. `StripeWebhookView` opts out of `ATOMIC_REQUESTS` on every
+  database alias (it manages its own transactions). The lookup is still
+  skipped, with one WARNING, when the ledger's database connection is in a
+  transaction anyway (an atomic block, or autocommit switched off): the
+  provider is never called from one, and attribution then relies on the
+  recorded keys only.
   Outcomes:
   - connection error, timeout, 3xx, 401, 409, 429, 5xx, an answer that is
     not a JSON object, or the deadline spent (`ProviderUnavailable`): the
@@ -309,12 +312,20 @@ payment total is `payment_amount_cents`. Optional, when resolvable:
   80-second timeout, retries and `Retry-After` sleeps), so it works on every
   allowed SDK (stripe `>=8,<12`; `StripeClient.raw_request` exists only from
   11.0.0). It goes to `stripe.api_base` through `stripe.proxy` and the SDK's
-  CA bundle, follows no redirects, retries nothing and never sleeps. One
-  deadline of 8 seconds covers every page (connect timeout 2 s, read timeout
-  what is left), because a webhook delivery is waiting and the provider
-  asks for a quick answer without publishing a number.
+  CA bundle, follows no redirects, retries nothing, never sleeps and keeps
+  no cookies (a reject-all policy, cleared after every request). Bounded:
+  one deadline of 8 seconds, checked before each page (none starts with
+  less than 0.5 s left) and after each chunk of each answer, which is
+  streamed and capped at 1 MiB; every socket wait (connect, or one read)
+  is at most 2 s, so the lookup ends within 10 s. Not bounded: name
+  resolution (DNS), which the system resolver does without a timeout.
+  The deadline exists because a webhook delivery is waiting and the
+  provider asks for a quick answer without publishing a number.
   `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT = True` sends it through
-  `stripe.default_http_client` instead, with that client's own timeout. It
+  `stripe.default_http_client` instead: that client follows redirects and
+  its own timeout and retries apply, not the deadline; while that client
+  is still `None` (before the SDK's first call) the lookup's own session is
+  used. It
   sends `Stripe-Version: 2025-03-31.basil`, the first version with that
   endpoint. The key is placed in the request inline; still keep
   `Authorization` on the error tracker's denylist, as for any provider call.

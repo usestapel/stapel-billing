@@ -241,10 +241,16 @@ class StripeProvider(PaymentProvider):
     INVOICE_PAYMENTS_API_VERSION = "2025-03-31.basil"
     #: The whole lookup, every page included, runs while a webhook delivery
     #: waits. The provider publishes no webhook timeout, only "quickly", so
-    #: the lookup gets one deadline; running out of it is a transient failure
-    #: and the provider redelivers the event.
+    #: the lookup gets one deadline, checked before each page and after each
+    #: chunk of each answer; running out of it is a transient failure and the
+    #: provider redelivers the event. A socket wait (connect, or one read) is
+    #: at most INVOICE_PAYMENTS_SOCKET_TIMEOUT_SECONDS, so the lookup ends
+    #: within deadline + socket timeout (10 s). Name resolution (DNS) is not
+    #: bounded by any of these: the system resolver has no timeout here.
     INVOICE_PAYMENTS_DEADLINE_SECONDS = 8.0
-    INVOICE_PAYMENTS_CONNECT_TIMEOUT_SECONDS = 2.0
+    INVOICE_PAYMENTS_SOCKET_TIMEOUT_SECONDS = 2.0
+    INVOICE_PAYMENTS_MIN_PAGE_SECONDS = 0.5
+    INVOICE_PAYMENTS_MAX_BODY_BYTES = 1024 * 1024
     INVOICE_PAYMENTS_MAX_PAGES = 5
     _lookup_session_cache = None
 
@@ -259,7 +265,11 @@ class StripeProvider(PaymentProvider):
         if cls._lookup_session_cache is None:
             import requests
 
-            cls._lookup_session_cache = requests.Session()
+            from http.cookiejar import DefaultCookiePolicy
+
+            session = requests.Session()
+            session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+            cls._lookup_session_cache = session
         return cls._lookup_session_cache
 
     @staticmethod
@@ -270,8 +280,8 @@ class StripeProvider(PaymentProvider):
         verify = stripe.ca_bundle_path if stripe.verify_ssl_certs else False
         return {"proxies": proxy or None, "verify": verify}
 
-    def _lookup_get(self, stripe, url: str, remaining: float):
-        """One GET within ``remaining`` seconds: ``(status, body)``.
+    def _lookup_get(self, stripe, url: str, deadline_at: float):
+        """One GET that gives up at ``deadline_at`` (monotonic): ``(status, body)``.
 
         ``STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`` opts into the SDK's client (the
         host's proxy session, say); its own timeout then applies, not
@@ -294,22 +304,37 @@ class StripeProvider(PaymentProvider):
             return status, body
         import requests
 
+        session = self._lookup_session()
+        wait = min(self.INVOICE_PAYMENTS_SOCKET_TIMEOUT_SECONDS, deadline_at - time.monotonic())
         try:
-            response = self._lookup_session().get(
+            response = session.get(
                 url,
                 headers={
                     "Authorization": f"Bearer {self.api_key}",
                     "Stripe-Version": self.INVOICE_PAYMENTS_API_VERSION,
                 },
-                timeout=(min(self.INVOICE_PAYMENTS_CONNECT_TIMEOUT_SECONDS, remaining), remaining),
+                timeout=(wait, wait),
                 allow_redirects=False,
+                stream=True,
                 **self._lookup_transport(stripe),
             )
+            try:
+                body = bytearray()
+                for chunk in response.iter_content(chunk_size=8192):
+                    body.extend(chunk)
+                    if len(body) > self.INVOICE_PAYMENTS_MAX_BODY_BYTES:
+                        raise ProviderUnavailable("invoice payments lookup: answer too large")
+                    if time.monotonic() > deadline_at:
+                        raise ProviderUnavailable("invoice payments lookup: out of time")
+            finally:
+                response.close()
         except requests.RequestException as exc:
             raise ProviderUnavailable(
                 f"invoice payments lookup: {type(exc).__name__}"
             ) from None
-        return response.status_code, response.content
+        finally:
+            session.cookies.clear()
+        return response.status_code, bytes(body)
 
     def fetch_invoice_payments(self, *, payment_intent: str) -> list[dict]:
         """``GET /v1/invoice_payments`` filtered by one payment intent.
@@ -333,17 +358,15 @@ class StripeProvider(PaymentProvider):
             ("payment[payment_intent]", payment_intent),
             ("limit", "100"),
         ]
-        started = time.monotonic()
+        deadline_at = time.monotonic() + self.INVOICE_PAYMENTS_DEADLINE_SECONDS
         found: list[dict] = []
         after = None
         for _page in range(self.INVOICE_PAYMENTS_MAX_PAGES):
-            # A tenth of a second is kept back for everything around the call.
-            remaining = self.INVOICE_PAYMENTS_DEADLINE_SECONDS - (time.monotonic() - started) - 0.1
-            if remaining <= 0.1:
+            if deadline_at - time.monotonic() < self.INVOICE_PAYMENTS_MIN_PAGE_SECONDS:
                 raise ProviderUnavailable("invoice payments lookup: out of time")
             params = query + ([("starting_after", after)] if after else [])
             url = f"{stripe.api_base}/v1/invoice_payments?{urlencode(params)}"
-            status, body = self._lookup_get(stripe, url, remaining)
+            status, body = self._lookup_get(stripe, url, deadline_at)
             transient = (
                 not 200 <= status < 300 and not 400 <= status < 500
             ) or status in (401, 409, 429)
