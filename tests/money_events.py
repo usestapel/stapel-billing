@@ -30,19 +30,18 @@ class LookupProvider(JsonWebhookProvider):
     """The JSON test provider, answering invoice-payment lookups from a table.
 
     ``invoice_payments`` maps a payment intent to the InvoicePayment objects
-    the provider would list for it; ``failures`` is how many lookups fail
-    before one succeeds; ``lookups`` records each payment intent asked for.
+    the provider would list for it; ``failures`` are raised by the next
+    lookups, one each; ``lookups`` records each payment intent asked for.
     """
 
     invoice_payments: dict = {}
-    failures = 0
+    failures: list = []
     lookups: list = []
 
     def fetch_invoice_payments(self, *, payment_intent):
         type(self).lookups.append(payment_intent)
         if type(self).failures:
-            type(self).failures -= 1
-            raise ConnectionError("provider did not answer")
+            raise type(self).failures.pop(0)
         return list(type(self).invoice_payments.get(payment_intent, []))
 
 
@@ -58,7 +57,7 @@ def json_provider(settings):
         "PAYMENT_PROVIDER": PROVIDER_PATH,
     }
     LookupProvider.invoice_payments = {}
-    LookupProvider.failures = 0
+    LookupProvider.failures = []
     LookupProvider.lookups = []
     billing_settings.reload()
     yield
@@ -199,11 +198,16 @@ def _refund_event(
     )
 
 
-def _dispute_event(*, seed, status, event_type="charge.dispute.closed", amount=1000):
+_OWN_INTENT = object()
+
+
+def _dispute_event(
+    *, seed, status, event_type="charge.dispute.closed", amount=1000, payment_intent=_OWN_INTENT
+):
     obj = stripe_payloads.dispute(
         dispute_id=sid("du", seed),
         charge_id=sid("ch", seed),
-        payment_intent=sid("pi", seed),
+        payment_intent=sid("pi", seed) if payment_intent is _OWN_INTENT else payment_intent,
         amount=amount,
         status=status,
     )

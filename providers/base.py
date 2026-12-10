@@ -236,9 +236,13 @@ class PaymentProvider(ABC):
         Each entry is the provider's own InvoicePayment object as a plain
         dict (``invoice``, ``status``, ``amount_paid``, ``payment``). Used to
         tie a refund or dispute to the invoice it paid when no ledger row
-        recorded that link. Must raise on a failed remote call, so the
-        webhook that asked is answered with an error and redelivered; an
-        empty list means the provider knows of no such invoice payment.
+        recorded that link. An empty list means the provider knows of no
+        such invoice payment. Raise :class:`ProviderUnavailable` on a failure
+        worth retrying (connection, rate limit, 5xx): the webhook that asked
+        is answered with an error and redelivered. Raise
+        :class:`ProviderRejected` when the provider refuses the question
+        itself (a permanent 4xx, such as a key without access): the event
+        goes on unattributed instead of being redelivered for days.
 
         Not abstract: a provider without invoices has nothing to return.
         Raise :class:`NotImplementedError` when the question cannot be

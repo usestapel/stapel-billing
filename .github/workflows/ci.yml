@@ -67,6 +67,12 @@ jobs:
             -o junit_family=legacy \
             -v
 
+      - name: Invoice payment lookup on the oldest allowed stripe SDK
+        run: |
+          python -c "import stripe; print('newest resolved', stripe.VERSION)"
+          pip install "stripe==8.0.0" --quiet
+          pytest tests/test_renewal_attribution.py -k TestStripeInvoicePaymentLookup -v
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         if: ${{ !cancelled() }}
@@ -124,7 +130,8 @@ jobs:
           python -m pytest tests/test_webhooks.py tests/test_provider_event_order.py \
             tests/test_subscription_state.py tests/test_comp_periods.py \
             tests/test_reference_payments.py tests/test_reference_payments_api.py \
-            tests/test_reference_payments_review.py tests/test_billing_followups.py -q
+            tests/test_reference_payments_review.py tests/test_billing_followups.py \
+            tests/test_refund_facts.py tests/test_renewal_attribution.py -q
 
   core-main:
     # Advisory / early-warning job — installs stapel-core (and any sibling)

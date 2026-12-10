@@ -16,9 +16,16 @@ from __future__ import annotations
 import json
 import logging
 from typing import Optional, Tuple
+from urllib.parse import urlencode
 
 from ..catalog import CREDIT_PACKAGES_BY_SLUG, get_plan
-from .base import NoProviderCustomerError, PaymentProvider, ProviderNotConfiguredError
+from .base import (
+    NoProviderCustomerError,
+    PaymentProvider,
+    ProviderNotConfiguredError,
+    ProviderRejected,
+    ProviderUnavailable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -231,9 +238,36 @@ class StripeProvider(PaymentProvider):
     #: The first API version with the InvoicePayment list endpoint; sent with
     #: the lookup so its answer has that shape whatever the account default.
     INVOICE_PAYMENTS_API_VERSION = "2025-03-31.basil"
+    #: The lookup runs while a webhook delivery waits for its answer. The
+    #: provider publishes no number for its webhook timeout, only "quickly",
+    #: so one try plus one retry is kept near ten seconds in all.
+    INVOICE_PAYMENTS_TIMEOUT_SECONDS = 4
+    INVOICE_PAYMENTS_RETRIES = 1
+    #: Pages of 100 followed through ``has_more``; one payment intent pays a
+    #: handful of invoices, so more than this is not a real answer.
+    INVOICE_PAYMENTS_MAX_PAGES = 5
+
+    def _lookup_http_client(self, stripe):
+        """The host's own SDK client when it set one, else a short-timeout one
+        through the host's proxy and certificate settings."""
+        if stripe.default_http_client is not None:
+            return stripe.default_http_client
+        return stripe.RequestsClient(
+            timeout=self.INVOICE_PAYMENTS_TIMEOUT_SECONDS,
+            proxy=stripe.proxy,
+            verify_ssl_certs=stripe.verify_ssl_certs,
+        )
 
     def fetch_invoice_payments(self, *, payment_intent: str) -> list[dict]:
-        """``GET /v1/invoice_payments`` filtered by one payment intent."""
+        """``GET /v1/invoice_payments`` filtered by one payment intent.
+
+        Made through the SDK's HTTP client (``HTTPClient.request_with_retries``,
+        present in every SDK version this package allows) against
+        ``stripe.api_base``, because ``StripeClient.raw_request`` exists only
+        from stripe-python 11.0.0. A 4xx other than 409/429 raises
+        :class:`ProviderRejected` (the question cannot be answered); a
+        connection error, 409, 429 or 5xx raises :class:`ProviderUnavailable`.
+        """
         stripe = self._configured_stripe()
         if not stripe:
             raise ProviderNotConfiguredError(
@@ -242,20 +276,44 @@ class StripeProvider(PaymentProvider):
             )
         if not payment_intent:
             return []
-        client = stripe.StripeClient(self.api_key)
-        if not hasattr(client, "raw_request"):
-            raise NotImplementedError(
-                "This stripe SDK cannot call /v1/invoice_payments; upgrade it."
-            )
-        response = client.raw_request(
-            "get",
-            "/v1/invoice_payments",
-            payment={"type": "payment_intent", "payment_intent": payment_intent},
-            limit=100,
-            stripe_version=self.INVOICE_PAYMENTS_API_VERSION,
+        client = self._lookup_http_client(stripe)
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Stripe-Version": self.INVOICE_PAYMENTS_API_VERSION,
+        }
+        query = [
+            ("payment[type]", "payment_intent"),
+            ("payment[payment_intent]", payment_intent),
+            ("limit", "100"),
+        ]
+        found: list[dict] = []
+        after = None
+        for _page in range(self.INVOICE_PAYMENTS_MAX_PAGES):
+            params = query + ([("starting_after", after)] if after else [])
+            url = f"{stripe.api_base}/v1/invoice_payments?{urlencode(params)}"
+            try:
+                body, status, _headers = client.request_with_retries(
+                    "get", url, headers, max_network_retries=self.INVOICE_PAYMENTS_RETRIES
+                )
+            except stripe.APIConnectionError as exc:
+                raise ProviderUnavailable(
+                    "invoice payments lookup: no connection to the provider"
+                ) from exc
+            if status in (409, 429) or status >= 500:
+                raise ProviderUnavailable(f"invoice payments lookup: HTTP {status}")
+            if status >= 400:
+                raise ProviderRejected(str(status), f"invoice payments lookup: HTTP {status}")
+            listing = json.loads(body)
+            page = [entry for entry in listing.get("data") or [] if isinstance(entry, dict)]
+            found.extend(page)
+            if not listing.get("has_more") or not page:
+                return found
+            after = page[-1].get("id")
+        logger.warning(
+            "invoice payments of %s: more than %s pages, the rest not read",
+            payment_intent, self.INVOICE_PAYMENTS_MAX_PAGES,
         )
-        listing = json.loads(response.body)
-        return [entry for entry in listing.get("data") or [] if isinstance(entry, dict)]
+        return found
 
     # ── webhooks ───────────────────────────────────────────
 

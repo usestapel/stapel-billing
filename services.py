@@ -59,7 +59,7 @@ from .models import (
     TransactionType,
     Wallet,
 )
-from .providers.base import PaymentProvider
+from .providers.base import PaymentProvider, ProviderRejected
 
 logger = logging.getLogger(__name__)
 
@@ -2143,6 +2143,27 @@ def _recorded_invoice_payments(invoice_id: Optional[str]) -> dict:
     return out
 
 
+def _stamp_recorded_after_commit(invoice_id: Optional[str]) -> None:
+    """Re-read stored ``invoice_payment.paid`` events once the row commits.
+
+    Closes the window between :func:`_recorded_invoice_payments` and the
+    commit of the row that read it: an ``invoice_payment.paid`` handled in
+    that window could not see the row and stamped nothing. Its event row was
+    committed before its handler ran, so this read after commit finds it.
+    Idempotent: stamping merges.
+    """
+    if not invoice_id:
+        return
+
+    def stamp():
+        paid_by = _recorded_invoice_payments(invoice_id)
+        if paid_by:
+            with transaction.atomic():
+                _stamp_paid_by(invoice_id, paid_by)
+
+    transaction.on_commit(stamp, robust=True)
+
+
 @transaction.atomic
 def handle_invoice_payment_paid(event: dict) -> None:
     """``invoice_payment.paid`` → record which payment paid which invoice.
@@ -2714,6 +2735,7 @@ def handle_checkout_completed(event: dict) -> None:
                 },
             )
         if txn is not None:
+            _stamp_recorded_after_commit(first_invoice)
             _announce_payment(
                 user=user,
                 txn=txn,
@@ -2935,6 +2957,7 @@ def handle_invoice_paid(event: dict) -> None:
         )
         if txn is None:
             return
+    _stamp_recorded_after_commit(invoice_id)
     period_start = _invoice_period_start(obj)
     period_end = _invoice_period_end(obj)
     _announce_payment(
@@ -3984,11 +4007,20 @@ def _attribute_through_provider(obj: dict) -> None:
     except NotImplementedError as exc:
         logger.warning("cannot tie payment %s to an invoice: %s", intent, exc)
         return
+    except ProviderRejected as exc:
+        logger.warning(
+            "cannot tie payment %s to an invoice: the provider refused the "
+            "lookup (HTTP %s)", intent, exc.code,
+        )
+        return
+    charge = _provider_id(obj.get("id")) if obj.get("object") == "charge" else None
+    charge = charge or _provider_id(obj.get("charge"))
     with transaction.atomic():
         for entry in payments:
             ref = _invoice_payment_ref(entry)
             if ref is not None and ref[1] == intent:
-                _stamp_paid_by(ref[0], {ref[1]: ref[2]})
+                stamp = {intent: ref[2], **({charge: ref[2]} if charge else {})}
+                _stamp_paid_by(ref[0], stamp)
 
 
 def _prepare_charge_refunded(event: dict) -> None:
@@ -4040,6 +4072,26 @@ def _row_invoice_id(rows: list[Transaction]) -> Optional[str]:
         if invoice_id:
             return invoice_id
     return None
+
+
+def _remember_charge(rows: list[Transaction], *, charge_id, payment_intent) -> None:
+    """Record a payment's charge id beside its payment intent in ``paid_by``.
+
+    A refund names both; a later dispute of the same payment may name only
+    the charge, and there is no provider lookup by charge to fall back on.
+    Called under the paying wallet's lock; each row is re-read under lock.
+    """
+    if not charge_id or not payment_intent:
+        return
+    for row in rows:
+        known = (row.metadata or {}).get(PAID_BY) or {}
+        if payment_intent not in known or charge_id in known:
+            continue
+        locked = Transaction.objects.select_for_update().get(pk=row.pk)
+        current = dict((locked.metadata or {}).get(PAID_BY) or {})
+        current[charge_id] = current.get(payment_intent, 0)
+        locked.metadata = {**(locked.metadata or {}), PAID_BY: current}
+        locked.save(update_fields=["metadata"])
 
 
 def _refund_watermark(charge_id: str) -> int:
@@ -4158,6 +4210,9 @@ def _announce_charge_refund(event: dict) -> None:
         )
         return
     _lock_payer_wallet(rows)
+    _remember_charge(
+        rows, charge_id=charge_id, payment_intent=_provider_id(obj.get("payment_intent"))
+    )
     amount = refunded - _refund_watermark(charge_id)
     if amount <= 0:
         logger.info(
@@ -4214,6 +4269,12 @@ def _announce_dispute_lost(event: dict) -> None:
             "account — payment.refunded NOT emitted", dispute_id, event.get("id"),
         )
         return
+    _lock_payer_wallet(rows)
+    _remember_charge(
+        rows,
+        charge_id=_provider_id(obj.get("charge")),
+        payment_intent=_provider_id(obj.get("payment_intent")),
+    )
     if not claim_provider_object(
         scope=ProviderGrant.SCOPE_REFUND_FACT, external_id=f"dispute:{dispute_id}"
     ):
