@@ -781,6 +781,10 @@ class ProviderGrant(models.Model):
     #: note). The clawback it drives is a spend, so a redelivery must not
     #: run it twice.
     SCOPE_CLAWBACK = "clawback"
+    #: One announced ``payment.refunded`` of a credit or plan payment:
+    #: ``<charge>:<cumulative refunded>`` for a refund, ``dispute:<id>`` for
+    #: a lost dispute. A fact, not a spend, so it has its own claim.
+    SCOPE_REFUND_FACT = "refund_fact"
     #: One (wallet, plan, period) bundle granted without a provider —
     #: :func:`services.grant_plan_bundle`. ``provider`` is ``"local"``
     #: there: nothing external issued it, and the deduplication is the

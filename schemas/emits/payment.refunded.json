@@ -1,28 +1,23 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "payment.refunded",
-  "description": "A refund of (part of) a reference payment succeeded at the provider. refund_amount_minor is this refund; refunded_minor the payment's running total. The reference owner decides what a refund undoes.",
+  "description": "Money a payment took went back to the payer. Two shapes share the name, told apart by payment_id. A reference payment (payment_id present): a refund of (part of) it succeeded at the provider; amount_cents is the PAYMENT total, refund_amount_minor this refund, refunded_minor the payment's running total, and the reference owner decides what a refund undoes. A credit-package or plan payment (payment_id absent, refund_kind present): the provider refunded part or all of a charge, or a dispute was lost; amount_cents and refund_amount_minor are both THIS refund. Read refund_amount_minor to count returned money across both shapes. refund_id is stable per provider refund in both shapes: deduplicate on it.",
   "type": "object",
   "required": [
-    "payment_id",
     "user_id",
-    "scope_key",
-    "status",
-    "amount_minor",
     "amount_cents",
     "currency",
-    "items",
     "created_at",
     "refund_id",
-    "refund_amount_minor",
-    "refunded_minor"
+    "refund_amount_minor"
   ],
   "properties": {
     "user_id": {
       "type": "string"
     },
     "amount_cents": {
-      "type": "integer"
+      "type": "integer",
+      "description": "Reference payment: the payment total. Credit or plan payment: the amount returned by THIS refund or dispute."
     },
     "currency": {
       "type": "string"
@@ -32,7 +27,8 @@
       "format": "date-time"
     },
     "simulated": {
-      "type": "boolean"
+      "type": "boolean",
+      "description": "Credit or plan payment: true when the refunded payment was a staff simulation (services.simulate_checkout_completed). Always present in that shape."
     },
     "payment_id": {
       "type": "string",
@@ -67,7 +63,8 @@
       "type": "string"
     },
     "provider": {
-      "type": "string"
+      "type": "string",
+      "description": "The provider that moved the money (stripe for credit and plan payments)."
     },
     "provider_ref": {
       "type": "string"
@@ -121,7 +118,8 @@
       "type": "boolean"
     },
     "reason": {
-      "type": "string"
+      "type": "string",
+      "description": "Credit or plan payment: the provider's refund reason or dispute reason, when the payload carries one."
     },
     "needs_review": {
       "type": "boolean"
@@ -137,14 +135,92 @@
     },
     "refund_id": {
       "type": "string",
-      "format": "uuid"
+      "format": "uuid",
+      "description": "Stable per provider refund: a reference payment's refund row, or for a credit or plan payment a UUID derived from the provider object (charge and its cumulative refunded total, or the dispute), so every delivery carries the same id."
     },
     "refund_amount_minor": {
-      "type": "integer"
+      "type": "integer",
+      "description": "The amount THIS refund returned, in minor units. The same meaning in both shapes."
     },
     "refunded_minor": {
-      "type": "integer"
+      "type": "integer",
+      "description": "Running total refunded on the payment (reference payment) or on the provider charge (credit refund) after this refund. Absent for a dispute."
+    },
+    "refund_kind": {
+      "type": "string",
+      "enum": [
+        "refund",
+        "dispute"
+      ],
+      "description": "Credit or plan payment: refund = the provider refunded the charge (in part or whole); dispute = a chargeback closed lost. Absent for a reference payment."
+    },
+    "full": {
+      "type": "boolean",
+      "description": "Credit or plan payment: true when the charge is now refunded in full (refund), or the lost dispute covered the whole recorded payment (dispute). Absent when it cannot be measured (a dispute on a payment with no ledger row)."
+    },
+    "transaction_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Credit or plan payment: the ledger row of the payment being returned, when the provider object names a payment this deployment recorded. Absent otherwise (for example a renewal charge on a provider API version whose charges do not name their invoice)."
+    },
+    "payment_amount_cents": {
+      "type": "integer",
+      "description": "Credit refund: the charge's original amount."
+    },
+    "package": {
+      "type": "string",
+      "description": "Credit payment: the package the refunded payment bought, from its ledger row."
+    },
+    "plan": {
+      "type": "string",
+      "description": "Plan payment: the plan the refunded payment paid for, from its ledger row or the payer's subscription."
+    },
+    "charge_id": {
+      "type": "string",
+      "description": "Provider charge refunded or disputed."
+    },
+    "payment_intent_id": {
+      "type": "string",
+      "description": "Provider payment intent of that charge, when the payload names it."
+    },
+    "invoice_id": {
+      "type": "string",
+      "description": "Provider invoice of that charge, when the payload names it (older provider API versions only)."
+    },
+    "provider_refund_id": {
+      "type": "string",
+      "description": "The provider's own refund id, when the charge payload lists the refund being announced. Usually absent on current provider API versions, which do not list refunds on a charge."
+    },
+    "dispute_id": {
+      "type": "string",
+      "description": "Provider dispute, for refund_kind = dispute."
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "payment_id"
+        ]
+      },
+      "then": {
+        "required": [
+          "payment_id",
+          "scope_key",
+          "status",
+          "amount_minor",
+          "items",
+          "refunded_minor"
+        ]
+      },
+      "else": {
+        "required": [
+          "refund_kind",
+          "provider",
+          "simulated"
+        ]
+      }
+    }
+  ],
   "additionalProperties": true
 }

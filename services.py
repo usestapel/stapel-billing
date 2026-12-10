@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Iterable, Optional
@@ -3559,15 +3559,8 @@ def reconcile_subscriptions(
 # ─── Clawback (refund, dispute, credit note) ────────────────
 
 
-def _grant_transactions(obj: dict) -> list[Transaction]:
-    """The grant rows a refund-shaped provider object refers to.
-
-    Resolution is by the provider ids the grant recorded on itself:
-    the invoice (renewals), the payment intent (one-off packages) and the
-    charge. A refund whose object names none of them cannot be matched to a
-    grant, and guessing — "the customer's most recent purchase" — would
-    claw back credits a different payment bought.
-    """
+def _provider_ref_condition(obj: dict) -> Optional[Q]:
+    """Rows naming a provider id this refund-shaped object names, or None."""
     lookups = []
     for key, field in (
         ("invoice", "stripe_invoice_id"),
@@ -3578,14 +3571,50 @@ def _grant_transactions(obj: dict) -> list[Transaction]:
         if isinstance(value, str) and value:
             lookups.append(Q(**{f"metadata__{field}": value}))
     if not lookups:
-        return []
+        return None
     condition = lookups[0]
     for extra in lookups[1:]:
         condition |= extra
+    return condition
+
+
+def _grant_transactions(obj: dict) -> list[Transaction]:
+    """The grant rows a refund-shaped provider object refers to.
+
+    Resolution is by the provider ids the grant recorded on itself:
+    the invoice (renewals), the payment intent (one-off packages) and the
+    charge. A refund whose object names none of them cannot be matched to a
+    grant, and guessing — "the customer's most recent purchase" — would
+    claw back credits a different payment bought.
+    """
+    condition = _provider_ref_condition(obj)
+    if condition is None:
+        return []
     return list(
         Transaction.objects.filter(condition, credits_delta__gt=0).order_by(
             "created_at", "id"
         )
+    )
+
+
+def _payment_transactions(obj: dict) -> list[Transaction]:
+    """The payment rows a refund-shaped object refers to, oldest first.
+
+    Wider than :func:`_grant_transactions`: a payment that bought no credits
+    (``credits_delta = 0``) is still the payment being returned, and the
+    refund's fact names it, while the clawback has nothing to take from it.
+    """
+    condition = _provider_ref_condition(obj)
+    if condition is None:
+        return []
+    return list(
+        Transaction.objects.filter(
+            condition,
+            credits_delta__gte=0,
+            type__in=(TransactionType.CREDIT_PURCHASE, TransactionType.SUBSCRIPTION_BONUS),
+        )
+        .select_related("wallet")
+        .order_by("created_at", "id")
     )
 
 
@@ -3807,9 +3836,228 @@ def _claw_back_remaining(obj: dict, txn: Transaction, *, label: str, event_id) -
     )
 
 
+@transaction.atomic
 def handle_charge_refunded(event: dict) -> None:
-    """``charge.refunded`` — the money went back, so the credits do too."""
+    """``charge.refunded`` — the money went back, so the credits do too.
+
+    Claws back, then announces ``payment.refunded`` for the money: see
+    :func:`_announce_charge_refund`.
+    """
     _handle_clawback(event, label="refund")
+    _announce_charge_refund(event)
+
+
+#: Namespace of the ``refund_id`` a credit payment's refund fact carries: a
+#: UUID derived from the provider object, so every delivery of one refund
+#: computes the same id and a consumer can deduplicate on it.
+_REFUND_ID_NAMESPACE = UUID("5f649f71-dfb6-4b7e-ac16-1226124a4b14")
+
+
+def _refund_payer(obj: dict, rows: list[Transaction]):
+    """``(user, plan)`` a refund belongs to, or ``(None, None)``.
+
+    The payment's own ledger row first — it names the wallet that paid —
+    then the subscription the provider customer opened. Never a guess: a
+    refund nobody can be named for is not announced.
+    """
+    for row in rows:
+        owner = row.wallet.user if row.wallet.user_id else None
+        if owner is not None:
+            return owner, (row.metadata or {}).get("plan")
+    return _failed_payment_user(obj)
+
+
+def _refund_watermark(charge_id: str) -> int:
+    """The cumulative refunded amount already announced for a charge."""
+    prefix = f"{charge_id}:"
+    seen = 0
+    for external_id in ProviderGrant.objects.filter(
+        provider="stripe",
+        scope=ProviderGrant.SCOPE_REFUND_FACT,
+        external_id__startswith=prefix,
+    ).values_list("external_id", flat=True):
+        try:
+            seen = max(seen, int(external_id[len(prefix):]))
+        except ValueError:
+            continue
+    return seen
+
+
+def _newest_refund(obj: dict, amount: int) -> dict:
+    """The charge's newest listed refund, when it is the one being announced.
+
+    Current provider API versions do not list refunds on a charge, so this
+    is usually empty; when the list is there and its newest refund is
+    exactly the amount announced, its id, reason and time ride on the fact.
+    """
+    listed = [
+        r for r in ((obj.get("refunds") or {}).get("data") or [])
+        if isinstance(r, dict) and r.get("status", "succeeded") == "succeeded"
+    ]
+    if not listed:
+        return {}
+    newest = max(listed, key=lambda r: r.get("created") or 0)
+    return newest if newest.get("amount") == amount else {}
+
+
+def _refund_moment(*candidates) -> str:
+    for ts in candidates:
+        moment = _epoch_to_datetime(ts)
+        if moment is not None:
+            return moment.isoformat()
+    return timezone.now().isoformat()
+
+
+def _announce_refund(
+    *, user, plan, rows: list[Transaction], key: str, amount: int, currency, created_at,
+    kind: str, full, **extra,
+) -> None:
+    """Emit ``payment.refunded`` for money a credit or plan payment returned.
+
+    Inside the webhook's atomic block, through the outbox, like
+    ``payment.completed``. ``amount_cents`` and ``refund_amount_minor`` are
+    THIS refund; ``refund_id`` is stable per provider refund.
+    """
+    row = rows[0] if rows else None
+    meta = (row.metadata or {}) if row is not None else {}
+    emit(
+        "payment.refunded",
+        {
+            "user_id": str(user.id),
+            "amount_cents": int(amount),
+            "refund_amount_minor": int(amount),
+            "currency": (currency or "").lower(),
+            "created_at": created_at,
+            "refund_id": str(uuid5(_REFUND_ID_NAMESPACE, f"stripe:{key}")),
+            "refund_kind": kind,
+            "provider": "stripe",
+            "simulated": bool(meta.get("simulated")),
+            **({"full": bool(full)} if full is not None else {}),
+            **_announce_extras(
+                transaction_id=str(row.id) if row is not None else None,
+                package=meta.get("package"),
+                plan=meta.get("plan") or plan,
+                **extra,
+            ),
+        },
+        key=str(user.id),
+    )
+
+
+def _announce_charge_refund(event: dict) -> None:
+    """``payment.refunded`` once per provider refund of a charge.
+
+    The charge reports refunds CUMULATIVELY (``amount_refunded``), and on
+    current API versions lists none of them, so the unit announced is the
+    step in that total: each delivery claims ``<charge>:<cumulative>`` and
+    announces the difference from the highest total already announced, under
+    the payer's wallet lock. A redelivery finds its claim and stays silent;
+    two partial refunds are two facts for their own amounts; a refund whose
+    event arrives after a later one is already inside the later fact, so the
+    money is never counted twice. Announced whether or not a ledger row or a
+    clawback exists — the money went back either way.
+    """
+    obj = event.get("data", {}).get("object") or {}
+    charge_id = _provider_id(obj.get("id"))
+    refunded = obj.get("amount_refunded")
+    if not isinstance(refunded, int) or isinstance(refunded, bool) or refunded <= 0:
+        logger.info(
+            "charge.refunded for %s carries no refunded amount (%r) — nothing "
+            "to announce", charge_id, refunded,
+        )
+        return
+    if not charge_id:
+        logger.error(
+            "charge.refunded event %s names no charge — cannot announce a "
+            "refund it cannot deduplicate", event.get("id"),
+        )
+        return
+    rows = _payment_transactions(obj)
+    user, plan = _refund_payer(obj, rows)
+    if user is None:
+        logger.warning(
+            "charge.refunded for %s (event %s): cannot attribute the refund to "
+            "a local account — payment.refunded NOT emitted",
+            charge_id, event.get("id"),
+        )
+        return
+    _lock_wallet(user)
+    amount = refunded - _refund_watermark(charge_id)
+    if amount <= 0:
+        logger.info(
+            "charge.refunded for %s at %s: already announced up to that total",
+            charge_id, refunded,
+        )
+        return
+    if not claim_provider_object(
+        scope=ProviderGrant.SCOPE_REFUND_FACT, external_id=f"{charge_id}:{refunded}"
+    ):
+        return
+    total = obj.get("amount")
+    listed = _newest_refund(obj, amount)
+    _announce_refund(
+        user=user,
+        plan=plan,
+        rows=rows,
+        key=f"refund:{charge_id}:{refunded}",
+        amount=amount,
+        currency=obj.get("currency"),
+        created_at=_refund_moment(listed.get("created"), event.get("created")),
+        kind="refund",
+        full=obj.get("refunded") is True
+        or (isinstance(total, int) and not isinstance(total, bool) and refunded >= total),
+        refunded_minor=refunded,
+        payment_amount_cents=total if isinstance(total, int) else None,
+        charge_id=charge_id,
+        payment_intent_id=_provider_id(obj.get("payment_intent")),
+        invoice_id=_provider_id(obj.get("invoice")),
+        provider_refund_id=listed.get("id"),
+        reason=listed.get("reason"),
+    )
+
+
+def _announce_dispute_lost(event: dict) -> None:
+    """``payment.refunded`` (``refund_kind = "dispute"``) when a dispute is lost.
+
+    Announced when the dispute CLOSES lost, not when it opens: only then is
+    the money definitively gone, and a dispute that is won returns nothing,
+    so no fact ever has to be taken back. The credits were already clawed
+    back when it opened (:func:`handle_dispute_created`).
+    """
+    obj = event.get("data", {}).get("object") or {}
+    dispute_id = _provider_id(obj.get("id"))
+    amount = obj.get("amount")
+    if not dispute_id or not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+        logger.info("lost dispute %s carries no usable amount — nothing announced", dispute_id)
+        return
+    rows = _payment_transactions(obj)
+    user, plan = _refund_payer(obj, rows)
+    if user is None:
+        logger.warning(
+            "lost dispute %s (event %s): cannot attribute it to a local "
+            "account — payment.refunded NOT emitted", dispute_id, event.get("id"),
+        )
+        return
+    if not claim_provider_object(
+        scope=ProviderGrant.SCOPE_REFUND_FACT, external_id=f"dispute:{dispute_id}"
+    ):
+        return
+    paid = rows[0].amount_cents if rows else None
+    _announce_refund(
+        user=user,
+        plan=plan,
+        rows=rows,
+        key=f"dispute:{dispute_id}",
+        amount=amount,
+        currency=obj.get("currency"),
+        created_at=_refund_moment(event.get("created"), obj.get("created")),
+        kind="dispute",
+        full=(amount >= paid) if isinstance(paid, int) and paid > 0 else None,
+        dispute_id=dispute_id,
+        charge_id=_provider_id(obj.get("charge")),
+        payment_intent_id=_provider_id(obj.get("payment_intent")),
+        reason=obj.get("reason"),
+    )
 
 
 def handle_dispute_created(event: dict) -> None:
@@ -3823,6 +4071,7 @@ def handle_dispute_created(event: dict) -> None:
     _handle_clawback(event, label="dispute")
 
 
+@transaction.atomic
 def handle_dispute_closed(event: dict) -> None:
     """``charge.dispute.closed`` — a WON dispute gives the credits back.
 
@@ -3830,13 +4079,18 @@ def handle_dispute_closed(event: dict) -> None:
     money stays, so the credits the dispute took come back: what was taken
     out of the grant's lots is re-credited with the grant's expiry, and the
     debt it opened is closed (what that debt already collected is credited
-    back too). Any other outcome changes nothing — a lost dispute was
-    already clawed back. Idempotent per event and per clawback row.
+    back too). A LOST dispute takes no credits (they were clawed back when
+    it opened) and announces the money as ``payment.refunded``
+    (:func:`_announce_dispute_lost`). Any other outcome changes nothing.
+    Idempotent per event and per clawback row.
     """
     obj = event.get("data", {}).get("object") or {}
     event_id = event.get("id")
     status = obj.get("status")
     dispute_id = obj.get("id")
+    if status == "lost":
+        _announce_dispute_lost(event)
+        return
     if status != "won" or not dispute_id:
         logger.info(
             "dispute %s closed with status %r — nothing to give back", dispute_id, status
