@@ -314,11 +314,15 @@ payment total is `payment_amount_cents`. Optional, when resolvable:
   11.0.0). It goes to `stripe.api_base` through `stripe.proxy` and the SDK's
   CA bundle, follows no redirects, retries nothing, never sleeps and keeps
   no cookies (a reject-all policy, cleared after every request). Bounded:
-  one deadline of 8 seconds, checked before each page (none starts with
-  less than 0.5 s left) and after each chunk of each answer, which is
-  streamed and capped at 1 MiB; every socket wait (connect, or one read)
-  is at most 2 s, so the lookup ends within 10 s. Not bounded: name
-  resolution (DNS), which the system resolver does without a timeout.
+  one deadline of 8 seconds for all pages (at most 5; none starts with
+  less than 0.5 s left; each answer streamed and capped at 1 MiB). A socket
+  timeout alone bounds one wait, not a read a server feeds a byte at a
+  time, so once a connection is up a watchdog thread shuts its socket at
+  the deadline: sending the request and reading its headers and body end
+  then, within ~0.1 s. Opening a connection (TCP connect, proxy tunnel,
+  TLS handshake) is bounded per socket wait only, each at most 2 s. Not
+  bounded: name resolution (DNS), which the system resolver does without
+  a timeout.
   The deadline exists because a webhook delivery is waiting and the
   provider asks for a quick answer without publishing a number.
   `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT = True` sends it through

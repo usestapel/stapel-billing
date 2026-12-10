@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.27.1] — 2026-12-10
+
+Patch: no API, schema, setting or migration change.
+
+### Fixed — the lookup deadline now bounds a slow-fed answer
+
+- The invoice payments lookup (`StripeProvider.fetch_invoice_payments`)
+  promised to end within 10 s, but checked its deadline only after each
+  8 KiB chunk, and each socket read waited up to 2 s afresh: a server
+  sending one byte every 1.5 s kept a single lookup running for hours, and
+  the same held for headers sent that way. A watchdog thread now shuts the
+  connection's socket at the deadline, so once a connection is up the
+  request, its headers and its body end at the 8-second deadline (within
+  ~0.1 s) however slowly they are fed; the stalled read ends as a
+  transient failure ("out of time") and the provider redelivers the event.
+  Still bounded per 2-second socket wait only: opening a connection (TCP
+  connect, proxy tunnel, TLS handshake). Not bounded: DNS resolution. The
+  lookup's session mounts its own `HTTPAdapter` to do this; the 1 MiB cap,
+  5-page cap, no redirects, no retries and the reject-all cookie policy are
+  unchanged. Tested against a loopback server on stripe 8.0.0 and 11.x.
+
 ## [0.27.0] — 2026-12-10
 
 Minor: `payment.refunded` now has two shapes, and a

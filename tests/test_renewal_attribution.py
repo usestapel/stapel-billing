@@ -615,6 +615,158 @@ class TestStripeInvoicePaymentLookup:
         assert MockProvider().fetch_invoice_payments(payment_intent=sid("pi", "mock")) == []
 
 
+class _Server:
+    """A loopback HTTP server that plays one script per connection.
+
+    A script is a list of ``(bytes, delay)`` steps sent in order on one
+    connection, after one request has been read before each answer. A
+    "drip" step sends its bytes one at a time, ``delay`` apart, and gives up
+    after ``_Server.DRIP_LIMIT`` seconds so a test of broken code still ends.
+    """
+
+    DRIP_LIMIT = 6.0
+
+    def __init__(self, *answers):
+        import socket
+
+        self.answers = list(answers)
+        self.requests = []
+        self.connections = 0
+        self.listener = socket.socket()
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.listener.settimeout(0.2)
+        self.port = self.listener.getsockname()[1]
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while not self.stopped.is_set() and self.answers:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                continue
+            self.connections += 1
+            with conn:
+                conn.settimeout(self.DRIP_LIMIT)
+                try:
+                    while self.answers and not self.stopped.is_set():
+                        request = conn.recv(65536)
+                        if not request:
+                            break
+                        self.requests.append(request)
+                        self._answer(conn, self.answers.pop(0))
+                except OSError:
+                    pass
+
+    def _answer(self, conn, answer):
+        if isinstance(answer, dict):
+            body = json.dumps(answer).encode()
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+            )
+            return
+        head, drip, delay = answer
+        conn.sendall(head)
+        started = time.monotonic()
+        for byte in drip:
+            if self.stopped.is_set() or time.monotonic() - started > self.DRIP_LIMIT:
+                return
+            time.sleep(delay)
+            conn.sendall(bytes([byte]))
+
+    def stop(self):
+        self.stopped.set()
+        self.listener.close()
+        self.thread.join(timeout=self.DRIP_LIMIT + 1)
+
+
+@pytest.fixture
+def loopback_stripe(monkeypatch):
+    """The real lookup session, adapter and sockets, against ``_Server``."""
+    stripe = pytest.importorskip("stripe")
+    pytest.importorskip("requests")
+    from stapel_billing.providers.stripe import StripeProvider
+
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(StripeProvider, "api_key", property(lambda self: "sk_test_lookup"))
+    monkeypatch.setattr(StripeProvider, "_lookup_session_cache", None)
+    monkeypatch.setattr(StripeProvider, "INVOICE_PAYMENTS_DEADLINE_SECONDS", 1.0)
+    monkeypatch.setattr(stripe, "api_key", "sk_test_lookup")
+    monkeypatch.setattr(stripe, "default_http_client", None)
+    monkeypatch.setattr(stripe, "proxy", None)
+    servers = []
+
+    def serve(*answers):
+        server = _Server(*answers)
+        servers.append(server)
+        monkeypatch.setattr(stripe, "api_base", f"http://127.0.0.1:{server.port}")
+        return server
+
+    yield serve
+    for server in servers:
+        server.stop()
+
+
+_SLOW_HEAD = (
+    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    b"Content-Length: 100000\r\n\r\n" b'{"object": "list", "data": ['
+)
+
+
+class TestStripeInvoicePaymentLookupOnSockets:
+    """The deadline against a real socket: a server may feed every read just
+    in time for the socket timeout, byte by byte, inside one chunk."""
+
+    def _timed_lookup(self):
+        from stapel_billing.providers.stripe import StripeProvider
+
+        started = time.monotonic()
+        with pytest.raises(ProviderUnavailable, match="out of time"):
+            StripeProvider().fetch_invoice_payments(payment_intent=sid("pi", "sdk"))
+        return time.monotonic() - started
+
+    def test_a_body_fed_byte_by_byte_stops_at_the_deadline(self, loopback_stripe):
+        loopback_stripe((_SLOW_HEAD, b" " * 1000, 0.1))
+
+        assert self._timed_lookup() < 1.5
+
+    def test_headers_fed_byte_by_byte_stop_at_the_deadline(self, loopback_stripe):
+        loopback_stripe((b"", _SLOW_HEAD, 0.1))
+
+        assert self._timed_lookup() < 1.5
+
+    def test_pages_on_one_connection(self, loopback_stripe):
+        from stapel_billing.providers.stripe import StripeProvider
+
+        server = loopback_stripe(
+            _listing(_entry("p1"), has_more=True), _listing(_entry("p2"))
+        )
+
+        found = StripeProvider().fetch_invoice_payments(payment_intent=sid("pi", "sdk"))
+
+        assert [e["invoice"] for e in found] == [sid("in", "p1"), sid("in", "p2")]
+        assert server.connections == 1
+        first = server.requests[0].decode()
+        assert first.startswith("GET /v1/invoice_payments?")
+        assert "Authorization: Bearer sk_test_lookup" in first
+
+    def test_a_finished_lookup_leaves_the_connection_open(self, loopback_stripe):
+        from stapel_billing.providers.stripe import StripeProvider
+
+        server = loopback_stripe(_listing(), _listing())
+
+        provider = StripeProvider()
+        assert provider.fetch_invoice_payments(payment_intent=sid("pi", "sdk")) == []
+        time.sleep(1.2)
+        assert provider.fetch_invoice_payments(payment_intent=sid("pi", "sdk")) == []
+        assert server.connections == 1
+
+
 @pytest.mark.django_db
 def test_no_lookup_inside_a_host_transaction(api_client, user, facts, caplog):
     """With ATOMIC_REQUESTS the delivery runs inside a transaction; the

@@ -13,8 +13,11 @@ both the log and ``manage.py check`` (W104).
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
+import socket
+import threading
 import time
 from typing import Optional, Tuple
 from urllib.parse import urlencode
@@ -241,12 +244,13 @@ class StripeProvider(PaymentProvider):
     INVOICE_PAYMENTS_API_VERSION = "2025-03-31.basil"
     #: The whole lookup, every page included, runs while a webhook delivery
     #: waits. The provider publishes no webhook timeout, only "quickly", so
-    #: the lookup gets one deadline, checked before each page and after each
-    #: chunk of each answer; running out of it is a transient failure and the
-    #: provider redelivers the event. A socket wait (connect, or one read) is
-    #: at most INVOICE_PAYMENTS_SOCKET_TIMEOUT_SECONDS, so the lookup ends
-    #: within deadline + socket timeout (10 s). Name resolution (DNS) is not
-    #: bounded by any of these: the system resolver has no timeout here.
+    #: the lookup gets one deadline; running out of it is a transient failure
+    #: and the provider redelivers the event. Once a connection is up, a
+    #: watchdog shuts its socket at the deadline, so a request, its headers
+    #: and its body end then however slowly the server feeds them. Opening a
+    #: connection is bounded per socket wait only: each wait is at most
+    #: INVOICE_PAYMENTS_SOCKET_TIMEOUT_SECONDS, and name resolution (DNS) is
+    #: not bounded at all (the system resolver has no timeout here).
     INVOICE_PAYMENTS_DEADLINE_SECONDS = 8.0
     INVOICE_PAYMENTS_SOCKET_TIMEOUT_SECONDS = 2.0
     INVOICE_PAYMENTS_MIN_PAGE_SECONDS = 0.5
@@ -269,6 +273,9 @@ class StripeProvider(PaymentProvider):
 
             session = requests.Session()
             session.cookies.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+            adapter = _lookup_adapter_class()()
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
             cls._lookup_session_cache = session
         return cls._lookup_session_cache
 
@@ -285,7 +292,7 @@ class StripeProvider(PaymentProvider):
 
         ``STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`` opts into the SDK's client (the
         host's proxy session, say); its own timeout then applies, not
-        ``remaining``.
+        ``deadline_at``.
         """
         from ..conf import billing_settings
 
@@ -303,37 +310,44 @@ class StripeProvider(PaymentProvider):
                 raise ProviderUnavailable("invoice payments lookup: no connection") from None
             return status, body
         import requests
+        from urllib3.exceptions import HTTPError as Urllib3Error
 
         session = self._lookup_session()
         wait = min(self.INVOICE_PAYMENTS_SOCKET_TIMEOUT_SECONDS, deadline_at - time.monotonic())
+        watch = _LookupWatch(deadline_at)
         try:
-            response = session.get(
-                url,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Stripe-Version": self.INVOICE_PAYMENTS_API_VERSION,
-                },
-                timeout=(wait, wait),
-                allow_redirects=False,
-                stream=True,
-                **self._lookup_transport(stripe),
-            )
-            try:
-                body = bytearray()
-                for chunk in response.iter_content(chunk_size=8192):
-                    body.extend(chunk)
-                    if len(body) > self.INVOICE_PAYMENTS_MAX_BODY_BYTES:
-                        raise ProviderUnavailable("invoice payments lookup: answer too large")
-                    if time.monotonic() > deadline_at:
-                        raise ProviderUnavailable("invoice payments lookup: out of time")
-            finally:
-                response.close()
-        except requests.RequestException as exc:
+            with watch:
+                response = session.get(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Stripe-Version": self.INVOICE_PAYMENTS_API_VERSION,
+                    },
+                    timeout=(wait, wait),
+                    allow_redirects=False,
+                    stream=True,
+                    **self._lookup_transport(stripe),
+                )
+                try:
+                    body = bytearray()
+                    for chunk in response.iter_content(chunk_size=8192):
+                        body.extend(chunk)
+                        if len(body) > self.INVOICE_PAYMENTS_MAX_BODY_BYTES:
+                            raise ProviderUnavailable("invoice payments lookup: answer too large")
+                        if time.monotonic() > deadline_at:
+                            raise ProviderUnavailable("invoice payments lookup: out of time")
+                finally:
+                    response.close()
+        except (requests.RequestException, Urllib3Error, OSError) as exc:
+            if watch.fired:
+                raise ProviderUnavailable("invoice payments lookup: out of time") from None
             raise ProviderUnavailable(
                 f"invoice payments lookup: {type(exc).__name__}"
             ) from None
         finally:
             session.cookies.clear()
+        if watch.fired:
+            raise ProviderUnavailable("invoice payments lookup: out of time")
         return response.status_code, bytes(body)
 
     def fetch_invoice_payments(self, *, payment_intent: str) -> list[dict]:
@@ -398,3 +412,100 @@ class StripeProvider(PaymentProvider):
         if not stripe or not self.webhook_secret:
             raise ValueError("Stripe is not configured")
         return stripe.Webhook.construct_event(payload, signature, self.webhook_secret)
+
+
+class _LookupWatch:
+    """Shuts the lookup's connection at its deadline, whatever it is reading.
+
+    A socket timeout bounds one wait, not a read: a server that sends a byte
+    just before each timeout keeps a header line, a body chunk or a TLS
+    record open for as long as it likes. A thread waiting on the deadline
+    shuts the connection's socket instead, which ends the blocked read at
+    once. The connection is the one the lookup's pool hands out in this
+    thread (see ``_lookup_adapter_class``); until it has a socket (while it
+    connects), the watch looks again every 50 ms.
+    """
+
+    _current = threading.local()
+
+    def __init__(self, deadline_at: float):
+        self.deadline_at = deadline_at
+        self.connection = None
+        self.fired = False
+        self._done = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name="stripe-lookup-deadline", daemon=True
+        )
+
+    def __enter__(self):
+        _LookupWatch._current.watch = self
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        _LookupWatch._current.watch = None
+        self._done.set()
+        self._thread.join()
+        return False
+
+    @classmethod
+    def attach(cls, connection) -> None:
+        watch = getattr(cls._current, "watch", None)
+        if watch is not None:
+            watch.connection = connection
+
+    def _run(self) -> None:
+        wait = self.deadline_at - time.monotonic()
+        while not self._done.wait(max(wait, 0)):
+            self.fired = True
+            sock = getattr(self.connection, "sock", None)
+            if isinstance(sock, socket.socket):
+                try:
+                    # The plain socket method: ssl.SSLSocket.shutdown would
+                    # also drop the TLS object under the reading thread.
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                    return
+                except OSError:
+                    pass
+            wait = 0.05
+
+
+@functools.cache
+def _watched_pool_class(pool_class):
+    class WatchedPool(pool_class):
+        def _get_conn(self, *args, **kwargs):
+            connection = super()._get_conn(*args, **kwargs)
+            _LookupWatch.attach(connection)
+            return connection
+
+    WatchedPool.__name__ = WatchedPool.__qualname__ = f"Watched{pool_class.__name__}"
+    return WatchedPool
+
+
+def _watch_pools(manager) -> None:
+    if getattr(manager, "_stapel_lookup_watched", False):
+        return
+    manager.pool_classes_by_scheme = {
+        scheme: _watched_pool_class(pool_class)
+        for scheme, pool_class in manager.pool_classes_by_scheme.items()
+    }
+    manager._stapel_lookup_watched = True
+
+
+@functools.cache
+def _lookup_adapter_class():
+    """An ``HTTPAdapter`` whose pools tell the running ``_LookupWatch`` which
+    connection the request got, direct or through a proxy."""
+    from requests.adapters import HTTPAdapter
+
+    class LookupAdapter(HTTPAdapter):
+        def init_poolmanager(self, *args, **kwargs):
+            super().init_poolmanager(*args, **kwargs)
+            _watch_pools(self.poolmanager)
+
+        def proxy_manager_for(self, *args, **kwargs):
+            manager = super().proxy_manager_for(*args, **kwargs)
+            _watch_pools(manager)
+            return manager
+
+    return LookupAdapter
