@@ -1,10 +1,12 @@
 """Payment.recipient_name and Payment.desk_ref: who was paid, through which
 desk, frozen at creation.
 
-Expand-only: two columns with a constant default (no table rewrite on
-PostgreSQL 11+). Existing rows read as blank = not recorded; no
-backfill — the configuration at upgrade time is not what those payments
-were made under.
+Expand-only: two columns with a constant database default '' (no table
+rewrite on PostgreSQL 11+), kept after the migration so the previous
+release, which does not know the columns, can still insert rows during a
+rolling deploy. Existing rows read as blank = not recorded; no backfill —
+the configuration at upgrade time is not what those payments were made
+under.
 """
 
 from django.db import migrations, models
@@ -20,11 +22,11 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='payment',
             name='recipient_name',
-            field=models.CharField(blank=True, default='', max_length=255),
+            field=models.CharField(blank=True, db_default='', default='', max_length=255),
         ),
         migrations.AddField(
             model_name='payment',
             name='desk_ref',
-            field=models.CharField(blank=True, default='', max_length=64),
+            field=models.CharField(blank=True, db_default='', default='', max_length=64),
         ),
     ]

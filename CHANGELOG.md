@@ -2,11 +2,13 @@
 
 ## [Unreleased]
 
-Needs a minor version: `create_payment` and `refund_payment` now refuse to run
-inside a caller's transaction, an unanswered payment ends as `expired`
-instead of staying `created`, and `Payment` gains two columns (migration
-`0012`, expand-only). Additive on the wire: two keys on the payment resource
-and on the reference-payment facts.
+Needs a minor version: `create_payment`, `refund_payment`, `refresh_payment`
+and `handle_callback` now refuse to run inside a caller's transaction, an
+unanswered payment ends as `expired` instead of staying `created`, a payment
+whose desk was replaced goes to review instead of to the provider, and
+`Payment` gains two columns (migration `0012`, expand-only). Additive on the
+wire: two keys on the payment resource and on the reference-payment facts,
+and two `review_reason` values (`desk_changed`, `late_submit`).
 
 ### Added — who was paid, through which desk, frozen at creation
 
@@ -15,12 +17,24 @@ and on the reference-payment facts.
   replay of the same key (`desk_ref` is not part of the request
   fingerprint, so a replay after a configuration change returns the original
   payment and snapshot), a re-fetch, a callback or a refund. `save()` and the
-  manager's `update()` / `bulk_update()` refuse to change them
-  (`models.FrozenFieldError`); raw SQL cannot be prevented.
+  manager's `update()` / `bulk_update()` / `bulk_create(update_conflicts=True)`
+  refuse to change them (`models.FrozenFieldError`); raw SQL and
+  `save(force_update=True)` on a hand-built instance are not prevented.
 - `Merchant.desk_ref` (optional; also the `desk_ref` key of a `MERCHANTS`
   entry or of a mapping returned by `MERCHANT_RESOLVER`): the host's opaque
-  id of the cash desk, a string of at most 64 characters, never the secret.
-  A bad value is a `ValueError`, and `E109` for a `MERCHANTS` entry.
+  id of the cash desk, a string of at most 64 characters, never the secret
+  and never containing it or contained in it (from 8 characters,
+  `merchants.SECRET_OVERLAP_MIN_LENGTH`). A bad value is
+  `merchants.InvalidMerchant` (a `ValueError`), and `E109` for a `MERCHANTS`
+  entry; a resolver answer with a bad value is treated as no merchant
+  (payments unavailable, callback 503), logged without the value.
+- The desk is checked before the provider is asked: a replay, the poll or
+  `?refresh=true` re-submits an unanswered payment only when the live
+  merchant matches it on provider, account, test flag and desk, and a
+  callback, the poll or `?refresh=true` re-fetches an answered payment only
+  when the desks match (if both name one). Otherwise no provider call is
+  made and the payment goes to `needs_review` / `desk_changed`, out of the
+  polling set, for a person.
 - `GET/POST payments` answers carry `recipient_name` and `desk_ref`
   (read-only, frozen at creation); `payments/options` and `payments/quote`
   keep the live `recipient_name`. `payment.completed`, `payment.failed`,
@@ -28,10 +42,12 @@ and on the reference-payment facts.
   (reference shape) carry both, read from the payment row; the credit shape
   of `payment.refunded` is unchanged. No event schema version change.
 - Migration `0012_payment_recipient_snapshot`: two columns,
-  `blank=True, default=""`; existing rows read blank = not recorded; no
-  backfill.
-- Known limit (documented in MODULE.md): re-fetches use the scope's current
-  merchant, not the snapshot's desk.
+  `blank=True, default=""`, with database default `''` so the previous
+  release keeps inserting during a rolling deploy; existing rows read blank =
+  not recorded; no backfill.
+- Known limits (documented in MODULE.md): a host that names no `desk_ref`
+  and swaps credentials under the same account id cannot be told apart;
+  refunds use the live merchant without the desk check.
 
 ### Fixed — no lock is held while the provider creates a payment
 
@@ -41,9 +57,11 @@ and on the reference-payment facts.
   took to answer, and the payment row stayed invisible, so a provider
   callback that overtook the create's answer was acknowledged as `unmatched`.
   Every payment view that reaches the provider now opts out of
-  `ATOMIC_REQUESTS`, and `create_payment` / `refund_payment` raise
+  `ATOMIC_REQUESTS`, and `create_payment`, `refund_payment`,
+  `refresh_payment` and `handle_callback` raise
   `payments.ProviderCallInTransaction` when called inside an open
-  transaction. Creation is three phases: the intent row (`created`, no
+  transaction; its message names the remedy (`transaction.non_atomic_requests`
+  or `ProviderCallViewMixin` on the view, or a call after the commit). Creation is three phases: the intent row (`created`, no
   `provider_ref`) commits first, the provider is asked with no transaction
   open (idempotence key = payment id, unchanged), and the answer is applied
   under that payment's row lock only.
@@ -56,8 +74,11 @@ and on the reference-payment facts.
   `poll_payments` re-submits it with its key inside the provider's
   idempotence window and, past the bound (23 h, or
   `PAYMENT_POLL_GIVE_UP_SECONDS` if shorter), moves it to `expired` with
-  reason `provider_unconfirmed` and emits `payment.failed`. A late provider
-  success still lands, as `late_success` for review.
+  reason `provider_unconfirmed` and emits `payment.failed`. The expiry takes
+  the intent's lease in the same UPDATE, so a submit in flight is never
+  expired under it. A provider object that turns up later goes to review:
+  `late_success` when paid, otherwise `late_submit`, and the row is polled
+  until that object is final.
 - The happy path's HTTP answers and facts are byte-for-key what 0.27.1 sent
   (pinned by `tests/test_payment_create_phases.py`).
 

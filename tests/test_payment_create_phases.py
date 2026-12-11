@@ -331,6 +331,43 @@ def test_refund_refuses_to_run_inside_a_callers_transaction(setup):
     assert STATE.ops("refund") == []
 
 
+@pytest.mark.django_db(transaction=True)
+def test_refresh_and_callback_refuse_to_run_inside_a_callers_transaction(setup):
+    _invoice_b()
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        _create(key="k-tx-f")
+    intent = Payment.objects.get()
+    Payment.objects.filter(pk=intent.pk).update(next_check_at=timezone.now())
+    with pytest.raises(payments.ProviderCallInTransaction) as refused:
+        with transaction.atomic():
+            payments.refresh_payment(Payment.objects.get(pk=intent.pk))
+    assert "non_atomic_requests" in str(refused.value) and "on_commit" in str(refused.value)
+    with pytest.raises(payments.ProviderCallInTransaction):
+        with transaction.atomic():
+            _callback("", payment_id=str(intent.pk))
+    assert len(STATE.ops("create")) == 1 and STATE.ops("fetch") == []
+    # The library's own callers run outside a transaction: the polling task
+    # and the detail view under ATOMIC_REQUESTS reach the provider.
+    from stapel_billing import tasks
+
+    assert tasks.poll_payments()["changed"] == 1
+    assert len(STATE.ops("create")) == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_refresh_view_reaches_the_provider_under_atomic_requests(setup, atomic_requests):
+    _invoice_b()
+    conf = dict(setup.STAPEL_BILLING)
+    conf["PAYMENT_REFRESH_MIN_SECONDS"] = 0
+    setup.STAPEL_BILLING = conf
+    client, user = _api_client("payer-v")
+    payment, _ = _create(payer=str(user.pk), key="k-tx-v")
+    STATE.set_status(payment.provider_ref, "succeeded")
+    assert client.get(f"{BASE}/{payment.pk}?refresh=true").json()["status"] == "succeeded"
+    assert len(STATE.ops("fetch")) == 1
+
+
 def test_payment_views_that_reach_the_provider_opt_out_of_atomic_requests():
     from django.urls import resolve
 
@@ -470,6 +507,137 @@ def test_an_expired_intent_still_takes_a_late_provider_success(setup, monkeypatc
     payment.refresh_from_db()
     assert payment.status == "succeeded" and payment.needs_review
     assert payment.review_reason == "late_success"
+
+
+@pytest.mark.django_db
+def test_the_expiry_waits_for_a_submit_in_flight(setup, monkeypatch, events):
+    """The bound passes while a replay's provider call is in flight and the
+    payer's app asks for a refresh: the expiry needs the lease, so it waits,
+    and the provider object is not orphaned on an expired row."""
+    _invoice_b()
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        _create(key="k-race")
+    payment = Payment.objects.get()
+    bound = payments._intent_bound()
+    Payment.objects.filter(pk=payment.pk).update(created_at=timezone.now() - bound + timedelta(seconds=1))
+    real = FakeProvider.create_payment
+    racer = {}
+
+    def slow_create(provider, *, merchant, request):
+        Payment.objects.filter(pk=payment.pk).update(
+            created_at=timezone.now() - bound - timedelta(seconds=2))
+        racer["outcome"] = payments.refresh_payment(Payment.objects.get(pk=payment.pk))
+        return real(provider, merchant=merchant, request=request)
+
+    monkeypatch.setattr(FakeProvider, "create_payment", slow_create)
+    _create(key="k-race")
+    monkeypatch.undo()
+    payment.refresh_from_db()
+    assert racer["outcome"] == "in_progress"
+    assert payment.status == "pending" and payment.provider_ref
+    assert payment.next_check_at is not None
+    assert [n for n, _ in _ref_events(events)] == []
+    STATE.set_status(payment.provider_ref, "succeeded")
+    Payment.objects.filter(pk=payment.pk).update(next_check_at=timezone.now() - timedelta(seconds=1))
+    assert payments.poll_payments()["due"] == 1
+    payment.refresh_from_db()
+    assert payment.status == "succeeded" and not payment.needs_review
+    assert [n for n, _ in _ref_events(events)] == ["payment.completed"]
+
+
+@pytest.mark.django_db
+def test_a_late_object_on_an_expired_intent_is_reviewed_and_measured_to_the_end(
+        setup, monkeypatch, events):
+    _invoice_b()
+    _crash_in_phase_three(monkeypatch)
+    with pytest.raises(SystemExit):
+        _create(key="k-late-open")
+    monkeypatch.undo()
+    payment = Payment.objects.get()
+    (ref,) = STATE.objects
+    _age(payment, hours=24)
+    payments.poll_payments()
+    payment.refresh_from_db()
+    assert payment.status == "expired" and payment.next_check_at is None
+
+    # The provider object turns up, still open: review, and keep measuring.
+    assert _callback(ref, payment_id=str(payment.id)) == (200, "review")
+    payment.refresh_from_db()
+    assert (payment.status, payment.provider_ref, payment.needs_review, payment.review_reason) == (
+        "expired", ref, True, "late_submit")
+    assert payment.next_check_at is not None
+    Payment.objects.filter(pk=payment.pk).update(next_check_at=timezone.now() - timedelta(seconds=1))
+    assert payments.poll_payments()["due"] == 1
+    payment.refresh_from_db()
+    assert payment.status == "expired" and payment.next_check_at is not None
+
+    # The payer paid it: the status follows the money, a person is told again.
+    STATE.set_status(ref, "succeeded")
+    Payment.objects.filter(pk=payment.pk).update(next_check_at=timezone.now() - timedelta(seconds=1))
+    payments.poll_payments()
+    payment.refresh_from_db()
+    assert (payment.status, payment.review_reason, payment.next_check_at) == (
+        "succeeded", "late_success", None)
+    assert [(n, p.get("review_reason")) for n, p in _ref_events(events)] == [
+        ("payment.failed", None), ("payment.needs_review", "late_submit"),
+        ("payment.needs_review", "late_success")]
+    assert payments.poll_payments()["due"] == 0
+
+
+@pytest.mark.django_db
+def test_a_late_object_that_ends_unpaid_leaves_the_polling_set(setup, monkeypatch, events):
+    _invoice_b()
+    _crash_in_phase_three(monkeypatch)
+    with pytest.raises(SystemExit):
+        _create(key="k-late-end")
+    monkeypatch.undo()
+    payment = Payment.objects.get()
+    (ref,) = STATE.objects
+    _age(payment, hours=24)
+    payments.poll_payments()
+    _callback(ref, payment_id=str(payment.id))
+    STATE.set_status(ref, "cancelled")
+    Payment.objects.filter(pk=payment.pk).update(next_check_at=timezone.now() - timedelta(seconds=1))
+    payments.poll_payments()
+    payment.refresh_from_db()
+    assert (payment.status, payment.review_reason, payment.next_check_at) == (
+        "expired", "late_submit", None)
+    assert payments.poll_payments()["due"] == 0
+
+
+@pytest.mark.django_db
+def test_an_expiry_from_a_stale_read_spares_a_row_the_provider_answered(setup, monkeypatch):
+    _invoice_b()
+    _crash_in_phase_three(monkeypatch)
+    with pytest.raises(SystemExit):
+        _create(key="k-stale")
+    monkeypatch.undo()
+    stale = Payment.objects.get()
+    (ref,) = STATE.objects
+    STATE.set_status(ref, "created")
+    _callback(ref, payment_id=str(stale.id))        # ties the object; still "created"
+    _age(stale, hours=24)
+    stale.created_at = Payment.objects.get(pk=stale.pk).created_at
+    payments.refresh_payment(stale)                  # read before the callback landed
+    row = Payment.objects.get(pk=stale.pk)
+    assert (row.status, row.provider_ref) == ("created", ref)
+
+
+@pytest.mark.django_db
+def test_a_refusal_does_not_fail_a_payment_a_callback_already_opened(setup, monkeypatch, events):
+    _invoice_b()
+    real = FakeProvider.create_payment
+
+    def answered_then_refused(provider, *, merchant, request):
+        snapshot = real(provider, merchant=merchant, request=request)
+        _callback(snapshot.provider_ref, payment_id=request.payment_id)
+        raise payments.ProviderRejected("invalid_request", "refused")
+
+    monkeypatch.setattr(FakeProvider, "create_payment", answered_then_refused)
+    payment, _ = _create(key="k-open-rej")
+    assert payment.status == "pending" and payment.provider_ref
+    assert [n for n, _ in _ref_events(events)] == []
 
 
 @pytest.mark.django_db

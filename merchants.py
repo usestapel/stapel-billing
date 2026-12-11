@@ -14,6 +14,7 @@ traceback that prints a merchant does not print the key.
 """
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional
@@ -21,8 +22,19 @@ from typing import Any, Mapping, Optional
 #: Methods a merchant offers when its configuration names none.
 DEFAULT_METHODS = ("sbp", "card", "sberpay")
 
+logger = logging.getLogger(__name__)
+
 #: Width of ``Payment.desk_ref``.
 DESK_REF_MAX_LENGTH = 64
+
+#: A ``desk_ref`` and a secret may not contain one another; the check
+#: applies to the contained one only from this length, so a short secret
+#: (or desk_ref) does not refuse ordinary values by coincidence.
+SECRET_OVERLAP_MIN_LENGTH = 8
+
+
+class InvalidMerchant(ValueError):
+    """A merchant's configuration breaks a rule (the message names no value)."""
 
 
 @dataclass(frozen=True)
@@ -44,7 +56,8 @@ class Merchant:
         options: Provider-specific options (confirmation type per method …).
         desk_ref: The host's opaque, stable id of the cash desk (provider
             connection) behind this merchant, at most 64 characters; copied
-            onto every payment created through it. Never a secret.
+            onto every payment created through it. Never a secret, and
+            neither contains the other (``SECRET_OVERLAP_MIN_LENGTH``).
     """
 
     provider: str
@@ -61,11 +74,20 @@ class Merchant:
 
     def __post_init__(self):
         if not isinstance(self.desk_ref, str) or len(self.desk_ref) > DESK_REF_MAX_LENGTH:
-            raise ValueError(
+            raise InvalidMerchant(
                 f"Merchant.desk_ref must be a string of at most {DESK_REF_MAX_LENGTH} characters"
             )
-        if self.desk_ref and self.desk_ref == self.secret:
-            raise ValueError("Merchant.desk_ref must not be the merchant's secret")
+        if _overlaps(self.desk_ref, str(self.secret or "")):
+            raise InvalidMerchant("Merchant.desk_ref must not be or contain the merchant's secret")
+
+
+def _overlaps(desk_ref: str, secret: str) -> bool:
+    if not desk_ref or not secret:
+        return False
+    if desk_ref == secret:
+        return True
+    short, long_ = sorted((desk_ref, secret), key=len)
+    return len(short) >= SECRET_OVERLAP_MIN_LENGTH and short in long_
 
 
 def merchant_from_mapping(raw: Mapping[str, Any]) -> Merchant:
@@ -119,15 +141,22 @@ def resolve_merchant(scope_key: str) -> Optional[Merchant]:
     """The merchant for *scope_key*, through ``MERCHANT_RESOLVER``.
 
     The resolver may return a :class:`Merchant`, a mapping, or ``None``.
+    A merchant that breaks a rule (:class:`InvalidMerchant`) is no
+    merchant: ``None``, the "payments unavailable" answer of every caller,
+    and an error log that names the scope and the rule, never the value.
     """
     from .conf import billing_settings
 
     resolver = billing_settings.MERCHANT_RESOLVER
-    result = resolver(scope_key)
-    if result is None or isinstance(result, Merchant):
-        return result
-    if isinstance(result, Mapping):
-        return merchant_from_mapping(result)
+    try:
+        result = resolver(scope_key)
+        if result is None or isinstance(result, Merchant):
+            return result
+        if isinstance(result, Mapping):
+            return merchant_from_mapping(result)
+    except InvalidMerchant as exc:
+        logger.error("billing: invalid merchant for scope %s: %s", scope_key, exc)
+        return None
     raise TypeError(
         f"MERCHANT_RESOLVER returned {type(result).__name__}; expected a "
         "Merchant, a mapping or None"
@@ -137,7 +166,9 @@ def resolve_merchant(scope_key: str) -> Optional[Merchant]:
 __all__ = [
     "DEFAULT_METHODS",
     "DESK_REF_MAX_LENGTH",
+    "InvalidMerchant",
     "Merchant",
+    "SECRET_OVERLAP_MIN_LENGTH",
     "merchant_from_mapping",
     "resolve_merchant",
     "settings_merchant_resolver",

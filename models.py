@@ -1038,10 +1038,12 @@ PAYMENT_FROZEN_FIELDS = ("recipient_name", "desk_ref")
 class PaymentQuerySet(models.QuerySet):
     """Refuses bulk writes of the frozen snapshot columns.
 
-    Covers ``Payment.objects.filter(...).update()`` and ``bulk_update`` —
-    the paths this library itself uses for bulk writes. Not covered: raw
-    SQL, ``_base_manager`` / a host's own manager on another queryset
-    class, and historical models in migrations.
+    Covers ``Payment.objects.filter(...).update()``, ``bulk_update`` and
+    the upsert form of ``bulk_create`` (``update_conflicts`` naming them).
+    Not covered: raw SQL, ``_base_manager`` / a host's own manager on
+    another queryset class, historical models in migrations, and
+    ``save(force_update=True)`` on an instance built by hand rather than
+    read (it carries no loaded snapshot to compare with).
     """
 
     def update(self, **kwargs):
@@ -1055,6 +1057,12 @@ class PaymentQuerySet(models.QuerySet):
         if frozen:
             raise FrozenFieldError(f"Payment.{', '.join(frozen)} is fixed at creation")
         return super().bulk_update(objs, fields, batch_size=batch_size)
+
+    def bulk_create(self, objs, *args, **kwargs):
+        frozen = sorted(set(kwargs.get("update_fields") or ()) & set(PAYMENT_FROZEN_FIELDS))
+        if kwargs.get("update_conflicts") and frozen:
+            raise FrozenFieldError(f"Payment.{', '.join(frozen)} is fixed at creation")
+        return super().bulk_create(objs, *args, **kwargs)
 
 
 class Payment(models.Model):
@@ -1102,10 +1110,10 @@ class Payment(models.Model):
     request_fingerprint = models.CharField(max_length=64)
     #: Frozen at creation from the scope's merchant (``Merchant.recipient_name``):
     #: who the payer paid. Blank = not recorded (rows written before it existed).
-    recipient_name = models.CharField(max_length=255, blank=True, default="")
+    recipient_name = models.CharField(max_length=255, blank=True, default="", db_default="")
     #: Frozen at creation: the host's opaque id of the cash desk (provider
     #: connection) the payment was created through (``Merchant.desk_ref``).
-    desk_ref = models.CharField(max_length=64, blank=True, default="")
+    desk_ref = models.CharField(max_length=64, blank=True, default="", db_default="")
     return_url = models.CharField(max_length=2048, blank=True, default="")
     description = models.CharField(max_length=255, blank=True, default="")
     #: What the payer opens: ``{"type": "redirect"|"qr", "url": ..., "qr_payload": ...}``.

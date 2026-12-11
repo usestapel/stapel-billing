@@ -14,6 +14,7 @@ import logging
 import pytest
 from django.core import checks
 from django.db import connection
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from stapel_billing import payments
@@ -101,8 +102,13 @@ ORIGINAL = ("Recipient B", DESK_1, "Recipient B", DESK_1)
 
 
 def _reconfigure(settings):
-    """The host edits the scope's merchant: another desk, another name."""
-    _merchants(settings, desk_ref=DESK_2, recipient_name="Renamed Recipient")
+    """The host renames the scope's merchant (same desk)."""
+    _merchants(settings, recipient_name="Renamed Recipient")
+
+
+def _replace_desk(settings, **more):
+    """The host puts another desk behind the scope."""
+    _merchants(settings, desk_ref=DESK_2, recipient_name="Renamed Recipient", **more)
 
 
 # ─── Written once, at creation ───────────────────────────────────────
@@ -117,21 +123,53 @@ def test_the_snapshot_is_taken_at_creation_and_survives_reconfiguration(setup):
 
 def test_a_replay_after_reconfiguration_returns_the_original_payment(setup):
     payment, _ = _create(key="k-replay")
-    _reconfigure(setup)
+    _replace_desk(setup, account_id=OTHER_SHOP, secret=OTHER_SECRET)
     again, created = _create(key="k-replay")
     assert created is False and again.id == payment.id
     assert _snapshot(again) == ORIGINAL
     assert Payment.objects.count() == 1
+    assert [c["account"] for c in STATE.ops("create")] == [host.SHOP_B]
 
 
-def test_a_replay_of_an_unanswered_intent_keeps_its_snapshot(setup):
+def test_a_replay_of_an_unanswered_intent_keeps_its_snapshot(setup, events):
+    """A renamed merchant is still the same desk: the intent is re-submitted."""
     STATE.fail_next = ["transport"]
     with pytest.raises(payments.PaymentError):
         _create(key="k-int")
     _reconfigure(setup)
-    again, created = _create(key="k-int")      # re-submitted now, through the live desk
-    assert created is False and again.provider_ref
+    again, created = _create(key="k-int")
+    assert created is False and again.provider_ref and not again.needs_review
     assert _snapshot(again) == ORIGINAL
+
+
+def test_a_replay_of_an_unanswered_intent_after_a_desk_change_asks_nobody(setup, events):
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        _create(key="k-int")
+    _replace_desk(setup)
+    again, created = _create(key="k-int")
+    row = Payment.objects.get(pk=again.pk)
+    assert created is False and len(STATE.ops("create")) == 1
+    assert (row.status, row.provider_ref, row.needs_review, row.review_reason) == (
+        "created", "", True, "desk_changed")
+    assert row.next_check_at is None and _snapshot(row) == ORIGINAL
+    assert [(n, p["review_reason"], p["desk_ref"]) for n, p in _ref_events(events)] == [
+        ("payment.needs_review", "desk_changed", DESK_1)]
+    # Held for a person: no replay, poll or refresh takes it anywhere.
+    _create(key="k-int")
+    payments.poll_payments()
+    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "review"
+    Payment.objects.filter(pk=row.pk).update(created_at=row.created_at - payments.RESUBMIT_WINDOW * 2)
+    payments.refresh_payment(Payment.objects.get(pk=row.pk))
+    row.refresh_from_db()
+    assert (row.status, row.needs_review) == ("created", True)
+    # Not even once the original desk is back: a person has it now.
+    _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+    Payment.objects.filter(pk=row.pk).update(created_at=timezone.now())
+    _create(key="k-int")
+    payments.refresh_payment(Payment.objects.get(pk=row.pk))
+    assert Payment.objects.get(pk=row.pk).status == "created"
+    assert len(STATE.ops("create")) == 1 and len(_ref_events(events)) == 1
 
 
 def test_fetch_does_not_change_the_snapshot(setup):
@@ -184,6 +222,11 @@ def test_the_model_refuses_to_change_the_snapshot(setup):
         Payment.objects.filter(pk=payment.pk).update(desk_ref=DESK_2)
     with pytest.raises(billing_models.FrozenFieldError):
         Payment.objects.bulk_update([row], ["recipient_name"])
+    upsert = Payment.objects.get(pk=payment.pk)
+    upsert.desk_ref = DESK_2
+    with pytest.raises(billing_models.FrozenFieldError):
+        Payment.objects.bulk_create([upsert], update_conflicts=True, unique_fields=["id"],
+                                    update_fields=["desk_ref"])
     assert _snapshot(payment) == ORIGINAL
 
 
@@ -227,8 +270,8 @@ def test_every_reference_fact_carries_the_snapshot_from_the_row(setup, events):
     assert seen == {
         "payment.completed": [("Recipient B", DESK_1)],
         "payment.refunded": [("Recipient B", DESK_1)],
-        "payment.failed": [("Renamed Recipient", DESK_2)],
-        "payment.needs_review": [("Renamed Recipient", DESK_2)],
+        "payment.failed": [("Renamed Recipient", DESK_1)],
+        "payment.needs_review": [("Renamed Recipient", DESK_1)],
     }
 
 
@@ -257,6 +300,35 @@ def test_the_merchant_desk_ref_is_validated():
         Merchant(provider="fake", desk_ref="x" * 65)
     with pytest.raises(ValueError):
         Merchant(provider="fake", secret=OTHER_SECRET, desk_ref=OTHER_SECRET)
+
+
+def test_a_desk_ref_never_contains_the_secret_nor_the_reverse():
+    secret = "s3cr3t-value"
+    for desk_ref in ("x-" + secret, secret + "-1", secret[1:10]):
+        with pytest.raises(ValueError):
+            Merchant(provider="fake", secret=secret, desk_ref=desk_ref)
+    # Below SECRET_OVERLAP_MIN_LENGTH a coincidence is not a leak.
+    assert Merchant(provider="fake", secret="abc", desk_ref="desk-abc-1").desk_ref == "desk-abc-1"
+    assert Merchant(provider="fake", secret=secret, desk_ref="cr3t").desk_ref == "cr3t"
+
+
+@pytest.mark.parametrize("bad", [12345, "x" * 65, "Recipient-" + host.SECRET_B],
+                         ids=["not_a_string", "too_long", "contains_the_secret"])
+def test_an_invalid_resolver_answer_is_an_unavailable_merchant(setup, caplog, bad):
+    payment, _ = _create()
+    _merchants(setup, desk_ref=bad)
+    STATE.set_status(payment.provider_ref, "succeeded")
+    caplog.set_level(logging.ERROR)
+    assert _callback(payment.provider_ref) == (503, "error")
+    with pytest.raises(payments.ProviderUnavailable):
+        payments.refresh_payment(Payment.objects.get(pk=payment.pk))
+    with pytest.raises(payments.PaymentError) as refused:
+        _create(key="k-other")
+    assert refused.value.status == 409
+    assert Payment.objects.get(pk=payment.pk).status == "pending"
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "invalid merchant for scope" in text
+    assert str(bad) not in text and host.SECRET_B not in text
 
 
 def test_a_bad_desk_ref_in_merchants_fails_the_boot_check(setup):
@@ -313,19 +385,63 @@ def test_two_desks_in_one_scope_never_settle_each_others_payments(setup):
     desks.clear()
 
 
-def test_a_replaced_desk_is_read_with_the_current_credentials(setup):
-    """Characterisation (known limit): the re-fetch uses the scope's CURRENT
-    merchant, not the snapshot's desk. A desk replaced by one that cannot see
-    the old object leaves the payment open and the callback answered 503."""
+def test_a_lost_answer_then_another_account_opens_no_second_provider_payment(setup, events):
+    """Desk 1 created the object, its answer was lost; the scope now has a
+    desk at another account. The replay asks nobody, desk 1's callback is
+    not fetched with desk 2's credentials, and no fact names a false desk."""
+    STATE.fail_next = ["lost"]
+    with pytest.raises(payments.PaymentError):
+        _create(key="k-6a")
+    _replace_desk(setup, account_id=OTHER_SHOP, secret=OTHER_SECRET)
+    again, _ = _create(key="k-6a")
+    assert sorted(o["account_id"] for o in STATE.objects.values()) == [host.SHOP_B]
+    (desk_1_object,) = STATE.objects
+    STATE.set_status(desk_1_object, "succeeded")
+    assert _callback(desk_1_object, payment_id=str(again.pk)) == (200, "review")
+    assert STATE.ops("fetch") == []
+    row = Payment.objects.get(pk=again.pk)
+    assert (row.status, row.needs_review, row.review_reason) == ("created", True, "desk_changed")
+    assert [(n, p["desk_ref"]) for n, p in _ref_events(events)] == [
+        ("payment.needs_review", DESK_1)]
+
+
+def test_another_desk_at_the_same_account_is_not_used_for_a_resubmit(setup, events):
+    """Two desks (credentials) on one provider account: the account check
+    alone cannot see it, the desk does."""
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        _create(key="k-6b")
+    _merchants(setup, desk_ref=DESK_2, secret=OTHER_SECRET)
+    again, _ = _create(key="k-6b")
+    assert [c["secret"] == OTHER_SECRET for c in STATE.ops("create")] == [False]
+    row = Payment.objects.get(pk=again.pk)
+    assert (row.status, row.review_reason) == ("created", "desk_changed")
+    assert "payment.completed" not in [n for n, _ in _ref_events(events)]
+
+
+def test_a_replaced_desk_is_never_asked_with_the_other_credentials(setup, events):
+    """A payment the provider answered, its desk replaced: no fetch with the
+    new desk's credentials; the payment goes to review (``desk_changed``)."""
     payment, _ = _create()
-    _merchants(setup, desk_ref=DESK_2, account_id=OTHER_SHOP, secret=OTHER_SECRET)
+    _replace_desk(setup, account_id=OTHER_SHOP, secret=OTHER_SECRET)
     STATE.set_status(payment.provider_ref, "succeeded")
-    assert _callback(payment.provider_ref) == (503, "error")
-    assert STATE.ops("fetch")[-1]["account"] == OTHER_SHOP
+    assert _callback(payment.provider_ref) == (200, "review")
+    assert payments.refresh_payment(Payment.objects.get(pk=payment.pk)) == "review"
+    assert STATE.ops("fetch") == []
     row = Payment.objects.get(pk=payment.pk)
-    assert row.status == "pending" and row.desk_ref == DESK_1
-    with pytest.raises(payments.ProviderUnavailable):
-        payments.refresh_payment(row)
+    assert (row.status, row.needs_review, row.review_reason, row.desk_ref) == (
+        "pending", True, "desk_changed", DESK_1)
+    assert [n for n, _ in _ref_events(events)] == ["payment.needs_review"]
+
+
+def test_a_payment_without_a_desk_is_still_fetched_by_the_account(setup):
+    """Known limit: with no desk on one side, only the measured account is
+    compared (``recipient_mismatch``)."""
+    _merchants(setup, desk_ref="")
+    payment, _ = _create()
+    _merchants(setup, desk_ref=DESK_2)
+    STATE.set_status(payment.provider_ref, "succeeded")
+    assert _callback(payment.provider_ref) == (200, "applied")
 
 
 # ─── No secret anywhere ───────────────────────────────────────────────
@@ -381,6 +497,15 @@ def test_the_migration_leaves_old_rows_not_recorded(settings):
     assert (row.recipient_name, row.desk_ref) == ("", "")
     assert [type(op).__name__ for op in migration.operations] == ["AddField", "AddField"]
     assert all(op.field.default == "" and not op.field.null for op in migration.operations)
+
+    # Rolling deploy: the previous release, which does not know the two
+    # columns, still inserts after 0012 (its INSERT names neither).
+    OldPayment.objects.create(
+        payer_id="u-n-1", scope_key=host.SCOPE_B, provider="fake", method="sbp",
+        currency="RUB", amount_minor=1, idempotency_key="n-1", request_fingerprint="x",
+    )
+    row = Payment.objects.get(idempotency_key="n-1")
+    assert (row.recipient_name, row.desk_ref) == ("", "")
 
 
 def test_the_admin_shows_the_snapshot_read_only(rf):

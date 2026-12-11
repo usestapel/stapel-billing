@@ -429,23 +429,31 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
   answers with the object it already holds, or creates it). Past the bound
   (`RESUBMIT_WINDOW`, 23 h, or `PAYMENT_POLL_GIVE_UP_SECONDS` if shorter)
   nothing is re-sent: the intent becomes `expired` with reason
-  `provider_unconfirmed` and `payment.failed` is emitted. A provider success
-  arriving later still matches by the payment id and lands as
-  `late_success` → `needs_review`.
+  `provider_unconfirmed` and `payment.failed` is emitted. The expiry takes
+  the lease in the same conditional UPDATE, so an intent whose submit is in
+  flight is not expired. A provider object that turns up later still matches
+  by the payment id and goes to `needs_review`: `late_success` when paid,
+  otherwise `late_submit` — the row stays `expired` and in the polling set
+  until that object is final (a later success then moves it to
+  `late_success` with a second `payment.needs_review`).
 - **Phase 3 is the state machine.** A callback that settled the payment
   first wins; the create's older answer is recorded as `stale`.
-- **No caller transaction.** `create_payment` and `refund_payment` raise
+- **No caller transaction.** `create_payment`, `refund_payment`,
+  `refresh_payment` and `handle_callback` raise
   `payments.ProviderCallInTransaction` inside an open `transaction.atomic()`
   or with autocommit off (rows would stay invisible and locked for the whole
   provider call). Every payment view that reaches the provider opts out of
-  `ATOMIC_REQUESTS` (`payment_views.ProviderCallViewMixin`).
+  `ATOMIC_REQUESTS` (`payment_views.ProviderCallViewMixin`); a host view
+  uses the mixin or `transaction.non_atomic_requests`, and code in a
+  transaction calls them from `transaction.on_commit`. The wrapping blocks
+  of Django's `TestCase` and pytest-django's `db` fixture do not count.
 
 ### Seams
 
 | Key | Default | Contract |
 |---|---|---|
 | `REFERENCE_TYPES` | `{}` | MERGE `{type: {"quote_function": "<comm fn>" \| "quote_callable": "<dotted>", "allow_repeat_payments": bool, "single_item_only": bool}}`. `single_item_only` (since 0.26.1, default false): the type's consumers read only the single-reference fact shape, so the type is refused in a multi-item payment (400 `payment_items_single_only`, `data.reference_types`) instead of being paid and never settled. The quote receives `{reference_type, reference_key, payer_id}` and answers `{payable, amount_minor:int, currency, scope_key, description, facets:{k:v}, reason}`. Access is the host's: a reference the payer may not pay answers `payable: false, reason: "forbidden"`. A payable answer without an integer amount, a currency or a scope is "unmeasured" → 503, nothing created. |
-| `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options, desk_ref)`; `secret` is `repr=False`, never persisted, never logged. `desk_ref` (Unreleased): the host's opaque id of the cash desk, a string of at most 64 characters, never a secret (`ValueError` otherwise; `E109` for a `MERCHANTS` entry). `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`). |
+| `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options, desk_ref)`; `secret` is `repr=False`, never persisted, never logged. `desk_ref` (Unreleased): the host's opaque id of the cash desk, a string of at most 64 characters; it may not equal the secret, and neither may contain the other once the contained one is at least `SECRET_OVERLAP_MIN_LENGTH` (8) characters long (`merchants.InvalidMerchant`, a `ValueError`; `E109` for a `MERCHANTS` entry). A resolver answer that breaks these rules is treated as no merchant on every path, logged with the scope and the rule but not the value. `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`; a callback answers 503). |
 | `MERCHANTS` | `{}` | For the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options, desk_ref}}`; `secret_env` names an env var read per call. |
 | `REFERENCE_PROVIDERS` | `{}` | MERGE `{name: dotted PaymentProvider}` over the registered adapters and the built-ins (`providers/registry.py`). |
 | `PAYMENT_SCOPE_PROVIDER` | `stapel_billing.payments.StaffPaymentScopeProvider` | `has_capability(request, scope_key, capability) -> bool` (no_env). Default: staff only (fail-closed). A host answers from its membership/roles. |
@@ -481,22 +489,37 @@ columns existed; no backfill). The admin shows both read-only.
 
 Enforced in the model: `Payment.save()` refuses a change of either column
 on an existing row (`models.FrozenFieldError`), and
-`Payment.objects....update()` / `bulk_update()` refuse to write them. Not
-enforced: raw SQL, `Payment._base_manager` or a host's own queryset class,
-migrations' historical models.
+`Payment.objects....update()` / `bulk_update()` / `bulk_create(update_conflicts=True,
+update_fields=[...])` refuse to write them. Not protected: raw SQL,
+`Payment._base_manager` or a host's own queryset class, migrations'
+historical models, and `save(force_update=True)` on an instance built by
+hand with an existing pk (it has no loaded snapshot to compare with, and
+the guard does not spend a query per save to fetch one).
+
+The columns carry a database default `''` as well, so the previous release
+can still insert during a rolling deploy.
+
+**The live desk is checked before the provider is asked.** Before any call
+that submits or re-submits an intent (a replay, the poll, `?refresh=true`)
+the scope's live merchant is compared with the payment on `provider`,
+`merchant_account_id`, `test` and `desk_ref`; before a re-fetch of a payment
+the provider already answered (callback, poll, `?refresh=true`) on
+`desk_ref`, when both name one. On a difference no provider call is made:
+the payment gets `needs_review` / `desk_changed` (one `payment.needs_review`),
+leaves the polling set, and stays as it is for a person — an intent held
+this way is neither re-submitted nor expired. A replay of a payment the
+provider answered returns it as before, whatever the live desk.
 
 Known limits:
 
 - The resolver receives only `scope_key`; with several desks per scope,
   choosing one is the host's business (its resolver returns the chosen
   desk's merchant).
-- Re-fetches (callback, poll, `?refresh=true`, capture, refunds) use the
-  scope's CURRENT merchant, not the desk in the snapshot. A desk replaced by
-  one with another account: a provider that cannot see the old object with
-  the new credentials answers "unavailable" (callback 503, the payment stays
-  open, the poll keeps backing off); one that can see it but reports another
-  account raises `needs_review` / `recipient_mismatch`. Credentials for a
-  past desk have no seam yet.
+- A host that names no `desk_ref` and swaps credentials under the same
+  account id cannot be told apart: the re-fetch uses the new credentials and
+  only the measured account is compared (`recipient_mismatch`).
+- Refunds use the scope's live merchant without the desk check. Credentials for a past desk have no seam yet: a payment held as
+  `desk_changed` is settled by a person at the provider.
 
 ### Provider interface additions (`providers/base.py`)
 
@@ -537,6 +560,8 @@ reordering (`stale`, ignored). Contradictions raise `needs_review` once, with
 | succeeded, measured amount/currency/merchant differ (or amount not measured) | open | `succeeded` + `amount_mismatch` / `currency_mismatch` / `recipient_mismatch` |
 | succeeded, another succeeded payment already paid one of the references | open | `succeeded` + `repeat_reference_payment` (opt out per type: `allow_repeat_payments`) |
 | succeeded | failed / cancelled / expired | `succeeded` (the money is real) + `late_success` |
+| anything but succeeded, first answer | expired as `provider_unconfirmed` | stays `expired` + `late_submit`; polled until the object is final |
+| (no call made) | any, the live desk differs | unchanged + `desk_changed` |
 | failed / cancelled / expired | succeeded | stays `succeeded` + `status_after_success` |
 | held for capture at another amount | open | stays `pending`, not captured, `held_amount_mismatch` |
 

@@ -101,7 +101,7 @@ class PaymentResponse:
     ``needs_review`` marks a provider answer that contradicted the record
     (``review_reason``: late_success, amount_mismatch, currency_mismatch,
     recipient_mismatch, status_after_success, repeat_reference_payment,
-    held_amount_mismatch).
+    held_amount_mismatch, late_submit, desk_changed).
 
     Attributes:
         id: Payment UUID.
