@@ -1,0 +1,30 @@
+"""Payment.recipient_name and Payment.desk_ref: who was paid, through which
+desk, frozen at creation.
+
+Expand-only: two columns with a constant default (no table rewrite on
+PostgreSQL 11+). Existing rows read as blank = not recorded; no
+backfill — the configuration at upgrade time is not what those payments
+were made under.
+"""
+
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+
+    dependencies = [
+        ('billing', '0011_reference_payments'),
+    ]
+
+    operations = [
+        migrations.AddField(
+            model_name='payment',
+            name='recipient_name',
+            field=models.CharField(blank=True, default='', max_length=255),
+        ),
+        migrations.AddField(
+            model_name='payment',
+            name='desk_ref',
+            field=models.CharField(blank=True, default='', max_length=64),
+        ),
+    ]

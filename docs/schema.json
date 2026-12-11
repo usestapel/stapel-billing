@@ -1955,6 +1955,14 @@
             "type": "boolean",
             "description": "Mock provider; no money moved"
           },
+          "recipient_name": {
+            "type": "string",
+            "description": "Who was paid, frozen at creation (payments/options and quotes show the live name). Empty = not recorded"
+          },
+          "desk_ref": {
+            "type": "string",
+            "description": "The recipient's cash desk the payment went through, frozen at creation; the host's opaque id. Empty = not recorded"
+          },
           "created_at": {
             "type": "string",
             "description": "ISO 8601"
@@ -1979,6 +1987,7 @@
           "confirmation",
           "created_at",
           "currency",
+          "desk_ref",
           "id",
           "items",
           "method",
@@ -1986,6 +1995,7 @@
           "payer_id",
           "provider",
           "provider_ref",
+          "recipient_name",
           "refunded_minor",
           "review_reason",
           "scope_key",

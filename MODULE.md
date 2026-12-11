@@ -445,8 +445,8 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
 | Key | Default | Contract |
 |---|---|---|
 | `REFERENCE_TYPES` | `{}` | MERGE `{type: {"quote_function": "<comm fn>" \| "quote_callable": "<dotted>", "allow_repeat_payments": bool, "single_item_only": bool}}`. `single_item_only` (since 0.26.1, default false): the type's consumers read only the single-reference fact shape, so the type is refused in a multi-item payment (400 `payment_items_single_only`, `data.reference_types`) instead of being paid and never settled. The quote receives `{reference_type, reference_key, payer_id}` and answers `{payable, amount_minor:int, currency, scope_key, description, facets:{k:v}, reason}`. Access is the host's: a reference the payer may not pay answers `payable: false, reason: "forbidden"`. A payable answer without an integer amount, a currency or a scope is "unmeasured" → 503, nothing created. |
-| `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options)`; `secret` is `repr=False`, never persisted, never logged. `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`). |
-| `MERCHANTS` | `{}` | For the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options}}`; `secret_env` names an env var read per call. |
+| `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options, desk_ref)`; `secret` is `repr=False`, never persisted, never logged. `desk_ref` (Unreleased): the host's opaque id of the cash desk, a string of at most 64 characters, never a secret (`ValueError` otherwise; `E109` for a `MERCHANTS` entry). `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`). |
+| `MERCHANTS` | `{}` | For the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options, desk_ref}}`; `secret_env` names an env var read per call. |
 | `REFERENCE_PROVIDERS` | `{}` | MERGE `{name: dotted PaymentProvider}` over the registered adapters and the built-ins (`providers/registry.py`). |
 | `PAYMENT_SCOPE_PROVIDER` | `stapel_billing.payments.StaffPaymentScopeProvider` | `has_capability(request, scope_key, capability) -> bool` (no_env). Default: staff only (fail-closed). A host answers from its membership/roles. |
 | `PAYMENTS_VIEW_CAPABILITY` / `PAYMENTS_REFUND_CAPABILITY` | `billing.payments.view` / `billing.payments.refund` | Asked of the scope provider for `payments/scope`, other people's `payments/{id}`, and refunds. |
@@ -467,6 +467,36 @@ ProviderPayment, source=)`, `refresh_payment(payment)`,
 outcome)`, `poll_payments()`, `refund_payment(payment_id, idempotency_key=,
 amount_minor=)`, `refresh_refund(refund)`, `record_settlement(payment_id, status, reason)`,
 `filter_payments(qs, ...)`, `drive_mock(payment, outcome)`.
+
+### Recipient snapshot (Unreleased)
+
+`Payment.recipient_name` and `Payment.desk_ref` are copied from the resolved
+merchant in the transaction that writes the intent, and never change: a
+replay with the same key after a configuration change returns the original
+payment with its original snapshot (`desk_ref` is server-resolved and NOT
+part of `request_fingerprint`). Facts and `GET payments/{id}` read the row;
+`payments/options` and `payments/quote` show the LIVE `recipient_name` —
+who the payer would pay now. Blank = not recorded (rows written before the
+columns existed; no backfill). The admin shows both read-only.
+
+Enforced in the model: `Payment.save()` refuses a change of either column
+on an existing row (`models.FrozenFieldError`), and
+`Payment.objects....update()` / `bulk_update()` refuse to write them. Not
+enforced: raw SQL, `Payment._base_manager` or a host's own queryset class,
+migrations' historical models.
+
+Known limits:
+
+- The resolver receives only `scope_key`; with several desks per scope,
+  choosing one is the host's business (its resolver returns the chosen
+  desk's merchant).
+- Re-fetches (callback, poll, `?refresh=true`, capture, refunds) use the
+  scope's CURRENT merchant, not the desk in the snapshot. A desk replaced by
+  one with another account: a provider that cannot see the old object with
+  the new credentials answers "unavailable" (callback 503, the payment stays
+  open, the poll keeps backing off); one that can see it but reports another
+  account raises `needs_review` / `recipient_mismatch`. Credentials for a
+  past desk have no seam yet.
 
 ### Provider interface additions (`providers/base.py`)
 
@@ -515,8 +545,10 @@ reordering (`stale`, ignored). Contradictions raise `needs_review` once, with
 All carry `payment_id, user_id (payer), scope_key, status, amount_minor,
 amount_cents, amount (decimal string), currency, method, provider,
 provider_ref, items[{reference_type, reference_key, amount_minor, amount,
-description, facets}], created_at, test, simulated` (+ `reference_type` /
-`reference_key` when there is exactly one item).
+description, facets}], created_at, test, simulated, recipient_name, desk_ref`
+(+ `reference_type` / `reference_key` when there is exactly one item). The
+last two (Unreleased) come from the payment row's snapshot; refund facts
+take them from the refunded payment.
 
 | Event | When | Extra |
 |---|---|---|

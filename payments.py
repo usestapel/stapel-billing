@@ -479,6 +479,8 @@ def create_payment(
                 request_fingerprint=fingerprint,
                 return_url=url,
                 description=_provider_description(qs.quotes)[:255],
+                recipient_name=(merchant.recipient_name or "")[:255],
+                desk_ref=merchant.desk_ref,
                 test=merchant.test,
                 simulated=merchant.provider == "mock",
                 confirmation={"type": confirmation},
@@ -981,6 +983,8 @@ def _payload(payment) -> dict:
         "created_at": stamp.isoformat(),
         "test": payment.test,
         "simulated": payment.simulated,
+        "recipient_name": payment.recipient_name,
+        "desk_ref": payment.desk_ref,
     }
     if payment.status_reason:
         payload["reason"] = payment.status_reason

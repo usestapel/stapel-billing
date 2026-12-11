@@ -181,6 +181,8 @@ def payment_to_dto(p) -> PaymentResponse:
         refunded_minor=p.refunded_minor,
         test=p.test,
         simulated=p.simulated,
+        recipient_name=p.recipient_name,
+        desk_ref=p.desk_ref,
         created_at=p.created_at.isoformat(),
         updated_at=p.updated_at.isoformat(),
         succeeded_at=_iso(p.succeeded_at),

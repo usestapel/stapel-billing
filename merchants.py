@@ -21,6 +21,9 @@ from typing import Any, Mapping, Optional
 #: Methods a merchant offers when its configuration names none.
 DEFAULT_METHODS = ("sbp", "card", "sberpay")
 
+#: Width of ``Payment.desk_ref``.
+DESK_REF_MAX_LENGTH = 64
+
 
 @dataclass(frozen=True)
 class Merchant:
@@ -39,6 +42,9 @@ class Merchant:
         currency: Settlement currency of the account.
         reason: Why the merchant is disabled (machine word).
         options: Provider-specific options (confirmation type per method …).
+        desk_ref: The host's opaque, stable id of the cash desk (provider
+            connection) behind this merchant, at most 64 characters; copied
+            onto every payment created through it. Never a secret.
     """
 
     provider: str
@@ -51,6 +57,15 @@ class Merchant:
     currency: str = "RUB"
     reason: str = ""
     options: Mapping[str, Any] = field(default_factory=dict)
+    desk_ref: str = ""
+
+    def __post_init__(self):
+        if not isinstance(self.desk_ref, str) or len(self.desk_ref) > DESK_REF_MAX_LENGTH:
+            raise ValueError(
+                f"Merchant.desk_ref must be a string of at most {DESK_REF_MAX_LENGTH} characters"
+            )
+        if self.desk_ref and self.desk_ref == self.secret:
+            raise ValueError("Merchant.desk_ref must not be the merchant's secret")
 
 
 def merchant_from_mapping(raw: Mapping[str, Any]) -> Merchant:
@@ -76,6 +91,7 @@ def merchant_from_mapping(raw: Mapping[str, Any]) -> Merchant:
         currency=str(raw.get("currency") or "RUB").upper(),
         reason=str(raw.get("reason") or ""),
         options=dict(raw.get("options") or {}),
+        desk_ref="" if raw.get("desk_ref") is None else raw.get("desk_ref"),
     )
 
 
@@ -120,6 +136,7 @@ def resolve_merchant(scope_key: str) -> Optional[Merchant]:
 
 __all__ = [
     "DEFAULT_METHODS",
+    "DESK_REF_MAX_LENGTH",
     "Merchant",
     "merchant_from_mapping",
     "resolve_merchant",

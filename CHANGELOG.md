@@ -3,8 +3,35 @@
 ## [Unreleased]
 
 Needs a minor version: `create_payment` and `refund_payment` now refuse to run
-inside a caller's transaction, and an unanswered payment ends as `expired`
-instead of staying `created`.
+inside a caller's transaction, an unanswered payment ends as `expired`
+instead of staying `created`, and `Payment` gains two columns (migration
+`0012`, expand-only). Additive on the wire: two keys on the payment resource
+and on the reference-payment facts.
+
+### Added — who was paid, through which desk, frozen at creation
+
+- `Payment.recipient_name` and `Payment.desk_ref`, copied from the resolved
+  merchant when the payment is written and never changed after: not by a
+  replay of the same key (`desk_ref` is not part of the request
+  fingerprint, so a replay after a configuration change returns the original
+  payment and snapshot), a re-fetch, a callback or a refund. `save()` and the
+  manager's `update()` / `bulk_update()` refuse to change them
+  (`models.FrozenFieldError`); raw SQL cannot be prevented.
+- `Merchant.desk_ref` (optional; also the `desk_ref` key of a `MERCHANTS`
+  entry or of a mapping returned by `MERCHANT_RESOLVER`): the host's opaque
+  id of the cash desk, a string of at most 64 characters, never the secret.
+  A bad value is a `ValueError`, and `E109` for a `MERCHANTS` entry.
+- `GET/POST payments` answers carry `recipient_name` and `desk_ref`
+  (read-only, frozen at creation); `payments/options` and `payments/quote`
+  keep the live `recipient_name`. `payment.completed`, `payment.failed`,
+  `payment.needs_review`, `payment.refunded` and `payment.refund_failed`
+  (reference shape) carry both, read from the payment row; the credit shape
+  of `payment.refunded` is unchanged. No event schema version change.
+- Migration `0012_payment_recipient_snapshot`: two columns,
+  `blank=True, default=""`; existing rows read blank = not recorded; no
+  backfill.
+- Known limit (documented in MODULE.md): re-fetches use the scope's current
+  merchant, not the snapshot's desk.
 
 ### Fixed — no lock is held while the provider creates a payment
 

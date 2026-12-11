@@ -1,0 +1,392 @@
+"""The recipient and cash-desk snapshot a payment keeps from its creation.
+
+``Payment.recipient_name`` and ``Payment.desk_ref`` are copied from the
+resolved merchant in the transaction that writes the payment and never
+change afterwards: not on a replay, a re-fetch, a callback or a refund, and
+not when the host reconfigures the scope's merchant. Facts and the payment
+resource read the row; ``payments/options`` and quotes keep reading the
+live merchant.
+"""
+
+import json
+import logging
+
+import pytest
+from django.core import checks
+from django.db import connection
+from rest_framework.test import APIClient
+
+from stapel_billing import payments
+from stapel_billing.merchants import Merchant, merchant_from_mapping
+from stapel_billing import models as billing_models
+from stapel_billing.models import Payment
+from stapel_billing.payment_views import payment_to_dto
+from stapel_billing.providers.base import ProviderPayment
+from stapel_billing.tests import payment_host as host
+from stapel_billing.tests.fake_provider import SIGNATURE_HEADER, SIGNATURE_OK, STATE
+
+BASE = "/billing/api/v1/payments"
+DESK_1 = "desk-7f3a91"
+DESK_2 = "desk-0c55e2"
+OTHER_SHOP = "100888"
+OTHER_SECRET = "test_Zr5tPq8wLm2nXv4bKc7dJh1fGs9aYe3oUi6Q-w0eRtY"
+
+_SEEN: list = []
+_SUBSCRIBED = False
+
+
+def _subscribe():
+    global _SUBSCRIBED
+    if _SUBSCRIBED:
+        return
+    from stapel_core.comm import subscribe_action
+
+    for name in ("payment.completed", "payment.failed", "payment.needs_review",
+                 "payment.refunded", "payment.refund_failed"):
+        subscribe_action(name, lambda e, n=name: _SEEN.append((n, e.payload)))
+    _SUBSCRIBED = True
+
+
+@pytest.fixture
+def events():
+    _subscribe()
+    _SEEN.clear()
+    return _SEEN
+
+
+def _ref_events(seen):
+    return [(n, p) for n, p in seen if p.get("payment_id")]
+
+
+def _merchants(settings, **scope_b):
+    conf = dict(settings.STAPEL_BILLING)
+    table = dict(conf["MERCHANTS"])
+    table[host.SCOPE_B] = {**table[host.SCOPE_B], **scope_b}
+    conf["MERCHANTS"] = table
+    settings.STAPEL_BILLING = conf
+
+
+@pytest.fixture
+def setup(settings, db):
+    host.reset()
+    settings.STAPEL_BILLING = host.billing_settings(settings.STAPEL_BILLING)
+    settings.STAPEL_POSTURE = host.PROTOTYPE
+    _merchants(settings, desk_ref=DESK_1)
+    STATE.reset()
+    host.add_invoice("inv-b", scope=host.SCOPE_B)
+    return settings
+
+
+def _create(key="k-1", payer="u-1"):
+    return payments.create_payment(
+        payer_id=payer, method="sbp", idempotency_key=key,
+        items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-b"}],
+    )
+
+
+def _callback(ref, payment_id=None):
+    return payments.handle_callback(
+        "fake", body=STATE.notification(ref, payment_id=payment_id),
+        headers={SIGNATURE_HEADER: SIGNATURE_OK}, source_ip="192.0.2.10",
+    )
+
+
+def _snapshot(payment):
+    payment = Payment.objects.get(pk=payment.pk)
+    dto = payment_to_dto(payment)
+    return (payment.recipient_name, payment.desk_ref, dto.recipient_name, dto.desk_ref)
+
+
+ORIGINAL = ("Recipient B", DESK_1, "Recipient B", DESK_1)
+
+
+def _reconfigure(settings):
+    """The host edits the scope's merchant: another desk, another name."""
+    _merchants(settings, desk_ref=DESK_2, recipient_name="Renamed Recipient")
+
+
+# ─── Written once, at creation ───────────────────────────────────────
+
+
+def test_the_snapshot_is_taken_at_creation_and_survives_reconfiguration(setup):
+    payment, created = _create()
+    assert created and _snapshot(payment) == ORIGINAL
+    _reconfigure(setup)
+    assert _snapshot(payment) == ORIGINAL
+
+
+def test_a_replay_after_reconfiguration_returns_the_original_payment(setup):
+    payment, _ = _create(key="k-replay")
+    _reconfigure(setup)
+    again, created = _create(key="k-replay")
+    assert created is False and again.id == payment.id
+    assert _snapshot(again) == ORIGINAL
+    assert Payment.objects.count() == 1
+
+
+def test_a_replay_of_an_unanswered_intent_keeps_its_snapshot(setup):
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        _create(key="k-int")
+    _reconfigure(setup)
+    again, created = _create(key="k-int")      # re-submitted now, through the live desk
+    assert created is False and again.provider_ref
+    assert _snapshot(again) == ORIGINAL
+
+
+def test_fetch_does_not_change_the_snapshot(setup):
+    payment, _ = _create()
+    _reconfigure(setup)
+    STATE.set_status(payment.provider_ref, "succeeded")
+    assert payments.refresh_payment(Payment.objects.get(pk=payment.pk)) == "applied"
+    assert Payment.objects.get(pk=payment.pk).status == "succeeded"
+    assert _snapshot(payment) == ORIGINAL
+
+
+def test_a_callback_does_not_change_the_snapshot(setup):
+    payment, _ = _create()
+    _reconfigure(setup)
+    STATE.set_status(payment.provider_ref, "succeeded")
+    assert _callback(payment.provider_ref) == (200, "applied")
+    assert _snapshot(payment) == ORIGINAL
+
+
+def test_a_refund_does_not_change_the_snapshot(setup, events):
+    payment, _ = _create()
+    STATE.set_status(payment.provider_ref, "succeeded")
+    _callback(payment.provider_ref)
+    _reconfigure(setup)
+    refund = payments.refund_payment(payment.id, idempotency_key="r-1", amount_minor=100000)
+    assert refund.status == "succeeded"
+    assert _snapshot(payment) == ORIGINAL
+    refunded = [p for n, p in _ref_events(events) if n == "payment.refunded"]
+    assert [(p["recipient_name"], p["desk_ref"]) for p in refunded] == [("Recipient B", DESK_1)]
+
+
+def test_the_model_refuses_to_change_the_snapshot(setup):
+    payment, _ = _create()
+    row = Payment.objects.get(pk=payment.pk)
+    row.desk_ref = DESK_2
+    with pytest.raises(billing_models.FrozenFieldError):
+        row.save()
+    row = Payment.objects.get(pk=payment.pk)
+    row.recipient_name = "Someone else"
+    with pytest.raises(billing_models.FrozenFieldError):
+        row.save(update_fields=["recipient_name", "updated_at"])
+    # A save that does not write the snapshot goes through.
+    row.settlement_reason = "checked"
+    row.save(update_fields=["settlement_reason", "updated_at"])
+    deferred = Payment.objects.only("id", "status").get(pk=payment.pk)
+    deferred.desk_ref = DESK_2
+    with pytest.raises(billing_models.FrozenFieldError):
+        deferred.save()
+    with pytest.raises(billing_models.FrozenFieldError):
+        Payment.objects.filter(pk=payment.pk).update(desk_ref=DESK_2)
+    with pytest.raises(billing_models.FrozenFieldError):
+        Payment.objects.bulk_update([row], ["recipient_name"])
+    assert _snapshot(payment) == ORIGINAL
+
+
+# ─── The live merchant, not the snapshot, before a payment exists ────
+
+
+def test_options_and_quote_read_the_live_recipient(setup):
+    payment, _ = _create()
+    _reconfigure(setup)
+    from django.contrib.auth import get_user_model
+
+    client = APIClient()
+    client.force_authenticate(get_user_model().objects.create_user(username="p", password="pw"))
+    options = client.get(f"{BASE}/options", {"scope_key": host.SCOPE_B}).json()
+    quote = client.post(f"{BASE}/quote", {"items": [
+        {"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-b"}]}, format="json").json()
+    assert options["recipient_name"] == quote["recipient_name"] == "Renamed Recipient"
+    assert "desk_ref" not in options and "desk_ref" not in quote
+    assert _snapshot(payment) == ORIGINAL
+
+
+# ─── Facts ────────────────────────────────────────────────────────────
+
+
+def test_every_reference_fact_carries_the_snapshot_from_the_row(setup, events):
+    completed, _ = _create(key="k-ok")
+    STATE.set_status(completed.provider_ref, "succeeded")
+    _reconfigure(setup)                          # facts read the row, not the merchant
+    _callback(completed.provider_ref)
+    payments.refund_payment(completed.id, idempotency_key="r-1", amount_minor=1000)
+    failed, _ = _create(key="k-fail", payer="u-2")
+    STATE.set_status(failed.provider_ref, "failed")
+    _callback(failed.provider_ref)
+    review, _ = _create(key="k-rev", payer="u-3")
+    STATE.set_status(review.provider_ref, "succeeded", amount_minor=1)
+    _callback(review.provider_ref)
+
+    seen = {}
+    for name, payload in _ref_events(events):
+        seen.setdefault(name, []).append((payload["recipient_name"], payload["desk_ref"]))
+    assert seen == {
+        "payment.completed": [("Recipient B", DESK_1)],
+        "payment.refunded": [("Recipient B", DESK_1)],
+        "payment.failed": [("Renamed Recipient", DESK_2)],
+        "payment.needs_review": [("Renamed Recipient", DESK_2)],
+    }
+
+
+def test_a_row_without_a_snapshot_reads_as_not_recorded(setup, events):
+    row = Payment.objects.create(
+        payer_id="u-old", scope_key=host.SCOPE_B, provider="fake", merchant_account_id=host.SHOP_B,
+        method="sbp", currency="RUB", amount_minor=450000, idempotency_key="old",
+        request_fingerprint="x",
+    )
+    assert (row.recipient_name, row.desk_ref) == ("", "")
+    dto = payment_to_dto(row)
+    assert (dto.recipient_name, dto.desk_ref) == ("", "")
+    assert payments._payload(row)["recipient_name"] == ""
+
+
+# ─── Desks ───────────────────────────────────────────────────────────
+
+
+def test_the_merchant_desk_ref_is_validated():
+    assert merchant_from_mapping({"provider": "fake", "desk_ref": DESK_1}).desk_ref == DESK_1
+    assert merchant_from_mapping({"provider": "fake"}).desk_ref == ""
+    for bad in (42, "x" * 65, ["desk"]):
+        with pytest.raises(ValueError):
+            merchant_from_mapping({"provider": "fake", "desk_ref": bad})
+    with pytest.raises(ValueError):
+        Merchant(provider="fake", desk_ref="x" * 65)
+    with pytest.raises(ValueError):
+        Merchant(provider="fake", secret=OTHER_SECRET, desk_ref=OTHER_SECRET)
+
+
+def test_a_bad_desk_ref_in_merchants_fails_the_boot_check(setup):
+    from stapel_billing.checks import check_reference_payments
+
+    _merchants(setup, desk_ref="x" * 65)
+    ids = [f.id for f in check_reference_payments(None) if f.level >= checks.ERROR]
+    assert "stapel_billing.E109" in ids
+
+
+_DESKS = {}
+RESOLVER_MODULE = "stapel_billing.tests.test_payment_recipient_snapshot"
+
+
+def two_desk_resolver(scope_key):
+    """A host with two desks in one scope, choosing one itself."""
+    return _DESKS.get("current")
+
+
+def _desks():
+    # The resolver is imported by its dotted path, which may be another
+    # module object than the one pytest collected.
+    import importlib
+
+    return importlib.import_module(RESOLVER_MODULE)._DESKS
+
+
+def test_two_desks_in_one_scope_never_settle_each_others_payments(setup):
+    conf = dict(setup.STAPEL_BILLING)
+    conf["MERCHANT_RESOLVER"] = f"{RESOLVER_MODULE}.two_desk_resolver"
+    setup.STAPEL_BILLING = conf
+    desk_a = Merchant(provider="fake", account_id=host.SHOP_B, secret=host.SECRET_B,
+                      methods=("sbp",), recipient_name="Recipient B", desk_ref=DESK_1)
+    desk_b = Merchant(provider="fake", account_id=OTHER_SHOP, secret=OTHER_SECRET,
+                      methods=("sbp",), recipient_name="Recipient B", desk_ref=DESK_2)
+    desks = _desks()
+    desks["current"] = desk_a
+    pay_a, _ = _create(key="k-a")
+    desks["current"] = desk_b
+    pay_b, _ = _create(key="k-b", payer="u-2")
+    assert (Payment.objects.get(pk=pay_a.pk).desk_ref, Payment.objects.get(pk=pay_b.pk).desk_ref) == (DESK_1, DESK_2)
+
+    # Desk B's object, claiming to be A's payment, settles B or nothing.
+    STATE.set_status(pay_b.provider_ref, "succeeded")
+    _callback(pay_b.provider_ref, payment_id=str(pay_a.id))
+    assert Payment.objects.get(pk=pay_a.pk).status == "pending"
+    # A's object measured as held by desk B's account: review, not success.
+    outcome = payments.apply_snapshot(pay_a.id, ProviderPayment(
+        provider_ref=pay_a.provider_ref, status="succeeded", provider_status="succeeded",
+        amount_minor=450000, currency="RUB", account_id=OTHER_SHOP,
+        payment_id=str(pay_a.id)), source=payments.SOURCE_CALLBACK)
+    pay_a = Payment.objects.get(pk=pay_a.pk)
+    assert outcome == "review" and pay_a.review_reason == "recipient_mismatch"
+    desks.clear()
+
+
+def test_a_replaced_desk_is_read_with_the_current_credentials(setup):
+    """Characterisation (known limit): the re-fetch uses the scope's CURRENT
+    merchant, not the snapshot's desk. A desk replaced by one that cannot see
+    the old object leaves the payment open and the callback answered 503."""
+    payment, _ = _create()
+    _merchants(setup, desk_ref=DESK_2, account_id=OTHER_SHOP, secret=OTHER_SECRET)
+    STATE.set_status(payment.provider_ref, "succeeded")
+    assert _callback(payment.provider_ref) == (503, "error")
+    assert STATE.ops("fetch")[-1]["account"] == OTHER_SHOP
+    row = Payment.objects.get(pk=payment.pk)
+    assert row.status == "pending" and row.desk_ref == DESK_1
+    with pytest.raises(payments.ProviderUnavailable):
+        payments.refresh_payment(row)
+
+
+# ─── No secret anywhere ───────────────────────────────────────────────
+
+
+def test_no_secret_in_row_response_fact_or_log(setup, events, caplog):
+    caplog.set_level(logging.DEBUG)
+    payment, _ = _create()
+    STATE.set_status(payment.provider_ref, "succeeded")
+    _callback(payment.provider_ref)
+    row = Payment.objects.filter(pk=payment.pk).values().get()
+    from django.contrib.auth import get_user_model
+
+    user = get_user_model().objects.create_user(username="staff", password="pw", is_staff=True)
+    client = APIClient()
+    client.force_authenticate(user)
+    body = client.get(f"{BASE}/{payment.id}").content.decode()
+    dumped = json.dumps([row, body, _ref_events(events)], default=str)
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert DESK_1 in dumped
+    for secret in (host.SECRET_A, host.SECRET_B):
+        assert secret not in dumped and secret not in text
+    assert host.SECRET_B not in repr(Merchant(provider="fake", secret=host.SECRET_B, desk_ref=DESK_1))
+
+
+# ─── Migration ────────────────────────────────────────────────────────
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_migration_leaves_old_rows_not_recorded(settings):
+    """0012 applied to a populated 0011-shaped table: old rows read blank.
+
+    The suite builds its tables without migrations, so the table is put
+    back into its 0011 shape first and the real 0012 migration is applied.
+    """
+    from django.db.migrations.loader import MigrationLoader
+
+    settings.MIGRATION_MODULES = {"users": None}
+    loader = MigrationLoader(connection)
+    before = loader.project_state(("billing", "0011_reference_payments"))
+    migration = loader.get_migration("billing", "0012_payment_recipient_snapshot")
+    with connection.schema_editor() as editor:
+        for name in ("recipient_name", "desk_ref"):
+            editor.remove_field(Payment, Payment._meta.get_field(name))
+    OldPayment = before.apps.get_model("billing", "Payment")
+    OldPayment.objects.create(
+        payer_id="u-old", scope_key=host.SCOPE_B, provider="fake", method="sbp",
+        currency="RUB", amount_minor=1, idempotency_key="old", request_fingerprint="x",
+    )
+    with connection.schema_editor() as editor:
+        migration.apply(before, editor)
+    row = Payment.objects.get(idempotency_key="old")
+    assert (row.recipient_name, row.desk_ref) == ("", "")
+    assert [type(op).__name__ for op in migration.operations] == ["AddField", "AddField"]
+    assert all(op.field.default == "" and not op.field.null for op in migration.operations)
+
+
+def test_the_admin_shows_the_snapshot_read_only(rf):
+    from django.contrib import admin
+
+    model_admin = admin.site._registry[Payment]
+    readonly = model_admin.get_readonly_fields(rf.get("/"))
+    assert {"recipient_name", "desk_ref"} <= set(readonly)
+    assert model_admin.has_change_permission(rf.get("/")) is False

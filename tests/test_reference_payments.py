@@ -557,6 +557,7 @@ class TestRefundsAndSettlement:
             "items", "method", "payment_id", "provider", "provider_ref",
             "reference_key", "reference_type", "refund_amount_minor", "simulated",
             "refund_id", "refunded_minor", "scope_key", "status", "test", "user_id",
+            "recipient_name", "desk_ref",
         ])
         assert payload["amount_cents"] == payload["amount_minor"] == p.amount_minor
         assert payload["refund_amount_minor"] == 100000
