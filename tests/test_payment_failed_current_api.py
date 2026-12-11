@@ -96,7 +96,7 @@ def deliver(monkeypatch):
         emitted.clear()
         for index, event in enumerate(sent):
             for handler in action_registry.handlers("payment.failed"):
-                if handler.__module__.startswith("stapel_billing"):
+                if handler.__module__.startswith("stapel_billing") and not handler.__module__.startswith("stapel_billing.tests"):
                     handler(_Event(event.payload, f"bus-{index}"))
         return [event.payload for event in sent]
 
