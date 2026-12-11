@@ -510,6 +510,17 @@ leaves the polling set, and stays as it is for a person — an intent held
 this way is neither re-submitted nor expired. A replay of a payment the
 provider answered returns it as before, whatever the live desk.
 
+Refunds follow the desk rule when both the payment and the live merchant
+name a desk: `refund_payment` makes no provider call, flags the payment
+`desk_changed` (one fact) and refuses with 409 `payments_unavailable`,
+`reason: desk_changed`; a pending refund is neither re-sent nor re-fetched
+(callback `200 "review"`, `refresh_refund` → `review`, `last_error =
+"desk_changed"`). The refusal stands while the payment is held as
+`desk_changed`, even with the original desk back: billing never clears a
+review flag itself — a person checks the payment at the provider and clears
+it (`Payment.objects.filter(pk=...).update(needs_review=False)`), and the
+next refund call is checked afresh.
+
 Known limits:
 
 - The resolver receives only `scope_key`; with several desks per scope,
@@ -518,7 +529,7 @@ Known limits:
 - A host that names no `desk_ref` and swaps credentials under the same
   account id cannot be told apart: the re-fetch uses the new credentials and
   only the measured account is compared (`recipient_mismatch`).
-- Refunds use the scope's live merchant without the desk check. Credentials for a past desk have no seam yet: a payment held as
+- Credentials for a past desk have no seam yet: a payment held as
   `desk_changed` is settled by a person at the provider.
 
 ### Provider interface additions (`providers/base.py`)

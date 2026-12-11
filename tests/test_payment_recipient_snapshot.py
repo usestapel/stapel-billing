@@ -201,6 +201,71 @@ def test_a_refund_does_not_change_the_snapshot(setup, events):
     assert [(p["recipient_name"], p["desk_ref"]) for p in refunded] == [("Recipient B", DESK_1)]
 
 
+def _paid(key="k-paid"):
+    payment, _ = _create(key=key)
+    STATE.set_status(payment.provider_ref, "succeeded")
+    _callback(payment.provider_ref)
+    return Payment.objects.get(pk=payment.pk)
+
+
+def _refund_refused(payment, key):
+    with pytest.raises(payments.PaymentError) as refused:
+        payments.refund_payment(payment.id, idempotency_key=key, amount_minor=1000)
+    return refused.value.status, refused.value.key, refused.value.data
+
+
+def test_a_refund_through_a_replaced_desk_is_refused_and_held(setup, events):
+    from stapel_billing.models import PaymentRefund
+
+    payment = _paid()
+    _replace_desk(setup)
+    refused = (409, "error.409.payments_unavailable", {"reason": "desk_changed"})
+    assert _refund_refused(payment, "r-1") == refused
+    assert _refund_refused(payment, "r-2") == refused
+    assert STATE.ops("refund") == [] and PaymentRefund.objects.count() == 0
+    row = Payment.objects.get(pk=payment.pk)
+    assert (row.status, row.needs_review, row.review_reason) == ("succeeded", True, "desk_changed")
+    assert [(n, p["review_reason"]) for n, p in _ref_events(events)
+            if n == "payment.needs_review"] == [("payment.needs_review", "desk_changed")]
+
+    # The original desk back is not enough: the hold stands until a person
+    # clears needs_review after checking the payment at the provider.
+    _merchants(setup, desk_ref=DESK_1)
+    assert _refund_refused(payment, "r-3") == refused
+    assert STATE.ops("refund") == []
+    Payment.objects.filter(pk=payment.pk).update(needs_review=False)
+    assert payments.refund_payment(payment.id, idempotency_key="r-4", amount_minor=1000).status == "succeeded"
+    assert len(STATE.ops("refund")) == 1
+    assert len([n for n, _ in _ref_events(events) if n == "payment.needs_review"]) == 1
+    assert row.status_changes.filter(reason="desk_changed").count() == 1
+
+
+def test_a_pending_refund_is_not_measured_through_a_replaced_desk(setup, events):
+    payment = _paid()
+    STATE.refund_status = "pending"
+    refund = payments.refund_payment(payment.id, idempotency_key="r-p", amount_minor=1000)
+    assert refund.status == "pending" and refund.provider_ref
+    _replace_desk(setup)
+    assert payments.handle_callback(
+        "fake", body=STATE.refund_notification(refund.provider_ref),
+        headers={SIGNATURE_HEADER: SIGNATURE_OK}, source_ip="192.0.2.10") == (200, "review")
+    refund.refresh_from_db()
+    assert payments.refresh_refund(refund) == "review"
+    assert STATE.ops("fetch_refund") == [] and len(STATE.ops("refund")) == 1
+    refund.refresh_from_db()
+    assert (refund.status, refund.last_error) == ("pending", "desk_changed")
+    assert Payment.objects.get(pk=payment.pk).review_reason == "desk_changed"
+    assert [n for n, _ in _ref_events(events) if n == "payment.needs_review"] == [
+        "payment.needs_review"]
+
+
+def test_a_refund_without_a_desk_on_one_side_goes_through(setup):
+    _merchants(setup, desk_ref="")
+    payment = _paid()
+    _merchants(setup, desk_ref=DESK_2)
+    assert payments.refund_payment(payment.id, idempotency_key="r-n", amount_minor=1000).status == "succeeded"
+
+
 def test_the_model_refuses_to_change_the_snapshot(setup):
     payment, _ = _create()
     row = Payment.objects.get(pk=payment.pk)

@@ -34,7 +34,11 @@ and two `review_reason` values (`desk_changed`, `late_submit`).
   callback, the poll or `?refresh=true` re-fetches an answered payment only
   when the desks match (if both name one). Otherwise no provider call is
   made and the payment goes to `needs_review` / `desk_changed`, out of the
-  polling set, for a person.
+  polling set, for a person. Refunds too, when both sides name a desk:
+  `refund_payment` is refused (409 `payments_unavailable`, reason
+  `desk_changed`) with no provider call, and a pending refund is neither
+  re-sent nor re-fetched; the refusal stands until a person clears the
+  payment's `needs_review`.
 - `GET/POST payments` answers carry `recipient_name` and `desk_ref`
   (read-only, frozen at creation); `payments/options` and `payments/quote`
   keep the live `recipient_name`. `payment.completed`, `payment.failed`,
@@ -46,8 +50,7 @@ and two `review_reason` values (`desk_changed`, `late_submit`).
   release keeps inserting during a rolling deploy; existing rows read blank =
   not recorded; no backfill.
 - Known limits (documented in MODULE.md): a host that names no `desk_ref`
-  and swaps credentials under the same account id cannot be told apart;
-  refunds use the live merchant without the desk check.
+  and swaps credentials under the same account id cannot be told apart.
 
 ### Fixed — no lock is held while the provider creates a payment
 

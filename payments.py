@@ -612,11 +612,31 @@ def _hold_for_desk(payment_id, source: str) -> str:
     with transaction.atomic():
         payment = Payment.objects.select_for_update().get(pk=payment_id)
         payment.next_check_at = None
+        if _held_for_desk(payment):
+            payment.save(update_fields=["next_check_at", "updated_at"])
+            return "review"
         first = _flag_review(payment, REVIEW_DESK_CHANGED, source, "", payment.status)
         payment.save()
         if first:
             emit(EVENT_NEEDS_REVIEW, _payload(payment), key=str(payment.id))
     return "review"
+
+
+def _held_for_desk(payment) -> bool:
+    return bool(payment.needs_review and payment.review_reason == REVIEW_DESK_CHANGED)
+
+
+def _refund_blocked(payment, merchant: Merchant) -> bool:
+    """No refund call for *payment* through *merchant*: its desk differs, or
+    the payment is held as ``desk_changed`` and a person has not cleared it."""
+    return _desk_changed(payment, merchant) or _held_for_desk(payment)
+
+
+def _refuse_refund_for_desk(payment, merchant: Merchant, source: str):
+    if _desk_changed(payment, merchant):
+        _hold_for_desk(payment.id, source)
+    raise PaymentError(409, "error.409.payments_unavailable", REVIEW_DESK_CHANGED,
+                       data={"reason": REVIEW_DESK_CHANGED})
 
 
 def _expire_unconfirmed(payment_id, source: str) -> str:
@@ -1318,6 +1338,12 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
     The refund row is the checkpoint: written first, unique per
     ``(payment, key)``; the provider is asked with the row id as its
     idempotence key, so a retry re-sends the same refund and never a second.
+
+    When the payment's desk and the live merchant's both exist and differ,
+    nothing is asked: the payment gets ``needs_review`` / ``desk_changed``
+    and the call is refused (409 ``payments_unavailable``, reason
+    ``desk_changed``). The refusal stands while the payment is held as
+    ``desk_changed``, until a person clears ``needs_review``.
     """
     from .models import Payment, PaymentRefund, RefundStatus
 
@@ -1325,6 +1351,7 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
     key = str(idempotency_key or "").strip()
     if not key or len(key) > 255:
         raise PaymentError(400, "error.400.idempotency_key_invalid")
+    blocked_by = None
     with transaction.atomic():
         payment = Payment.objects.select_for_update().get(pk=payment_id)
         existing = PaymentRefund.objects.filter(payment=payment, idempotency_key=key).first()
@@ -1358,19 +1385,27 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
                                    data={"refundable_minor": max(remaining, 0)})
             # No row without a merchant: a pending row is what the polling
             # job re-sends, and this caller is told nothing was refunded.
-            if resolve_merchant(payment.scope_key) is None:
+            merchant = resolve_merchant(payment.scope_key)
+            if merchant is None:
                 raise PaymentError(409, "error.409.payments_unavailable", "not_configured",
                                    data={"reason": "not_configured"})
-            refund = PaymentRefund.objects.create(
-                payment=payment, amount_minor=amount, idempotency_key=key,
-                requested_by=str(requested_by)[:64], reason=str(reason)[:255],
-            )
+            if _refund_blocked(payment, merchant):
+                blocked_by = merchant
+            else:
+                refund = PaymentRefund.objects.create(
+                    payment=payment, amount_minor=amount, idempotency_key=key,
+                    requested_by=str(requested_by)[:64], reason=str(reason)[:255],
+                )
+    if blocked_by is not None:
+        _refuse_refund_for_desk(payment, blocked_by, SOURCE_CREATE)
     if refund.status != RefundStatus.PENDING:
         return refund
     merchant = resolve_merchant(payment.scope_key)
     if merchant is None:
         raise PaymentError(409, "error.409.payments_unavailable", "not_configured",
                            data={"reason": "not_configured"})
+    if _refund_blocked(payment, merchant):
+        _refuse_refund_for_desk(payment, merchant, SOURCE_CREATE)
     provider = get_reference_provider(payment.provider)
     try:
         result = provider.refund_payment(
@@ -1477,7 +1512,8 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
     A refund whose create never answered is re-sent with its key inside the
     provider's idempotence window (the same refund, never a second one);
     past it the refund is left to a person (``unsubmitted``). Raises
-    ``ProviderUnavailable`` when the provider cannot be asked.
+    ``ProviderUnavailable`` when the provider cannot be asked. Under the
+    same desk rule as ``refund_payment`` nothing is asked (``review``).
     """
     from .models import PaymentRefund, RefundStatus
 
@@ -1487,6 +1523,12 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
     merchant = resolve_merchant(payment.scope_key)
     if merchant is None:
         raise ProviderUnavailable("no merchant for the payment's scope")
+    if _refund_blocked(payment, merchant):
+        if _desk_changed(payment, merchant):
+            _hold_for_desk(payment.id, source)
+        PaymentRefund.objects.filter(pk=refund.pk).update(
+            last_error=REVIEW_DESK_CHANGED, updated_at=timezone.now())
+        return "review"
     provider = get_reference_provider(payment.provider)
     if not refund.provider_ref:
         if timezone.now() - refund.created_at > RESUBMIT_WINDOW:
@@ -1613,6 +1655,12 @@ def _handle_refund_callback(provider_name: str, provider, verdict, source_ip) ->
         _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
                  SOURCE_CALLBACK, source_ip, True, "error", "no merchant")
         return 503, "error"
+    if _refund_blocked(payment, merchant):
+        _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "review", REVIEW_DESK_CHANGED)
+        if _desk_changed(payment, merchant):
+            _hold_for_desk(payment.id, SOURCE_CALLBACK)
+        return 200, "review"
     try:
         result = provider.fetch_refund(merchant=merchant, provider_ref=verdict.refund_ref)
     except (ProviderUnavailable, ProviderNotConfiguredError, ReferencePaymentsUnsupported) as exc:
