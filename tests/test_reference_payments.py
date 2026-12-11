@@ -677,4 +677,6 @@ def test_an_unsubmitted_payment_is_not_resubmitted_after_the_key_window(setup, f
     payments.poll_payments()
     p = Payment.objects.get()
     assert len(fake.calls) == calls_before and not fake.objects
-    assert p.status == "created" and p.next_check_at > timezone.now()
+    # Not left open for ever: the intent expires with its own reason.
+    assert p.status == "expired" and p.next_check_at is None
+    assert p.status_reason == payments.REASON_PROVIDER_UNCONFIRMED

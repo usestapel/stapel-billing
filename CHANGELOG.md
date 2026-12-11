@@ -1,5 +1,39 @@
 # Changelog
 
+## [Unreleased]
+
+Needs a minor version: `create_payment` and `refund_payment` now refuse to run
+inside a caller's transaction, and an unanswered payment ends as `expired`
+instead of staying `created`.
+
+### Fixed — no lock is held while the provider creates a payment
+
+- On a host with `ATOMIC_REQUESTS = True` the whole `POST payments` ran in one
+  request transaction, provider call included: the payer's retry with the
+  same idempotency key queued on the unique index for as long as the provider
+  took to answer, and the payment row stayed invisible, so a provider
+  callback that overtook the create's answer was acknowledged as `unmatched`.
+  Every payment view that reaches the provider now opts out of
+  `ATOMIC_REQUESTS`, and `create_payment` / `refund_payment` raise
+  `payments.ProviderCallInTransaction` when called inside an open
+  transaction. Creation is three phases: the intent row (`created`, no
+  `provider_ref`) commits first, the provider is asked with no transaction
+  open (idempotence key = payment id, unchanged), and the answer is applied
+  under that payment's row lock only.
+- Concurrent creates with one key ask the provider once. Losers used to
+  re-submit while the winner's call was in flight; now one caller at a time
+  holds the intent's lease (`next_check_at`, `PAYMENT_POLL_FIRST_SECONDS`
+  long, taken by a conditional UPDATE) and the others get `200` with the
+  intent as it stands (`status: created`, `confirmation: null`).
+- An intent the provider never answered no longer stays `created` for ever:
+  `poll_payments` re-submits it with its key inside the provider's
+  idempotence window and, past the bound (23 h, or
+  `PAYMENT_POLL_GIVE_UP_SECONDS` if shorter), moves it to `expired` with
+  reason `provider_unconfirmed` and emits `payment.failed`. A late provider
+  success still lands, as `late_success` for review.
+- The happy path's HTTP answers and facts are byte-for-key what 0.27.1 sent
+  (pinned by `tests/test_payment_create_phases.py`).
+
 ## [0.27.1] — 2026-12-10
 
 Patch: no API, schema, setting or migration change.

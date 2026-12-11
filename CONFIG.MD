@@ -56,9 +56,9 @@ only for `1` / `true` / `yes` / `on`, and the default-on
 | PAYMENTS_REFUND_CAPABILITY | env | capability asked for a refund. | no | billing.payments.refund |
 | PAYMENT_RETURN_URL | env | fallback return URL after the provider page. Empty → `FRONTEND_URL/billing/payments`. | no | (empty) |
 | PAYMENT_RETURN_URL_PREFIXES | settings | exact prefixes (an app deep link) a request-supplied return URL may start with, besides the redirect origin allowlist. | no | [] |
-| PAYMENT_POLL_FIRST_SECONDS | env | first provider check after creation; then doubling. | no | 60 |
+| PAYMENT_POLL_FIRST_SECONDS | env | first provider check after creation; then doubling. Also the lease one caller holds while it takes an unanswered payment to the provider: keep it above the adapter's HTTP timeout. | no | 60 |
 | PAYMENT_POLL_MAX_INTERVAL_SECONDS | env | ceiling of the polling backoff. | no | 1800 |
-| PAYMENT_POLL_GIVE_UP_SECONDS | env | stop polling an open payment this long after creation (logged as an error). | no | 259200 |
+| PAYMENT_POLL_GIVE_UP_SECONDS | env | stop polling an open payment this long after creation (logged as an error). A payment the provider never answered expires (`provider_unconfirmed`) at this horizon or after 23 h, whichever is first. | no | 259200 |
 | PAYMENT_POLL_BATCH | env | payments one poll run checks at most. | no | 100 |
 | PAYMENT_POLL_BUDGET_SECONDS | env | seconds one poll run may take before it stops (`truncated`). | no | 50 |
 | PAYMENT_REFRESH_MIN_SECONDS | env | how often a payer's `?refresh=true` may ask the provider. | no | 10 |

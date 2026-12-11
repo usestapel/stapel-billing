@@ -116,6 +116,27 @@ class PaymentCallbackResponseSerializer(StapelDataclassSerializer):
         dataclass = PaymentCallbackResponse
 
 
+class ProviderCallViewMixin:
+    """Opted out of ``ATOMIC_REQUESTS`` on every database alias.
+
+    These views reach the payment provider. Inside a request-wide
+    transaction the payment written before the call stays invisible to the
+    provider's callback and its rows stay locked for the whole call (a
+    retry with the same key waits for it); ``payments`` commits each phase
+    itself instead.
+    """
+
+    @classmethod
+    def as_view(cls, **initkwargs):
+        from django.conf import settings as django_settings
+        from django.db import transaction as db_transaction
+
+        view = super().as_view(**initkwargs)
+        for alias in django_settings.DATABASES:
+            view = db_transaction.non_atomic_requests(using=alias)(view)
+        return view
+
+
 # ─── Mappers ──────────────────────────────────────────────────────────
 
 
@@ -345,7 +366,7 @@ class PaymentQuoteView(SerializerSeamMixin, GuestDeniedMixin, APIView):
 
 
 @extend_schema(tags=["Payments"])
-class PaymentListCreateView(SerializerSeamMixin, GuestDeniedMixin, APIView):
+class PaymentListCreateView(ProviderCallViewMixin, SerializerSeamMixin, GuestDeniedMixin, APIView):
     """Create a payment (POST) or list the caller's own payments (GET)."""
 
     permission_classes = [permissions.IsAuthenticated]
@@ -397,7 +418,7 @@ class PaymentListCreateView(SerializerSeamMixin, GuestDeniedMixin, APIView):
 
 
 @extend_schema(tags=["Payments"])
-class PaymentDetailView(SerializerSeamMixin, GuestDeniedMixin, APIView):
+class PaymentDetailView(ProviderCallViewMixin, SerializerSeamMixin, GuestDeniedMixin, APIView):
     """One payment, for its payer or a holder of the view capability.
 
     ``?refresh=true`` asks the provider for the current status first (at
@@ -436,7 +457,7 @@ class PaymentDetailView(SerializerSeamMixin, GuestDeniedMixin, APIView):
 
 
 @extend_schema(tags=["Payments"])
-class PaymentRefundView(SerializerSeamMixin, GuestDeniedMixin, APIView):
+class PaymentRefundView(ProviderCallViewMixin, SerializerSeamMixin, GuestDeniedMixin, APIView):
     """Refund (part of) a succeeded payment — holders of the refund capability."""
 
     permission_classes = [permissions.IsAuthenticated]
@@ -519,7 +540,7 @@ class ScopePaymentListView(SerializerSeamMixin, GuestDeniedMixin, APIView):
 
 @extend_schema(tags=["Payments"], request=None,
                responses={200: PaymentCallbackResponseSerializer})
-class PaymentCallbackView(SerializerSeamMixin, APIView):
+class PaymentCallbackView(ProviderCallViewMixin, SerializerSeamMixin, APIView):
     """A provider's payment callback, dispatched by registry name.
 
     Not a user surface: the provider authenticates nobody. The provider's
@@ -548,7 +569,7 @@ class PaymentCallbackView(SerializerSeamMixin, APIView):
 
 
 @extend_schema(tags=["Payments"])
-class PaymentMockView(SerializerSeamMixin, GuestDeniedMixin, APIView):
+class PaymentMockView(ProviderCallViewMixin, SerializerSeamMixin, GuestDeniedMixin, APIView):
     """Drive the mock provider for one payment (payer or staff; prototype only)."""
 
     permission_classes = [permissions.IsAuthenticated]
@@ -602,7 +623,7 @@ button{{display:block;width:100%;margin:.5rem 0;padding:.8rem;font-size:1rem}}
 
 
 @method_decorator(csrf_exempt, name="dispatch")
-class MockCheckoutPageView(View):
+class MockCheckoutPageView(ProviderCallViewMixin, View):
     """The mock provider's payment page — what the confirmation URL opens.
 
     The provider reference in the URL is the bearer (as a real provider's
@@ -661,6 +682,7 @@ __all__ = [
     "PaymentOptionsView",
     "PaymentQuoteView",
     "PaymentRefundView",
+    "ProviderCallViewMixin",
     "ScopePaymentListView",
     "payment_to_dto",
 ]

@@ -7,11 +7,20 @@ The flow, and the rule each step keeps:
    may send the amount it SHOWED (``expected_amount_minor``) and a payment
    is refused with the fresh quote when the two differ — the payer confirms
    the new sum instead of paying a stale one.
-2. **Checkpoint** (``create_payment``): the ``Payment`` row, its items and
-   their facets are written BEFORE the provider is called, unique per
-   ``(payer, idempotency_key)``. The provider is called with an idempotence
-   key derived from the row, so a retry — by the client, by the polling
-   job — resumes the same provider payment and never creates a second one.
+2. **Checkpoint** (``create_payment``), three phases. Phase 1, one short
+   transaction: the ``Payment`` row (an INTENT: ``created`` with no
+   ``provider_ref``), its items and facets, unique per
+   ``(payer, idempotency_key)``; committed. Phase 2, no transaction and no
+   lock: the provider is asked, with the payment id as its idempotence key.
+   Phase 3: the answer is applied under that payment's row lock only
+   (``apply_snapshot``). One caller at a time may take an intent to the
+   provider — the one whose conditional update of ``next_check_at`` (the
+   lease, ``PAYMENT_POLL_FIRST_SECONDS`` long) succeeded; a concurrent
+   caller with the same key gets the intent back as it stands. A retry —
+   by the client, by the polling job — resumes the same provider payment
+   and never creates a second one. An intent the provider never confirmed
+   expires at the bound (``provider_unconfirmed``). These calls refuse to
+   run inside a caller's transaction (:class:`ProviderCallInTransaction`).
 3. **Measurement** (``apply_snapshot``): a status changes only on an object
    fetched from the provider (create answer, re-fetch after a callback, the
    polling job). A callback body is never believed for money.
@@ -95,6 +104,10 @@ REVIEW_REPEAT_REFERENCE = "repeat_reference_payment"
 REVIEW_HELD_MISMATCH = "held_amount_mismatch"
 REVIEW_REFUND_MISMATCH = "refund_amount_mismatch"
 
+#: ``status_reason`` of an intent the provider never confirmed within the
+#: bound (``RESUBMIT_WINDOW``, or the polling give-up horizon if shorter).
+REASON_PROVIDER_UNCONFIRMED = "provider_unconfirmed"
+
 #: ``PaymentRefund.last_error`` of a pending refund the polling job stopped
 #: asking about (past the give-up horizon); a person checks it.
 REFUND_POLL_STOPPED = "poll_stopped"
@@ -154,6 +167,30 @@ class PaymentError(Exception):
         self.key = key
         self.detail = detail
         self.data = data or {}
+
+
+class ProviderCallInTransaction(RuntimeError):
+    """A provider call was asked for inside the caller's open transaction.
+
+    The rows written before the call would stay invisible (a callback finds
+    nothing) and locked (a retry waits for the whole call) until the
+    caller commits. Call it in autocommit; the payment views opt out of
+    ``ATOMIC_REQUESTS``.
+    """
+
+
+def _refuse_inside_transaction(what: str) -> None:
+    from django.db import connections, router
+
+    from .models import Payment
+
+    conn = connections[router.db_for_write(Payment)]
+    open_block = any(not getattr(b, "_from_testcase", False) for b in conn.atomic_blocks)
+    if open_block or (not conn.in_atomic_block and not conn.get_autocommit()):
+        raise ProviderCallInTransaction(
+            f"payments.{what} calls the payment provider and must not run inside a "
+            "transaction (ATOMIC_REQUESTS or transaction.atomic())"
+        )
 
 
 # ─── Providers ────────────────────────────────────────────────────────
@@ -389,11 +426,14 @@ def create_payment(
 
     The same ``(payer, idempotency_key)`` always answers with the same
     payment; reusing the key for different items or method is refused
-    (409). A payment whose provider call has not answered yet is submitted
-    again with the same provider idempotence key.
+    (409). An intent nobody is taking to the provider right now is
+    submitted again with the same provider idempotence key; while another
+    caller is, the intent is returned as it stands (``created``, nothing to
+    open yet) and the client reads it again.
     """
     from .models import Payment, PaymentItem, PaymentItemFacet, PaymentStatus
 
+    _refuse_inside_transaction("create_payment")
     payer_id = str(payer_id)
     key = str(idempotency_key or "").strip()
     if not key or len(key) > 255:
@@ -470,22 +510,71 @@ def create_payment(
 
 
 def _resume(payment, fingerprint: str):
-    from .models import PaymentStatus
-
     if payment.request_fingerprint != fingerprint:
         raise PaymentError(409, "error.409.idempotency_key_reused")
-    if payment.status == PaymentStatus.CREATED and not payment.provider_ref:
-        if timezone.now() - payment.created_at > RESUBMIT_WINDOW:
+    if _is_intent(payment):
+        if timezone.now() - payment.created_at > _intent_bound():
             # The provider no longer remembers the key: a re-submit could
             # open a second provider payment for the same request.
             return payment
+        if not _claim_submit(payment):
+            payment.refresh_from_db()
+            return payment
         merchant = resolve_merchant(payment.scope_key)
         if merchant is None:
+            _release_submit(payment, "")
             raise PaymentError(409, "error.409.payments_unavailable", "not_configured",
                                data={"reason": "not_configured"})
         _submit(payment, merchant)
         payment.refresh_from_db()
     return payment
+
+
+def _is_intent(payment) -> bool:
+    """Written locally, never answered by the provider."""
+    return payment.status == "created" and not payment.provider_ref
+
+
+def _intent_bound() -> timedelta:
+    """How long an unanswered intent may still be taken to the provider."""
+    from .conf import billing_settings
+
+    give_up = int(billing_settings.PAYMENT_POLL_GIVE_UP_SECONDS or 0)
+    if give_up:
+        return min(RESUBMIT_WINDOW, timedelta(seconds=give_up))
+    return RESUBMIT_WINDOW
+
+
+def _claim_submit(payment) -> bool:
+    """Take *payment* to the provider: True for exactly one caller at a time.
+
+    One conditional UPDATE, no lock held afterwards: it moves
+    ``next_check_at`` one lease ahead only when nobody holds the lease.
+    The creating call holds it from its INSERT; the polling job and a
+    replay take it here.
+    """
+    from django.db.models import Q
+
+    from .models import Payment
+
+    now = timezone.now()
+    return bool(
+        Payment.objects.filter(pk=payment.pk, status="created", provider_ref="")
+        .filter(Q(next_check_at__isnull=True) | Q(next_check_at__lte=now))
+        .update(next_check_at=now + timedelta(seconds=_poll_first()), updated_at=now)
+    )
+
+
+def _release_submit(payment, message: str) -> None:
+    """Give the lease back after a provider call that did not answer, so the
+    client's retry (or the next poll) asks again at once."""
+    from .models import Payment
+
+    now = timezone.now()
+    fields = {"next_check_at": now, "updated_at": now}
+    if message:
+        fields["last_error"] = message[:255]
+    Payment.objects.filter(pk=payment.pk, status="created", provider_ref="").update(**fields)
 
 
 def _submit(payment, merchant: Merchant) -> None:
@@ -511,7 +600,7 @@ def _submit(payment, merchant: Merchant) -> None:
     try:
         snapshot = provider.create_payment(merchant=merchant, request=request)
     except (ProviderUnavailable, ProviderNotConfiguredError) as exc:
-        _note_error(payment, str(exc))
+        _release_submit(payment, str(exc))
         _journal(payment.provider, payment, "", "create", SOURCE_CREATE, None, False,
                  "error", str(exc))
         raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
@@ -521,23 +610,28 @@ def _submit(payment, merchant: Merchant) -> None:
         _fail_unsubmitted(payment.id, f"provider_rejected:{exc.code}"[:64])
         return
     except ReferencePaymentsUnsupported as exc:
-        _note_error(payment, str(exc))
+        _release_submit(payment, str(exc))
         raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
     _journal(payment.provider, payment, snapshot.provider_ref, "create", SOURCE_CREATE,
              None, True, "accepted", "", snapshot.provider_status)
     apply_snapshot(payment.id, snapshot, source=SOURCE_CREATE, merchant=merchant)
 
 
-def _fail_unsubmitted(payment_id, reason: str) -> None:
-    from .models import Payment, PaymentStatus
+def _fail_unsubmitted(payment_id, reason: str, *, target: str = "failed",
+                      source: str = SOURCE_CREATE) -> str:
+    """End an intent the provider refused (``failed``) or never confirmed
+    (``expired``). A row a callback has meanwhile tied to a provider object
+    is left to the state machine."""
+    from .models import Payment
 
     with transaction.atomic():
         payment = Payment.objects.select_for_update().get(pk=payment_id)
-        if payment.status != PaymentStatus.CREATED:
-            return
-        _transition(payment, PaymentStatus.FAILED, SOURCE_CREATE, "", reason)
+        if not _is_intent(payment):
+            return "duplicate"
+        _transition(payment, target, source, "", reason)
         payment.save()
         emit(EVENT_FAILED, _payload(payment), key=str(payment.id))
+    return "applied"
 
 
 def _note_error(payment, message: str) -> None:
@@ -911,22 +1005,27 @@ def _payload(payment) -> dict:
 def refresh_payment(payment, *, source: str = SOURCE_REFRESH) -> str:
     """Measure *payment* at its provider and apply the answer.
 
-    A payment whose create never answered is re-submitted with its key
-    (inside the provider's idempotence window). Raises
-    ``ProviderUnavailable`` when the provider cannot be asked.
+    An intent (the create never answered) is re-submitted with its key —
+    which asks the provider for the object it may already hold — when
+    nobody else is taking it there (``in_progress`` otherwise). Past the
+    bound it expires as ``provider_unconfirmed``; a callback that arrives
+    later still finds it by its id and goes through the state machine.
+    Raises ``ProviderUnavailable`` when the provider cannot be asked.
     """
     if payment.status not in _OPEN:
         if not payment.provider_ref:
             return "duplicate"
+    if not payment.provider_ref:
+        if timezone.now() - payment.created_at > _intent_bound():
+            # A re-submit now could open a second provider payment.
+            return _fail_unsubmitted(payment.id, REASON_PROVIDER_UNCONFIRMED,
+                                     target="expired", source=SOURCE_POLL)
     merchant = resolve_merchant(payment.scope_key)
     if merchant is None:
         raise ProviderUnavailable("no merchant for the payment's scope")
     if not payment.provider_ref:
-        if timezone.now() - payment.created_at > RESUBMIT_WINDOW:
-            # A re-submit now could open a second provider payment; keep
-            # backing off until the give-up horizon, then stop and log.
-            _reschedule(payment)
-            return "unsubmitted"
+        if not _claim_submit(payment):
+            return "in_progress"
         try:
             _submit(payment, merchant)
         except PaymentError as exc:
@@ -1106,6 +1205,7 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
     """
     from .models import Payment, PaymentRefund, RefundStatus
 
+    _refuse_inside_transaction("refund_payment")
     key = str(idempotency_key or "").strip()
     if not key or len(key) > 255:
         raise PaymentError(400, "error.400.idempotency_key_invalid")
@@ -1578,7 +1678,9 @@ __all__ = [
     "MOCK_REFUND_OUTCOMES",
     "PaymentError",
     "PaymentScopeProvider",
+    "ProviderCallInTransaction",
     "QuoteSet",
+    "REASON_PROVIDER_UNCONFIRMED",
     "StaffPaymentScopeProvider",
     "apply_snapshot",
     "can_view_payment",

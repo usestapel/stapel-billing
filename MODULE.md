@@ -401,12 +401,44 @@ the provider, and announces the result. The reference owner settles.
 POST payments {items, method, idempotency_key, return_url?, expected_amount_minor?, confirmation?}
   → quote every item (REFERENCE_TYPES[type].quote_function | quote_callable)
   → one scope, one currency, merchant = MERCHANT_RESOLVER(scope_key)
-  → Payment(created) + items written            ← checkpoint
-  → provider.create_payment(Idempotence-Key = payment id)
-  → apply_snapshot → pending + confirmation {redirect url | qr payload}
+  → phase 1: Payment(created, no provider_ref) + items, COMMIT   ← the intent
+  → phase 2: provider.create_payment(Idempotence-Key = payment id), no transaction
+  → phase 3: apply_snapshot under the payment's row lock → pending + confirmation
 callback  → provider.verify_callback (transport) → fetch_payment → apply_snapshot
 poll job  → fetch_payment (or resume the create) → apply_snapshot
 ```
+
+### Creation: no lock while the provider answers (Unreleased)
+
+- **Intent** = `status == "created"` and `provider_ref == ""`: written and
+  committed before the provider is asked, so a callback that overtakes the
+  create's answer finds it (by the payment id in the provider object's
+  metadata) and a crash leaves a row the poll can heal.
+- **One submitter at a time.** `next_check_at` is the lease: the creating
+  call holds it from its INSERT (`PAYMENT_POLL_FIRST_SECONDS`); a replay with
+  the same key, `?refresh=true` and the poll take it with one conditional
+  UPDATE, and give it back when the provider did not answer. Concurrent
+  creates with one key make one provider call: the INSERT's unique
+  `(payer_id, idempotency_key)` picks the winner, every other caller gets
+  `200` with the intent as it stands (`status: created`, `confirmation:
+  null`) and reads `GET payments/{id}` again. Keep
+  `PAYMENT_POLL_FIRST_SECONDS` above the adapter's HTTP timeout; past it a
+  second submit may start, and the provider idempotence key is what keeps it
+  to one provider payment.
+- **Healing.** The poll re-submits an intent with its key (the provider
+  answers with the object it already holds, or creates it). Past the bound
+  (`RESUBMIT_WINDOW`, 23 h, or `PAYMENT_POLL_GIVE_UP_SECONDS` if shorter)
+  nothing is re-sent: the intent becomes `expired` with reason
+  `provider_unconfirmed` and `payment.failed` is emitted. A provider success
+  arriving later still matches by the payment id and lands as
+  `late_success` → `needs_review`.
+- **Phase 3 is the state machine.** A callback that settled the payment
+  first wins; the create's older answer is recorded as `stale`.
+- **No caller transaction.** `create_payment` and `refund_payment` raise
+  `payments.ProviderCallInTransaction` inside an open `transaction.atomic()`
+  or with autocommit off (rows would stay invisible and locked for the whole
+  provider call). Every payment view that reaches the provider opts out of
+  `ATOMIC_REQUESTS` (`payment_views.ProviderCallViewMixin`).
 
 ### Seams
 
@@ -514,7 +546,7 @@ subscribers skip facts that carry `payment_id`.
 |---|---|---|
 | `GET payments/options?scope_key=` | signed in | `{available, reason, methods, recipient_name, currency, test}` |
 | `POST payments/quote` | signed in | server total + per-item verdicts, availability, methods |
-| `POST payments` | signed in | create/resume; 201 new, 200 same key; 409 `payment_amount_changed` / `reference_not_payable` / `payments_unavailable` / `idempotency_key_reused`; 502 provider did not answer (retry with the same key); 503 quote unavailable |
+| `POST payments` | signed in | create/resume; 201 new, 200 same key (an intent another call is still submitting answers `status: created`, `confirmation: null`); 409 `payment_amount_changed` / `reference_not_payable` / `payments_unavailable` / `idempotency_key_reused`; 502 provider did not answer (retry with the same key); 503 quote unavailable |
 | `GET payments` | signed in | own payments; filters below |
 | `GET payments/{id}[?refresh=true]` | payer or view capability | detail; `refresh` measures the provider first (throttled) |
 | `GET payments/scope?scope_key=` | view capability | filters `status`, `method`, `settlement_status`, `created_from`, `created_to`, `min_amount_minor`, `max_amount_minor`, `payer_id`, `reference_type`, `reference_key`, `facet=key:value` (repeatable), `needs_review`; `ordering` (`created_at`, `amount_minor`, `status`, `succeeded_at`, `-` for desc); `limit`/`offset` |
