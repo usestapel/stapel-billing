@@ -2183,6 +2183,85 @@ def test_an_intent_scheduled_past_its_bound_expires_when_met(setup, events):
     assert [n for n, _ in _ref_events(events)] == ["payment.failed"]
 
 
+def _shift(row, seconds):
+    """*seconds* pass: the row's own timestamps move back."""
+    p = Payment.objects.get(pk=row.pk)
+    Payment.objects.filter(pk=row.pk).update(
+        created_at=p.created_at - timedelta(seconds=seconds),
+        next_check_at=(p.next_check_at - timedelta(seconds=seconds)) if p.next_check_at else None)
+
+
+@pytest.mark.parametrize("paid", [False, True])
+def test_a_claim_slightly_after_the_bound_is_not_expired_while_in_flight(
+        setup, events, monkeypatch, paid):
+    """The bound is checked, then the host's resolver takes seconds: no
+    submit may be claimed past the bound, so the expiry never fires inside a
+    running lease."""
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=3600)
+    row, ref = _lost_intent("k-lease-after")
+    lease = payments._poll_first()
+    Payment.objects.filter(pk=row.pk).update(
+        created_at=timezone.now() - timedelta(seconds=3600 - 1),
+        next_check_at=timezone.now() - timedelta(seconds=1))
+    real_resolve = payments.resolve_merchant
+
+    def slow_resolver(scope_key):
+        _shift(row, 6)                                          # the bound passes meanwhile
+        return real_resolve(scope_key)
+
+    monkeypatch.setattr(payments, "resolve_merchant", slow_resolver)
+    seen = {}
+    real_create = FakeProvider.create_payment
+
+    def in_flight(self, *, merchant, request):
+        _shift(row, lease - 3)                                  # the provider is slow
+        seen["expiry"] = payments._expire_unconfirmed(row.pk, "poll")   # a concurrent poll
+        if paid:
+            STATE.set_status(ref, "succeeded")
+        return real_create(self, merchant=merchant, request=request)
+
+    monkeypatch.setattr(FakeProvider, "create_payment", in_flight)
+    # The claim past the bound is refused: the refresh expires the intent
+    # itself, and nothing goes to the provider.
+    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "applied"
+    assert "expiry" not in seen and len(STATE.ops("create")) == 1
+    row.refresh_from_db()
+    assert (row.status, row.status_reason) == ("expired", "provider_unconfirmed")
+    assert [n for n, _ in _ref_events(events)] == ["payment.failed"]
+
+
+def test_a_submit_is_not_claimed_past_the_bound(setup):
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=3600)
+    row, _ = _lost_intent("k-claim-bound")
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(seconds=3601),
+                                             next_check_at=_ago(seconds=1))
+    assert payments._claim_submit(Payment.objects.get(pk=row.pk)) is False
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(seconds=3500))
+    assert payments._claim_submit(Payment.objects.get(pk=row.pk)) is True
+
+
+def test_a_payer_replay_past_the_bound_expires_the_intent(setup, events):
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=3600)
+    row, _ = _lost_intent("k-replay-bound")
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=2))
+    again, created = _create(key="k-replay-bound")
+    assert created is False
+    assert (again.status, again.status_reason) == ("expired", "provider_unconfirmed")
+    assert [n for n, _ in _ref_events(events)] == ["payment.failed"]
+    assert len(STATE.ops("create")) == 1
+
+
+def test_a_payer_replay_past_the_bound_waits_for_a_lease_that_may_still_run(setup, events):
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=3600)
+    row, _ = _lost_intent("k-replay-lease")
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(seconds=3610),
+                                             next_check_at=timezone.now() + timedelta(seconds=30))
+    again, _ = _create(key="k-replay-lease")
+    assert (again.status, again.provider_ref) == ("created", "")
+    assert [n for n, _ in _ref_events(events)] == []
+    assert len(STATE.ops("create")) == 1
+
+
 def test_an_intent_that_lost_its_schedule_still_expires_at_its_bound(setup, events):
     row, _ = _lost_intent("k-unscheduled")
     Payment.objects.filter(pk=row.pk).update(

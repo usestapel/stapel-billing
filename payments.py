@@ -579,7 +579,11 @@ def _resume(payment, fingerprint: str):
     if _is_intent(payment):
         if timezone.now() - payment.created_at > _intent_bound():
             # The provider no longer remembers the key: a re-submit could
-            # open a second provider payment for the same request.
+            # open a second provider payment for the same request. The
+            # intent expires (unless a submit's lease may still run) and is
+            # returned as it then stands.
+            _expire_unconfirmed(payment.id, SOURCE_CREATE)
+            payment.refresh_from_db()
             return payment
         merchant = resolve_merchant(payment.scope_key)
         if _desk_changed(payment, merchant):
@@ -590,6 +594,8 @@ def _resume(payment, fingerprint: str):
         else:
             _desk_matches(payment, SOURCE_CREATE)
             if not _claim_submit(payment):
+                if _past_bound(payment):
+                    _expire_unconfirmed(payment.id, SOURCE_CREATE)
                 payment.refresh_from_db()
                 return payment
             _submit(payment, merchant)
@@ -612,6 +618,15 @@ def _intent_bound() -> timedelta:
     return RESUBMIT_WINDOW
 
 
+def _past_bound(payment) -> bool:
+    """The intent's bound has passed (read from the row: a caller's copy may
+    be older than the check it follows)."""
+    from .models import Payment
+
+    return Payment.objects.filter(
+        pk=payment.pk, created_at__lt=timezone.now() - _intent_bound()).exists()
+
+
 def _claim_submit(payment) -> bool:
     """Take *payment* to the provider: True for exactly one caller at a time.
 
@@ -622,7 +637,9 @@ def _claim_submit(payment) -> bool:
     not taken, unless the review is the informational ``desk_changed``.
     Taking it ends an earlier mismatch's evidence (``desk_changed_at``): the
     callers take it only after the desk matched, to send a re-submit
-    through it.
+    through it. Nothing is taken past the intent's bound (the caller's own
+    check of the bound may be seconds old), so every lease ends by the
+    bound plus one lease and the expiry can rely on it.
     """
     from django.db.models import Q
 
@@ -631,7 +648,7 @@ def _claim_submit(payment) -> bool:
     now = timezone.now()
     return bool(
         Payment.objects.filter(_submittable(), pk=payment.pk, status="created",
-                               provider_ref="")
+                               provider_ref="", created_at__gte=now - _intent_bound())
         .filter(Q(next_check_at__isnull=True) | Q(next_check_at__lte=now))
         .update(next_check_at=now + timedelta(seconds=_poll_first()), desk_changed_at=None,
                 updated_at=now)
@@ -1462,6 +1479,8 @@ def refresh_payment(payment, *, source: str = SOURCE_REFRESH) -> str:
     _desk_matches(payment, source)
     if not payment.provider_ref:
         if not _claim_submit(payment):
+            if _past_bound(payment):
+                return _expire_unconfirmed(payment.id, SOURCE_POLL)
             return "in_progress"
         try:
             _submit(payment, merchant)

@@ -147,9 +147,11 @@ on the payment resource and on the reference-payment facts, and three
   reason `provider_unconfirmed` and emits `payment.failed`. The expiry is
   an intent's only end: a callback, poll, replay or refresh that meets it
   past the bound expires it (also during a desk mismatch or under review),
-  and the poll finds it whatever its schedule. The expiry takes
-  the intent's lease in the same UPDATE, so a submit in flight is never
-  expired under it. A provider object that turns up later goes to review:
+  and the poll finds it whatever its schedule; a payer's replay answers
+  with the intent as it then stands (`expired`, or `created` while a
+  submit's lease may still run, expired by the next poll). The expiry takes
+  the intent's lease in the same UPDATE and no submit is claimed past the
+  bound, so a submit in flight is never expired under it. A provider object that turns up later goes to review:
   `late_success` when paid, otherwise `late_submit`, and the row is polled
   until that object is final or for `PAYMENT_POLL_GIVE_UP_SECONDS` after it
   turned up, then stops with `last_error = "poll_stopped"`.

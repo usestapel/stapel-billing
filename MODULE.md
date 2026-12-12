@@ -433,9 +433,13 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
   intent's one end: every path that meets an intent past the bound (poll,
   callback, replay, refresh; desk matching or not) expires it, the give-up
   horizon never stops an intent's polling, and the poll finds it by state
-  and bound whatever its schedule or review flag. The expiry takes the lease
-  in the same conditional UPDATE, so an intent whose submit is in flight is
-  not expired. A provider object that turns up later still matches
+  and bound whatever its schedule or review flag. A payer's replay past the
+  bound answers with the intent as it then stands: `expired`, or still
+  `created` while a submit's lease may run (the next poll expires it). The
+  expiry takes the lease in the same conditional UPDATE, and no submit is
+  claimed past the bound (the claim fails and the caller treats the intent
+  as past it), so every lease ends by the bound plus one lease and an
+  intent whose submit is in flight is not expired. A provider object that turns up later still matches
   by the payment id and goes to `needs_review`: `late_success` when paid,
   otherwise `late_submit` — the row stays `expired` and in the polling set
   until that object is final (a later success then moves it to
@@ -515,7 +519,9 @@ that names another desk, names none, or is missing; a payment that recorded
 none (written before the host supplied desks) is not compared on the desk,
 so it is not stranded. An intent is also compared on `provider`,
 `merchant_account_id` and `test`, which decide where a re-submit lands.
-While they differ:
+The one exception is the mock driver (`drive_mock`, `drive_mock_refund`,
+prototype posture only), which asks the `mock` provider without a desk
+check: it holds no real credentials. While they differ:
 
 - No provider call is made with the other credentials: no re-submit
   (replay, poll, `?refresh=true`), no re-fetch, no capture (including one

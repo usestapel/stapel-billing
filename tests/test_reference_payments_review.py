@@ -154,7 +154,9 @@ def test_a_client_retry_after_the_key_window_does_not_create_a_second_object(set
     again, created = _create(key="k-lost")
     assert not created
     assert len(STATE.objects) == 1
-    assert again.status == "created" and not again.provider_ref
+    # Not re-sent: past the bound the replay expires the intent.
+    assert (again.status, again.status_reason) == ("expired", "provider_unconfirmed")
+    assert not again.provider_ref
 
 
 def test_a_refund_is_not_resent_after_the_key_window(setup):
