@@ -512,10 +512,15 @@ and `test`, which decide where a re-submit lands. While they differ:
 
 - No provider call is made with the other credentials: no re-submit
   (replay, poll, `?refresh=true`), no re-fetch, no refund call.
-- The payment stays in the polling set with its normal backoff, with
+- The payment stays in the polling set, checked every
+  `PAYMENT_POLL_MAX_INTERVAL_SECONDS` (one query, no provider call), with
   `last_error = "desk_changed"` and the first-seen moment in
   `Payment.desk_changed_at`; `refresh_payment` answers `desk_changed`, the
-  poll report counts `desk_changed`.
+  poll report counts `desk_changed`. `PAYMENT_POLL_GIVE_UP_SECONDS` does not
+  apply while the mismatch lasts, for payments (open or late rows) and
+  pending refunds alike. The cost: a row whose desk never comes back is
+  checked at that interval until a person resolves it. Each poll run logs
+  one WARNING line with how many payments and refunds are waiting.
 - A provider callback (payment or refund) is journaled and answered `503`,
   so the provider asks again later.
 - An intent still expires at its bound (no provider call); an object that
@@ -523,16 +528,26 @@ and `test`, which decide where a re-submit lands. While they differ:
 - `refund_payment` is refused with 409 `payments_unavailable`,
   `reason: desk_changed`, and records nothing; a pending refund keeps
   `last_error = "desk_changed"` and is measured again later.
-- A mismatch older than `PAYMENT_DESK_CHANGE_GRACE_SECONDS` (default 3600)
-  also sets `needs_review` / `desk_changed` with one `payment.needs_review`
-  (once per mismatch). The flag is information for a person: it does not
-  take the row out of the polling set and does not stop it from resuming.
+- A mismatch episode older than `PAYMENT_DESK_CHANGE_GRACE_SECONDS`
+  (default 3600) also sets `needs_review` / `desk_changed` (one
+  `PaymentStatusChange` per episode) and emits `payment.needs_review` —
+  at most one such fact per payment per 24 h (`payments.DESK_NOTIFY_INTERVAL`),
+  however often the desk flaps. The flag is information for a person: it
+  does not take the row out of the polling set and does not stop it from
+  resuming. A desk that flaps on every check with a grace of 0 records one
+  `desk_changed` and one `desk_matched` row per flap and one fact a day.
 
 When the live merchant matches the payment again, processing resumes by
 itself at the next attempt (poll, replay, `?refresh=true`, the provider's
-retried callback): `desk_changed_at` is cleared and the payment is
-submitted, measured or refunded as usual. A replay of a payment the provider
-answered returns it as before, whatever the live desk.
+retried callback), however long the mismatch lasted: `desk_changed_at` is
+cleared, the polling window restarts (`Payment.polled_since` /
+`PaymentRefund.polled_since`: the give-up horizon is counted from the match,
+with a fresh backoff), a `desk_changed` flag that no higher reason replaced
+is cleared (`needs_review = false`, history row `desk_matched`), and the
+payment is submitted, measured or refunded as usual — a success then emits
+a plain `payment.completed`. A new episode after that may notify again,
+within the 24 h limit. A replay of a payment the provider answered returns
+it as before, whatever the live desk.
 
 Known limits:
 
@@ -545,7 +560,8 @@ Known limits:
   compared (`recipient_mismatch`; for an intent, the account itself).
 - Credentials for a past desk have no seam: a payment whose desk never
   comes back stays unmeasured (flagged `desk_changed` after the grace
-  period) and is settled by a person at the provider.
+  period, still checked at the ceiling interval) and is settled by a
+  person at the provider.
 
 ### Provider interface additions (`providers/base.py`)
 
@@ -578,8 +594,19 @@ payment fails with `provider_rejected:<code>`).
 `created → pending → succeeded | failed | cancelled | expired`
 (`payments.ALLOWED_TRANSITIONS`). Every reported status is recorded in
 `PaymentStatusChange`, applied or not. An open status after a terminal one is
-reordering (`stale`, ignored). Contradictions raise `needs_review` once, with
-`review_reason`, and emit `payment.needs_review` (never `payment.completed`):
+reordering (`stale`, ignored). Contradictions raise `needs_review` with
+`review_reason` and emit `payment.needs_review` (never `payment.completed`),
+once per distinct reason; the fact carries the reason that raised it.
+
+`review_reason` on the row shows one reason, by
+`payments.REVIEW_PRECEDENCE` (highest first): `amount_mismatch`,
+`currency_mismatch`, `recipient_mismatch`, `held_amount_mismatch`,
+`refund_amount_mismatch`, `repeat_reference_payment`, `status_after_success`
+(money contradictions), then `late_success`, `late_submit`, `desk_changed`.
+A new reason replaces the row's only when it ranks higher; the history
+(`PaymentStatusChange`) keeps every reason. Only `desk_changed` clears
+itself (when the desk matches and nothing higher holds the slot); the
+others stay until a person acts.
 
 | Reported | On | Result |
 |---|---|---|
@@ -587,7 +614,7 @@ reordering (`stale`, ignored). Contradictions raise `needs_review` once, with
 | succeeded, another succeeded payment already paid one of the references | open | `succeeded` + `repeat_reference_payment` (opt out per type: `allow_repeat_payments`) |
 | succeeded | failed / cancelled / expired | `succeeded` (the money is real) + `late_success` |
 | anything but succeeded, first answer | expired as `provider_unconfirmed` | stays `expired` + `late_submit`; polled until the object is final or the give-up horizon |
-| (no call made) | any, the live desk differs for longer than the grace period | unchanged + `desk_changed` (information; resumes on a match) |
+| (no call made) | any, the live desk differs for longer than the grace period | unchanged + `desk_changed` (information; resumes and clears on a match) |
 | failed / cancelled / expired | succeeded | stays `succeeded` + `status_after_success` |
 | held for capture at another amount | open | stays `pending`, not captured, `held_amount_mismatch` |
 
@@ -605,7 +632,7 @@ take them from the refunded payment.
 |---|---|---|
 | `payment.completed` | → `succeeded` with everything matching | — |
 | `payment.failed` | → `failed` / `cancelled` / `expired` | `reason` (provider's word) |
-| `payment.needs_review` | the review flag is first raised | `review_reason`, `provider_amount_minor`, `provider_currency` |
+| `payment.needs_review` | a review reason the payment did not have before (`desk_changed`: per episode, at most once per 24 h) | `review_reason` (the reason raising it), `provider_amount_minor`, `provider_currency` |
 | `payment.refunded` | a refund succeeded at the provider — once per refund, whichever measurement saw it first (create answer, re-fetch after the refund callback, polling) | `refund_id`, `refund_amount_minor` (measured), `refunded_minor` |
 | `payment.refund_failed` (since 0.26.1) | a refund ended without money going back: refused at create, or measured `canceled`/`failed` later | `refund_id`, `refund_amount_minor` (asked), `refunded_minor`, `refund_status`, `refund_reason` |
 
@@ -614,8 +641,9 @@ refund callback is re-fetched (`fetch_refund`, the body is never read for
 status or amount), and `poll_payments` re-measures pending refunds (back-off:
 at least half the refund's age between looks, within the poll interval
 bounds; a refund whose create answer was lost is re-sent with its key inside
-the idempotence window). Past `PAYMENT_POLL_GIVE_UP_SECONDS` polling stops
-with an ERROR and `last_error = "poll_stopped"`. A refund measured for
+the idempotence window). Past `PAYMENT_POLL_GIVE_UP_SECONDS` (from creation,
+or from the desk matching again) polling stops with an ERROR and
+`last_error = "poll_stopped"` — never while the payment's desk differs. A refund measured for
 another amount raises `needs_review` (`refund_amount_mismatch`).
 
 The reference owner settles on `payment.completed` and records the outcome

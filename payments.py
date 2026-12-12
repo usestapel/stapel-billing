@@ -110,6 +110,31 @@ REVIEW_DESK_CHANGED = "desk_changed"
 #: ``provider_unconfirmed`` (an answer that is not a success).
 REVIEW_LATE_SUBMIT = "late_submit"
 
+#: Which reason a payment's ``review_reason`` shows, highest first: money
+#: contradictions, then a late success, a late submit, a changed desk. A new
+#: reason takes the slot only when it ranks higher; the history
+#: (``PaymentStatusChange``) keeps every reason, and each distinct reason
+#: emits its ``payment.needs_review`` once, carrying that reason.
+REVIEW_PRECEDENCE = (
+    REVIEW_AMOUNT_MISMATCH,
+    REVIEW_CURRENCY_MISMATCH,
+    REVIEW_RECIPIENT_MISMATCH,
+    REVIEW_HELD_MISMATCH,
+    REVIEW_REFUND_MISMATCH,
+    REVIEW_REPEAT_REFERENCE,
+    REVIEW_STATUS_AFTER_SUCCESS,
+    REVIEW_LATE_SUCCESS,
+    REVIEW_LATE_SUBMIT,
+    REVIEW_DESK_CHANGED,
+)
+
+#: History reason of a ``desk_changed`` flag cleared because the desk
+#: matched again.
+DESK_MATCHED = "desk_matched"
+
+#: At most one ``desk_changed`` review fact per payment in this period.
+DESK_NOTIFY_INTERVAL = timedelta(hours=24)
+
 #: ``status_reason`` of an intent the provider never confirmed within the
 #: bound (``RESUBMIT_WINDOW``, or the polling give-up horizon if shorter).
 REASON_PROVIDER_UNCONFIRMED = "provider_unconfirmed"
@@ -545,7 +570,7 @@ def _resume(payment, fingerprint: str):
         if _desk_changed(payment, merchant):
             _desk_mismatch(payment.id, SOURCE_CREATE)
         else:
-            _desk_matches(payment)
+            _desk_matches(payment, SOURCE_CREATE)
             _submit(payment, merchant)
         payment.refresh_from_db()
     return payment
@@ -618,12 +643,13 @@ def _desk_mismatch(payment_id, source: str) -> str:
     """The live merchant differs from the payment's desk: ask nobody now.
 
     A condition, re-checked on every attempt: the payment keeps its place in
-    the polling set with the normal backoff and ``last_error =
-    "desk_changed"``; the first-seen moment is kept in ``desk_changed_at``.
-    Once the mismatch is older than ``PAYMENT_DESK_CHANGE_GRACE_SECONDS``
-    the payment is flagged ``needs_review`` / ``desk_changed`` (once per
-    mismatch) for a person to look at; processing resumes by itself when
-    the desk matches again (:func:`_desk_matches`).
+    the polling set at ``PAYMENT_POLL_MAX_INTERVAL_SECONDS``, with no give-up
+    horizon while the mismatch lasts, and ``last_error = "desk_changed"``;
+    the first-seen moment is kept in ``desk_changed_at``. A mismatch older
+    than ``PAYMENT_DESK_CHANGE_GRACE_SECONDS`` flags the payment
+    ``needs_review`` / ``desk_changed`` (once per mismatch); its fact goes
+    out at most once per payment per ``DESK_NOTIFY_INTERVAL``. Processing
+    resumes by itself when the desk matches again (:func:`_desk_matches`).
     """
     from .models import Payment
 
@@ -635,22 +661,41 @@ def _desk_mismatch(payment_id, source: str) -> str:
         events = []
         if now - payment.desk_changed_at >= _desk_grace() and not payment.status_changes.filter(
                 reason=REVIEW_DESK_CHANGED, created_at__gte=payment.desk_changed_at).exists():
-            if _flag_review(payment, REVIEW_DESK_CHANGED, source, "", payment.status):
-                events.append(EVENT_NEEDS_REVIEW)
+            _flag_review(payment, REVIEW_DESK_CHANGED, source, "", payment.status)
+            if (payment.desk_notified_at is None
+                    or now - payment.desk_notified_at >= DESK_NOTIFY_INTERVAL):
+                payment.desk_notified_at = now
+                events.append(_review_event(REVIEW_DESK_CHANGED))
         if payment.status in _OPEN or _late_row(payment):
-            _schedule_next_check(payment, now, since=_late_since(payment))
+            _schedule_next_check(payment, now)
         payment.save()
-        for name in events:
-            emit(name, _payload(payment), key=str(payment.id))
+        _emit_facts(payment, events)
     return REVIEW_DESK_CHANGED
 
 
-def _desk_matches(payment) -> None:
-    """The desk matches (again): forget the mismatch, if one was recorded."""
+def _desk_matches(payment, source: str) -> None:
+    """The desk matches (again). After a mismatch: forget it, restart the
+    polling window from now, and clear a ``desk_changed`` review flag that no
+    higher reason has replaced (recorded as ``desk_matched``)."""
     from .models import Payment
 
-    Payment.objects.filter(pk=payment.pk, desk_changed_at__isnull=False).update(
-        desk_changed_at=None, updated_at=timezone.now())
+    with transaction.atomic():
+        row = (Payment.objects.select_for_update()
+               .filter(pk=payment.pk, desk_changed_at__isnull=False).first())
+        if row is None:
+            return
+        now = timezone.now()
+        row.desk_changed_at = None
+        row.polled_since = now
+        row.check_attempts = 0
+        if row.last_error == REVIEW_DESK_CHANGED:
+            row.last_error = ""
+        if row.needs_review and row.review_reason == REVIEW_DESK_CHANGED:
+            row.needs_review = False
+            row.review_reason = ""
+            _record_change(row, row.status, row.status, False, DESK_MATCHED, source, "")
+        row.save(update_fields=["desk_changed_at", "polled_since", "check_attempts",
+                                "last_error", "needs_review", "review_reason", "updated_at"])
 
 
 def _refuse_refund_for_desk():
@@ -811,13 +856,42 @@ def _transition(payment, target: str, source: str, provider_status: str, reason:
 
 
 def _flag_review(payment, reason: str, source: str, provider_status: str, target: str) -> bool:
-    """Raise the review flag; True when it was not raised before (emit once)."""
-    first = not payment.needs_review
+    """Record *reason* and raise the review flag (:func:`_take_review`).
+
+    True when the payment never had *reason* before: each distinct reason
+    emits its fact once.
+    """
+    new = not payment.status_changes.filter(reason=reason).exists()
     _record_change(payment, payment.status, target, False, reason, source, provider_status)
-    if first:
-        payment.needs_review = True
+    _take_review(payment, reason)
+    return new
+
+
+def _review_rank(reason: str) -> int:
+    """Position in ``REVIEW_PRECEDENCE``; an unknown reason ranks above all."""
+    try:
+        return REVIEW_PRECEDENCE.index(reason)
+    except ValueError:
+        return -1
+
+
+def _take_review(payment, reason: str) -> None:
+    """Raise the flag; the row shows *reason* unless it holds a higher one."""
+    if (not payment.needs_review or not payment.review_reason
+            or _review_rank(reason) < _review_rank(payment.review_reason)):
         payment.review_reason = reason[:64]
-    return first
+    payment.needs_review = True
+
+
+def _review_event(reason: str) -> tuple:
+    """A ``payment.needs_review`` fact that carries the reason raising it."""
+    return (EVENT_NEEDS_REVIEW, reason)
+
+
+def _emit_facts(payment, events) -> None:
+    for event in events:
+        name, reason = event if isinstance(event, tuple) else (event, None)
+        emit(name, _payload(payment, review_reason=reason), key=str(payment.id))
 
 
 def _mismatch(payment, snapshot: ProviderPayment) -> str:
@@ -925,17 +999,14 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
 
             payment.provider_expires_at = parse_datetime(snapshot.expires_at) or payment.provider_expires_at
         outcome, events = _decide(payment, snapshot, source)
-        if payment.status in _OPEN:
+        if payment.status in _OPEN or (_late_row(payment) and snapshot.status in _OPEN):
+            # A late row is polled until its provider object is final, or
+            # the give-up horizon counted from when it turned up.
             _schedule_next_check(payment, now)
-        elif _late_row(payment) and snapshot.status in _OPEN:
-            # Polled until the provider object is final, or the give-up
-            # horizon counted from when it turned up.
-            _schedule_next_check(payment, now, since=_late_since(payment))
         else:
             payment.next_check_at = None
         payment.save()
-        for name in events:
-            emit(name, _payload(payment), key=str(payment.id))
+        _emit_facts(payment, events)
     if outcome == "capture":
         return _capture(payment_id, snapshot, merchant)
     return outcome
@@ -964,7 +1035,7 @@ def _decide(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]
                 reason = REVIEW_REPEAT_REFERENCE
             if reason:
                 _flag_review(payment, reason, source, pstatus, target)
-                return "review", [EVENT_NEEDS_REVIEW]
+                return "review", [_review_event(reason)]
             return "applied", [EVENT_COMPLETED]
         _transition(payment, target, source, pstatus, snapshot.reason)
         return "applied", [EVENT_FAILED]
@@ -973,21 +1044,21 @@ def _decide(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]
         if target == "succeeded":
             reason = _mismatch(payment, snapshot)
             if reason and _flag_review(payment, reason, source, pstatus, target):
-                return "review", [EVENT_NEEDS_REVIEW]
+                return "review", [_review_event(reason)]
             return "duplicate", []
         if target in _OPEN:
             _record_change(payment, current, target, False, "stale", source, pstatus)
             return "stale", []
         if _flag_review(payment, REVIEW_STATUS_AFTER_SUCCESS, source, pstatus, target):
-            return "review", [EVENT_NEEDS_REVIEW]
+            return "review", [_review_event(REVIEW_STATUS_AFTER_SUCCESS)]
         return "review", []
 
     # current is failed / cancelled / expired
     late = _late_row(payment)
     if late and target != "succeeded":
         if not payment.status_changes.filter(reason=REVIEW_LATE_SUBMIT).exists():
-            first = _flag_review(payment, REVIEW_LATE_SUBMIT, source, pstatus, target)
-            return "review", [EVENT_NEEDS_REVIEW] if first else []
+            _flag_review(payment, REVIEW_LATE_SUBMIT, source, pstatus, target)
+            return "review", [_review_event(REVIEW_LATE_SUBMIT)]
         if target in _OPEN:
             return "duplicate", []
     if target == current:
@@ -1000,18 +1071,18 @@ def _decide(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]
         # so the status follows the money; the reference owner does NOT get
         # a payment.completed for it — a person decides (the reference may
         # have been paid another way in between).
+        events = []
+        if not payment.status_changes.filter(reason=REVIEW_LATE_SUCCESS).exists():
+            events.append(_review_event(REVIEW_LATE_SUCCESS))
         _record_change(payment, current, target, True, REVIEW_LATE_SUCCESS, source, pstatus)
-        mismatch = _mismatch(payment, snapshot)
-        if mismatch:
-            _record_change(payment, target, target, False, mismatch, source, pstatus)
         payment.status = "succeeded"
         payment.succeeded_at = timezone.now()
         payment.next_check_at = None
-        first = not payment.needs_review or late
-        payment.needs_review = True
-        if first:
-            payment.review_reason = REVIEW_LATE_SUCCESS
-        return "review", [EVENT_NEEDS_REVIEW] if first else []
+        _take_review(payment, REVIEW_LATE_SUCCESS)
+        mismatch = _mismatch(payment, snapshot)
+        if mismatch and _flag_review(payment, mismatch, source, pstatus, target):
+            events.append(_review_event(mismatch))
+        return "review", events
     _record_change(payment, current, target, False, "terminal_conflict", source, pstatus)
     return "conflict", []
 
@@ -1026,7 +1097,7 @@ def _decide_held(payment, snapshot: ProviderPayment, source: str) -> tuple[str, 
     reason = _mismatch(payment, snapshot)
     if reason:
         if _flag_review(payment, REVIEW_HELD_MISMATCH, source, pstatus, "pending"):
-            return "review", [EVENT_NEEDS_REVIEW]
+            return "review", [_review_event(REVIEW_HELD_MISMATCH)]
         return "review", []
     policy = str(billing_settings.HELD_PAYMENT_POLICY or "capture")
     if policy == "capture":
@@ -1084,15 +1155,32 @@ def _late_since(payment):
     return first.created_at if first else None
 
 
-def _schedule_next_check(payment, now, *, since=None) -> None:
+def _poll_origin(payment):
+    """Where the give-up horizon is counted from: the latest of creation, a
+    late row's object turning up, and the desk matching again."""
+    marks = (payment.created_at, _late_since(payment), payment.polled_since)
+    return max((m for m in marks if m), default=None)
+
+
+def _poll_ceiling() -> int:
+    from .conf import billing_settings
+
+    return max(_poll_first(), int(billing_settings.PAYMENT_POLL_MAX_INTERVAL_SECONDS or 1800))
+
+
+def _schedule_next_check(payment, now) -> None:
     """Back off the next poll; stop ``PAYMENT_POLL_GIVE_UP_SECONDS`` after
-    *since* (a late row's object appearing) or else after creation."""
+    :func:`_poll_origin`. While the desk differs there is no horizon: the
+    payment is checked at the ceiling interval until the desk matches."""
     from .conf import billing_settings
 
     first = _poll_first()
-    ceiling = max(first, int(billing_settings.PAYMENT_POLL_MAX_INTERVAL_SECONDS or 1800))
+    ceiling = _poll_ceiling()
+    if payment.desk_changed_at is not None:
+        payment.next_check_at = now + timedelta(seconds=ceiling)
+        return
     give_up = int(billing_settings.PAYMENT_POLL_GIVE_UP_SECONDS or 0)
-    origin = since or payment.created_at
+    origin = _poll_origin(payment)
     if give_up and origin and now - origin > timedelta(seconds=give_up):
         if payment.next_check_at is not None:
             logger.error(
@@ -1100,7 +1188,7 @@ def _schedule_next_check(payment, now, *, since=None) -> None:
                 "check it at the provider", payment.id, payment.status, give_up,
             )
         payment.next_check_at = None
-        if since is not None:
+        if _late_row(payment):
             payment.last_error = POLL_STOPPED
         return
     payment.check_attempts += 1
@@ -1111,7 +1199,7 @@ def _schedule_next_check(payment, now, *, since=None) -> None:
 # ─── Facts ────────────────────────────────────────────────────────────
 
 
-def _payload(payment) -> dict:
+def _payload(payment, *, review_reason: Optional[str] = None) -> dict:
     items = []
     for item in payment.items.all().prefetch_related("facets"):
         items.append({
@@ -1144,9 +1232,9 @@ def _payload(payment) -> dict:
     }
     if payment.status_reason:
         payload["reason"] = payment.status_reason
-    if payment.needs_review:
+    if payment.needs_review or review_reason:
         payload["needs_review"] = True
-        payload["review_reason"] = payment.review_reason
+        payload["review_reason"] = review_reason or payment.review_reason
         if payment.provider_amount_minor is not None:
             payload["provider_amount_minor"] = payment.provider_amount_minor
         if payment.provider_currency:
@@ -1189,7 +1277,7 @@ def refresh_payment(payment, *, source: str = SOURCE_REFRESH) -> str:
         raise ProviderUnavailable("no merchant for the payment's scope")
     if _desk_changed(payment, merchant):
         return _desk_mismatch(payment.id, source)
-    _desk_matches(payment)
+    _desk_matches(payment, source)
     if not payment.provider_ref:
         if not _claim_submit(payment):
             return "in_progress"
@@ -1294,7 +1382,7 @@ def handle_callback(provider_name: str, *, body: bytes, headers: Mapping[str, st
                  SOURCE_CALLBACK, source_ip, True, "error", REVIEW_DESK_CHANGED)
         _desk_mismatch(payment.id, SOURCE_CALLBACK)
         return 503, "error"
-    _desk_matches(payment)
+    _desk_matches(payment, SOURCE_CALLBACK)
     try:
         snapshot = provider.fetch_payment(merchant=merchant, provider_ref=verdict.provider_ref)
     except (ProviderUnavailable, ProviderNotConfiguredError) as exc:
@@ -1362,9 +1450,26 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
             logger.exception("billing.poll_payments: payment %s failed", payment.id)
             _reschedule(payment)
     _poll_refunds(report, batch=batch, budget=budget, started=started)
+    _log_desk_waits()
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)
     logger.info("billing.poll_payments: %s", report)
     return report
+
+
+def _log_desk_waits() -> None:
+    """One line per run: how many polled rows wait for their desk to match."""
+    from .models import Payment, PaymentRefund, RefundStatus
+
+    payments_waiting = Payment.objects.filter(desk_changed_at__isnull=False,
+                                              next_check_at__isnull=False).count()
+    refunds_waiting = PaymentRefund.objects.filter(status=RefundStatus.PENDING,
+                                                   last_error=REVIEW_DESK_CHANGED).count()
+    if payments_waiting or refunds_waiting:
+        logger.warning(
+            "billing.poll_payments: %s payment(s) and %s refund(s) wait for the live "
+            "merchant to match their desk; nothing is asked at the provider until it does",
+            payments_waiting, refunds_waiting,
+        )
 
 
 def _reschedule(payment) -> None:
@@ -1373,7 +1478,7 @@ def _reschedule(payment) -> None:
     with transaction.atomic():
         row = Payment.objects.select_for_update().get(pk=payment.pk)
         if row.status in _OPEN or _late_row(row):
-            _schedule_next_check(row, timezone.now(), since=_late_since(row))
+            _schedule_next_check(row, timezone.now())
             row.save(update_fields=["next_check_at", "check_attempts", "last_error", "updated_at"])
 
 
@@ -1533,11 +1638,12 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
                 # did not say): the money moved, a person reconciles it.
                 if _flag_review(payment, REVIEW_REFUND_MISMATCH, source,
                                 refund.provider_status, payment.status):
-                    events.append(EVENT_NEEDS_REVIEW)
+                    events.append(_review_event(REVIEW_REFUND_MISMATCH))
                 fields += ["needs_review", "review_reason"]
             payment.save(update_fields=fields)
-            for name in events:
-                body = _payload(payment)
+            for event in events:
+                name, why = event if isinstance(event, tuple) else (event, None)
+                body = _payload(payment, review_reason=why)
                 if name == EVENT_REFUNDED:
                     body.update({"refund_id": str(refund.id), "refund_amount_minor": amount,
                                  "refunded_minor": payment.refunded_minor})
@@ -1573,9 +1679,9 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
     if merchant is None:
         raise ProviderUnavailable("no merchant for the payment's scope")
     if _desk_changed(payment, merchant):
-        PaymentRefund.objects.filter(pk=refund.pk).update(
-            last_error=REVIEW_DESK_CHANGED, updated_at=timezone.now())
+        _refund_desk_mismatch(refund)
         return REVIEW_DESK_CHANGED
+    _refund_desk_matches(refund)
     provider = get_reference_provider(payment.provider)
     if not refund.provider_ref:
         if timezone.now() - refund.created_at > RESUBMIT_WINDOW:
@@ -1611,6 +1717,34 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
     return outcome
 
 
+def _refund_desk_mismatch(refund) -> None:
+    """Nothing asked while the desk differs; the refund stays in the polling
+    set with no give-up horizon (``last_error = "desk_changed"``)."""
+    from .models import PaymentRefund
+
+    PaymentRefund.objects.filter(pk=refund.pk).update(
+        last_error=REVIEW_DESK_CHANGED, updated_at=timezone.now())
+    refund.last_error = REVIEW_DESK_CHANGED
+
+
+def _refund_desk_matches(refund) -> None:
+    """The desk matches again after a mismatch: the refund's polling window
+    restarts from now."""
+    from .models import PaymentRefund
+
+    if refund.last_error != REVIEW_DESK_CHANGED:
+        return
+    now = timezone.now()
+    PaymentRefund.objects.filter(pk=refund.pk, last_error=REVIEW_DESK_CHANGED).update(
+        last_error="", polled_since=now, updated_at=now)
+    refund.last_error = ""
+    refund.polled_since = now
+
+
+def _refund_origin(refund):
+    return max(refund.created_at, refund.polled_since or refund.created_at)
+
+
 def _stop_refund_polling(refund, why: str) -> None:
     from .models import PaymentRefund
 
@@ -1624,12 +1758,13 @@ def _stop_refund_polling(refund, why: str) -> None:
 
 def _refund_due(refund, now) -> bool:
     """Backoff without a schedule column: wait at least half the refund's
-    age since the last look, between the first interval and the ceiling."""
-    from .conf import billing_settings
-
+    age since the last look, between the first interval and the ceiling;
+    the ceiling while its desk differs."""
     first = _poll_first()
-    ceiling = max(first, int(billing_settings.PAYMENT_POLL_MAX_INTERVAL_SECONDS or 1800))
-    age = (now - refund.created_at).total_seconds()
+    ceiling = _poll_ceiling()
+    if refund.last_error == REVIEW_DESK_CHANGED:
+        return (now - refund.updated_at).total_seconds() >= ceiling
+    age = (now - _refund_origin(refund)).total_seconds()
     wait = min(ceiling, max(first, age / 2))
     return (now - refund.updated_at).total_seconds() >= wait
 
@@ -1658,7 +1793,8 @@ def _poll_refunds(report: dict, *, batch: int, budget: float, started: float) ->
         if time.monotonic() - started > budget:
             report["truncated"] = True
             break
-        if give_up and (now - refund.created_at).total_seconds() > give_up:
+        if give_up and (now - _refund_origin(refund)).total_seconds() > give_up \
+                and not _refund_waits_for_desk(refund):
             _stop_refund_polling(refund, f"no final answer after {give_up}s")
             continue
         try:
@@ -1675,6 +1811,14 @@ def _poll_refunds(report: dict, *, batch: int, budget: float, started: float) ->
             report["errors"] += 1
             logger.exception("billing.poll_payments: refund %s failed", refund.id)
             PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=timezone.now())
+
+
+def _refund_waits_for_desk(refund) -> bool:
+    """The refund's desk differs now, or did at its last look: no horizon."""
+    if refund.last_error == REVIEW_DESK_CHANGED:
+        return True
+    merchant = resolve_merchant(refund.payment.scope_key)
+    return merchant is not None and _desk_changed(refund.payment, merchant)
 
 
 def _handle_refund_callback(provider_name: str, provider, verdict, source_ip) -> tuple[int, str]:
@@ -1705,9 +1849,9 @@ def _handle_refund_callback(provider_name: str, provider, verdict, source_ip) ->
     if _desk_changed(payment, merchant):
         _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
                  SOURCE_CALLBACK, source_ip, True, "error", REVIEW_DESK_CHANGED)
-        PaymentRefund.objects.filter(pk=refund.pk).update(
-            last_error=REVIEW_DESK_CHANGED, updated_at=timezone.now())
+        _refund_desk_mismatch(refund)
         return 503, "error"
+    _refund_desk_matches(refund)
     try:
         result = provider.fetch_refund(merchant=merchant, provider_ref=verdict.refund_ref)
     except (ProviderUnavailable, ProviderNotConfiguredError, ReferencePaymentsUnsupported) as exc:

@@ -21,7 +21,7 @@ from rest_framework.test import APIClient
 from stapel_billing import payments
 from stapel_billing.merchants import Merchant, merchant_from_mapping
 from stapel_billing import models as billing_models
-from stapel_billing.models import Payment
+from stapel_billing.models import Payment, PaymentRefund
 from stapel_billing.payment_views import payment_to_dto
 from stapel_billing.providers.base import ProviderPayment
 from stapel_billing.tests import payment_host as host
@@ -627,6 +627,335 @@ def test_no_secret_in_row_response_fact_or_log(setup, events, caplog):
     assert host.SECRET_B not in repr(Merchant(provider="fake", secret=host.SECRET_B, desk_ref=DESK_1))
 
 
+# ─── A mismatch outlives the polling horizon ─────────────────────────
+
+
+def _conf(settings, **values):
+    conf = dict(settings.STAPEL_BILLING)
+    conf.update(values)
+    settings.STAPEL_BILLING = conf
+
+
+def _ago(**delta):
+    return timezone.now() - timedelta(**delta)
+
+
+def _needs_review_reasons(seen):
+    return [p["review_reason"] for n, p in _ref_events(seen) if n == "payment.needs_review"]
+
+
+def test_a_mismatch_past_the_horizon_is_recorded_once_the_desk_matches(setup, events):
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=7200)
+    payment, _ = _create(key="k-long")
+    _replace_desk(setup)
+    STATE.set_status(payment.provider_ref, "succeeded")      # paid at the provider
+    for hours in (1, 2, 3, 30):                               # the beat runs for a day
+        Payment.objects.filter(pk=payment.pk).update(created_at=_ago(hours=hours))
+        _persist_mismatch(payment)
+        payments.poll_payments()
+        row = Payment.objects.get(pk=payment.pk)
+        assert row.next_check_at is not None, hours            # no give-up meanwhile
+    ceiling = timedelta(seconds=1800)                         # PAYMENT_POLL_MAX_INTERVAL_SECONDS
+    assert abs(row.next_check_at - timezone.now() - ceiling) < timedelta(seconds=60)
+    assert STATE.ops("fetch") == [] and row.last_error == "desk_changed"
+
+    _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+    _due(row)
+    payments.poll_payments()
+    row.refresh_from_db()
+    assert (row.status, row.needs_review, row.review_reason, row.desk_changed_at) == (
+        "succeeded", False, "", None)
+    completed = [p for n, p in _ref_events(events) if n == "payment.completed"]
+    assert len(completed) == 1 and "needs_review" not in completed[0]
+    assert _needs_review_reasons(events) == ["desk_changed"]
+    assert row.status_changes.filter(reason="desk_matched").count() == 1
+
+
+def test_the_polling_window_restarts_when_the_desk_matches(setup):
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=7200)
+    payment, _ = _create(key="k-window")
+    Payment.objects.filter(pk=payment.pk).update(created_at=_ago(hours=3), check_attempts=7)
+    _replace_desk(setup)
+    _due(payment)
+    payments.poll_payments()
+    _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+    _due(payment)
+    payments.poll_payments()                                  # still pending at the provider
+    row = Payment.objects.get(pk=payment.pk)
+    assert row.next_check_at is not None and row.polled_since is not None
+    assert row.check_attempts == 1                             # a fresh backoff
+    # The horizon now runs from the match.
+    Payment.objects.filter(pk=payment.pk).update(polled_since=_ago(seconds=7201))
+    _due(row)
+    payments.poll_payments()
+    row.refresh_from_db()
+    assert row.status == "pending" and row.next_check_at is None
+
+
+def _pending_refund(payment, key="r-long"):
+    STATE.refund_status = "pending"
+    refund = payments.refund_payment(payment.id, idempotency_key=key, amount_minor=1000)
+    assert refund.status == "pending" and refund.provider_ref
+    return refund
+
+
+def test_a_pending_refund_past_the_horizon_under_a_mismatch_is_recorded(setup, events):
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=7200)
+    payment = _paid()
+    refund = _pending_refund(payment)
+    _replace_desk(setup)
+    STATE.set_refund(refund.provider_ref, "succeeded")        # paid out at the provider
+    for hours in (3, 30):
+        PaymentRefund.objects.filter(pk=refund.pk).update(created_at=_ago(hours=hours),
+                                                          updated_at=_ago(hours=1))
+        payments.poll_payments()
+        refund.refresh_from_db()
+        assert (refund.status, refund.last_error) == ("pending", "desk_changed"), hours
+    assert STATE.ops("fetch_refund") == []
+
+    _merchants(setup, desk_ref=DESK_1)
+    PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=_ago(hours=1))
+    payments.poll_payments()
+    refund.refresh_from_db()
+    assert (refund.status, refund.last_error) == ("succeeded", "")
+    assert Payment.objects.get(pk=payment.pk).refunded_minor == 1000
+    assert [n for n, _ in _ref_events(events) if n.startswith("payment.refund")] == [
+        "payment.refunded"]
+
+
+def test_a_refunds_polling_window_restarts_when_the_desk_matches(setup):
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=7200)
+    refund = _pending_refund(_paid())
+    _replace_desk(setup)
+    PaymentRefund.objects.filter(pk=refund.pk).update(created_at=_ago(hours=3),
+                                                      updated_at=_ago(hours=1))
+    payments.poll_payments()
+    _merchants(setup, desk_ref=DESK_1)
+    PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=_ago(hours=1))
+    payments.poll_payments()                                  # still pending at the provider
+    refund.refresh_from_db()
+    assert (refund.status, refund.last_error) == ("pending", "") and refund.polled_since
+    PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=_ago(hours=1))
+    payments.poll_payments()
+    refund.refresh_from_db()
+    assert refund.last_error == ""                             # inside the new window
+    PaymentRefund.objects.filter(pk=refund.pk).update(polled_since=_ago(seconds=7201),
+                                                      updated_at=_ago(hours=1))
+    payments.poll_payments()
+    refund.refresh_from_db()
+    assert (refund.status, refund.last_error) == ("pending", "poll_stopped")
+
+
+def test_a_refund_under_a_mismatch_is_looked_at_only_at_the_ceiling(setup):
+    refund = _pending_refund(_paid())
+    _replace_desk(setup)
+    PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=_ago(hours=1))
+    payments.poll_payments()
+    refund.refresh_from_db()
+    assert refund.last_error == "desk_changed"
+    # Young, so half its age would already be due; the ceiling is not.
+    PaymentRefund.objects.filter(pk=refund.pk).update(created_at=_ago(minutes=20),
+                                                      updated_at=_ago(minutes=10))
+    assert payments.poll_payments()["refunds_due"] == 0
+    PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=_ago(seconds=1801))
+    assert payments.poll_payments()["refunds_due"] == 1
+
+
+def test_a_match_clears_the_desk_marker_even_when_nothing_else_runs(setup):
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        _create(key="k-marker")
+    row = Payment.objects.get()
+    _replace_desk(setup)
+    _due(row)
+    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "desk_changed"
+    _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+    # Another caller holds the submit lease: this one only sees the match.
+    Payment.objects.filter(pk=row.pk).update(next_check_at=timezone.now() + timedelta(minutes=5))
+    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "in_progress"
+    row.refresh_from_db()
+    assert (row.last_error, row.desk_changed_at) == ("", None)
+
+
+def test_the_poll_counts_the_rows_waiting_on_a_desk_in_one_line(setup, caplog):
+    import logging
+
+    for i in range(3):
+        host.add_invoice(f"inv-w{i}", scope=host.SCOPE_B)
+        payments.create_payment(
+            payer_id=f"u-w{i}", method="sbp", idempotency_key=f"k-w{i}",
+            items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": f"inv-w{i}"}])
+    paid = _paid()
+    refund = _pending_refund(paid)
+    _replace_desk(setup)
+    # A finished payment touched by a callback during the mismatch is not
+    # polled, so it is not waiting.
+    assert _callback(paid.provider_ref) == (503, "error")
+    assert Payment.objects.get(pk=paid.pk).desk_changed_at is not None
+    PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=_ago(hours=1))
+    for run in (1, 2):
+        Payment.objects.filter(status="pending").update(next_check_at=_ago(seconds=1))
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="stapel_billing"):
+            payments.poll_payments()
+        lines = [r.getMessage() for r in caplog.records if "wait for the live merchant" in r.getMessage()]
+        assert lines == ["billing.poll_payments: 3 payment(s) and 1 refund(s) wait for the live "
+                         "merchant to match their desk; nothing is asked at the provider until "
+                         "it does"], run
+    _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+    Payment.objects.filter(status="pending").update(next_check_at=_ago(seconds=1))
+    PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=_ago(hours=1))
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="stapel_billing"):
+        payments.poll_payments()
+    assert not [r for r in caplog.records if "wait for the live merchant" in r.getMessage()]
+
+
+# ─── Review-reason precedence ─────────────────────────────────────────
+
+
+def test_every_review_reason_has_one_rank():
+    reasons = {v for k, v in vars(payments).items()
+               if k.startswith("REVIEW_") and isinstance(v, str)}
+    assert reasons == set(payments.REVIEW_PRECEDENCE)
+    assert len(payments.REVIEW_PRECEDENCE) == len(reasons)
+    assert payments.REVIEW_PRECEDENCE[-3:] == ("late_success", "late_submit", "desk_changed")
+
+
+_PAIRS = [(a, b) for a in payments.REVIEW_PRECEDENCE for b in payments.REVIEW_PRECEDENCE if a != b]
+
+
+@pytest.mark.parametrize("first,second", _PAIRS, ids=[f"{a}-then-{b}" for a, b in _PAIRS])
+def test_the_higher_review_reason_holds_the_slot(setup, first, second):
+    payment, _ = _create()
+    row = Payment.objects.get(pk=payment.pk)
+    assert payments._flag_review(row, first, "poll", "", row.status) is True
+    assert payments._flag_review(row, second, "poll", "", row.status) is True
+    assert payments._flag_review(row, second, "poll", "", row.status) is False
+    rank = payments.REVIEW_PRECEDENCE.index
+    assert row.needs_review is True
+    assert row.review_reason == (first if rank(first) < rank(second) else second)
+    history = list(row.status_changes.order_by("created_at", "id").values_list("reason", flat=True))
+    assert [r for r in history if r in payments.REVIEW_PRECEDENCE] == [first, second, second]
+
+
+def test_a_late_success_for_another_amount_shows_the_money_contradiction(setup, events):
+    STATE.fail_next = ["lost"]
+    with pytest.raises(payments.PaymentError):
+        _create(key="k-late-amt")
+    row = Payment.objects.get()
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=24), next_check_at=_ago(seconds=1))
+    payments.poll_payments()
+    (ref,) = STATE.objects
+    STATE.set_status(ref, "pending", amount_minor=1)
+    assert _callback(ref, payment_id=str(row.pk)) == (200, "review")
+    STATE.set_status(ref, "succeeded", amount_minor=1)
+    assert _callback(ref) == (200, "review")
+    row.refresh_from_db()
+    assert (row.status, row.needs_review, row.review_reason) == ("succeeded", True, "amount_mismatch")
+    assert _needs_review_reasons(events) == ["late_submit", "late_success", "amount_mismatch"]
+    assert [n for n, _ in _ref_events(events)].count("payment.completed") == 0
+    assert _callback(ref) == (200, "duplicate")
+    assert len(_needs_review_reasons(events)) == 3
+
+
+def test_a_desk_flag_clears_itself_when_the_desk_matches(setup, events):
+    _conf(setup, PAYMENT_DESK_CHANGE_GRACE_SECONDS=0)
+    payment, _ = _create(key="k-clear")
+    _replace_desk(setup)
+    assert payments.refresh_payment(Payment.objects.get(pk=payment.pk)) == "desk_changed"
+    row = Payment.objects.get(pk=payment.pk)
+    assert (row.needs_review, row.review_reason) == (True, "desk_changed")
+    _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+    assert payments.refresh_payment(row) == "duplicate"
+    row.refresh_from_db()
+    assert (row.needs_review, row.review_reason, row.desk_changed_at) == (False, "", None)
+    assert list(row.status_changes.filter(reason__startswith="desk_").order_by("created_at", "id")
+                .values_list("reason", "applied")) == [("desk_changed", False),
+                                                       ("desk_matched", False)]
+    assert _needs_review_reasons(events) == ["desk_changed"]
+
+
+def test_a_higher_reason_keeps_the_payment_in_review_after_the_desk_matches(setup, events):
+    _conf(setup, PAYMENT_DESK_CHANGE_GRACE_SECONDS=0)
+    payment, _ = _create(key="k-keep")
+    STATE.set_status(payment.provider_ref, "succeeded", amount_minor=1)
+    assert _callback(payment.provider_ref) == (200, "review")
+    _replace_desk(setup)
+    assert _callback(payment.provider_ref) == (503, "error")
+    row = Payment.objects.get(pk=payment.pk)
+    assert (row.needs_review, row.review_reason) == (True, "amount_mismatch")
+    assert row.status_changes.filter(reason="desk_changed").count() == 1
+    _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+    assert _callback(payment.provider_ref) == (200, "duplicate")
+    row.refresh_from_db()
+    assert (row.needs_review, row.review_reason, row.desk_changed_at) == (True, "amount_mismatch", None)
+    assert not row.status_changes.filter(reason="desk_matched").exists()
+    assert _needs_review_reasons(events) == ["amount_mismatch", "desk_changed"]
+
+
+def test_after_a_resolved_mismatch_a_success_is_clean_and_a_contradiction_is_named(setup, events):
+    _conf(setup, PAYMENT_DESK_CHANGE_GRACE_SECONDS=0)
+    host.add_invoice("inv-c", scope=host.SCOPE_B)
+    clean, _ = _create(key="k-c1")
+    other, _ = payments.create_payment(
+        payer_id="u-2", method="sbp", idempotency_key="k-c2",
+        items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-c"}])
+    Payment.objects.update(next_check_at=_ago(seconds=1))
+    _replace_desk(setup)
+    payments.poll_payments()
+    assert Payment.objects.filter(needs_review=True, review_reason="desk_changed").count() == 2
+    _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+    STATE.set_status(clean.provider_ref, "succeeded")
+    STATE.set_status(other.provider_ref, "succeeded", amount_minor=1)
+    assert _callback(clean.provider_ref) == (200, "applied")
+    assert _callback(other.provider_ref) == (200, "review")
+    facts = {(n, p["payment_id"]): p for n, p in _ref_events(events)}
+    done = facts[("payment.completed", str(clean.id))]
+    assert "needs_review" not in done and "review_reason" not in done
+    assert facts[("payment.needs_review", str(other.id))]["review_reason"] == "amount_mismatch"
+    assert Payment.objects.get(pk=clean.pk).needs_review is False
+
+
+def test_an_intent_in_review_for_a_higher_reason_stays_blocked(setup):
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        _create(key="k-blocked")
+    row = Payment.objects.get()
+    Payment.objects.filter(pk=row.pk).update(needs_review=True, review_reason="late_submit",
+                                             next_check_at=_ago(seconds=1))
+    again, _ = _create(key="k-blocked")
+    assert (again.status, again.provider_ref) == ("created", "")
+    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "in_progress"
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=24))
+    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "in_progress"
+    assert len(STATE.ops("create")) == 1
+    assert Payment.objects.get(pk=row.pk).status == "created"
+
+
+# ─── A flapping desk ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("grace,episodes,facts", [(3600, 0, 0), (0, 50, 1)])
+def test_a_flapping_desk_notifies_at_most_once_a_day(setup, events, grace, episodes, facts):
+    _conf(setup, PAYMENT_DESK_CHANGE_GRACE_SECONDS=grace)
+    payment, _ = _create(key="k-flap")
+    for i in range(100):
+        _merchants(setup, desk_ref=DESK_2 if i % 2 == 0 else DESK_1)
+        payments.refresh_payment(Payment.objects.get(pk=payment.pk))
+    row = Payment.objects.get(pk=payment.pk)
+    assert (row.needs_review, row.desk_changed_at) == (False, None)
+    assert row.status_changes.filter(reason="desk_changed").count() == episodes
+    assert row.status_changes.filter(reason="desk_matched").count() == episodes
+    assert len(_needs_review_reasons(events)) == facts
+    if grace == 0:
+        # A day after the last fact a new episode notifies again.
+        Payment.objects.filter(pk=row.pk).update(desk_notified_at=_ago(hours=24, seconds=1))
+        _merchants(setup, desk_ref=DESK_2)
+        payments.refresh_payment(Payment.objects.get(pk=row.pk))
+        assert _needs_review_reasons(events) == ["desk_changed", "desk_changed"]
+
+
 # ─── Migration ────────────────────────────────────────────────────────
 
 
@@ -644,8 +973,10 @@ def test_the_migration_leaves_old_rows_not_recorded(settings):
     before = loader.project_state(("billing", "0011_reference_payments"))
     migration = loader.get_migration("billing", "0012_payment_recipient_snapshot")
     with connection.schema_editor() as editor:
-        for name in ("recipient_name", "desk_ref", "desk_changed_at"):
+        for name in ("recipient_name", "desk_ref", "desk_changed_at", "desk_notified_at",
+                     "polled_since"):
             editor.remove_field(Payment, Payment._meta.get_field(name))
+        editor.remove_field(PaymentRefund, PaymentRefund._meta.get_field("polled_since"))
     OldPayment = before.apps.get_model("billing", "Payment")
     OldPayment.objects.create(
         payer_id="u-old", scope_key=host.SCOPE_B, provider="fake", method="sbp",
@@ -655,10 +986,10 @@ def test_the_migration_leaves_old_rows_not_recorded(settings):
         migration.apply(before, editor)
     row = Payment.objects.get(idempotency_key="old")
     assert (row.recipient_name, row.desk_ref) == ("", "")
-    assert [type(op).__name__ for op in migration.operations] == ["AddField"] * 3
+    assert [type(op).__name__ for op in migration.operations] == ["AddField"] * 6
     assert all(op.field.default == "" and op.field.db_default == "" and not op.field.null
                for op in migration.operations[:2])
-    assert migration.operations[2].field.null
+    assert all(op.field.null for op in migration.operations[2:])
 
     # Rolling deploy: the previous release, which does not know the two
     # columns, still inserts after 0012 (its INSERT names neither).
