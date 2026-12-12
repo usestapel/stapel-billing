@@ -163,12 +163,9 @@ def _assert_postgres():
 @needs_postgres
 @pytest.mark.django_db(transaction=True)
 def test_a_retry_with_the_same_key_does_not_wait_for_the_provider(setup, atomic_requests, monkeypatch):
-    """A host with ATOMIC_REQUESTS: the payer's retry must not wait N seconds.
-
-    The create's request transaction used to stay open across the provider
-    call, holding the unique index entry of ``(payer, idempotency_key)``:
-    the retry's INSERT queued behind it for the whole provider call.
-    """
+    """A host with ATOMIC_REQUESTS: the payer's retry does not wait for the
+    provider call (no transaction holds the ``(payer, idempotency_key)``
+    index entry across it)."""
     _assert_postgres()
     _invoice_b()
     client, _ = _api_client("payer")
@@ -353,6 +350,34 @@ def test_refresh_and_callback_refuse_to_run_inside_a_callers_transaction(setup):
 
     assert tasks.poll_payments()["changed"] == 1
     assert len(STATE.ops("create")) == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_refund_refresh_and_a_capture_refuse_a_callers_transaction(setup):
+    from stapel_billing.models import PaymentRefund
+
+    _invoice_b()
+    payment, _ = _create(key="k-tx-rr")
+    STATE.set_status(payment.provider_ref, "succeeded")
+    _callback(payment.provider_ref)
+    STATE.refund_status = "pending"
+    refund = payments.refund_payment(payment.id, idempotency_key="r-rr", amount_minor=1000)
+    STATE.set_refund(refund.provider_ref, "succeeded")
+    with pytest.raises(payments.ProviderCallInTransaction):
+        with transaction.atomic():
+            payments.refresh_refund(PaymentRefund.objects.get(pk=refund.pk))
+    assert STATE.ops("fetch_refund") == []
+
+    _invoice_b("inv-held")
+    held, _ = _create(key="k-tx-held", payer="u-held", keys=("inv-held",))
+    STATE.set_status(held.provider_ref, "pending", held=True)
+    snapshot = FakeProvider()._snapshot(held.provider_ref)
+    with pytest.raises(payments.ProviderCallInTransaction):
+        with transaction.atomic():
+            payments.apply_snapshot(held.pk, snapshot, source="poll")
+    assert STATE.ops("capture") == []
+    assert payments.apply_snapshot(held.pk, snapshot, source="poll") == "applied"
+    assert len(STATE.ops("capture")) == 1
 
 
 @pytest.mark.django_db(transaction=True)

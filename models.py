@@ -1132,13 +1132,11 @@ class Payment(models.Model):
     next_check_at = models.DateTimeField(null=True, blank=True, db_index=True)
     check_attempts = models.IntegerField(default=0)
     #: When the scope's live merchant was first seen to differ from this
-    #: payment's desk; NULL = it matches. Cleared when it matches again.
-    desk_changed_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    #: payment's desk; NULL = it matches. Cleared when it matches again,
+    #: except on an intent: there it stays until a submit is answered.
+    desk_changed_at = models.DateTimeField(null=True, blank=True)
     #: When the last ``desk_changed`` review fact went out (rate limit).
     desk_notified_at = models.DateTimeField(null=True, blank=True)
-    #: When the desk matched again after a mismatch: the polling give-up
-    #: horizon is counted from here when it is later than creation.
-    polled_since = models.DateTimeField(null=True, blank=True)
 
     objects = PaymentQuerySet.as_manager()
 
@@ -1279,10 +1277,6 @@ class PaymentRefund(models.Model):
     last_error = models.CharField(max_length=255, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
-    #: When the payment's desk matched again after a mismatch: the polling
-    #: give-up horizon is counted from here when it is later than creation.
-    polled_since = models.DateTimeField(null=True, blank=True)
-
     class Meta:
         db_table = "billing_payment_refund"
         constraints = [

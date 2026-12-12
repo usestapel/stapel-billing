@@ -2333,7 +2333,7 @@
       },
       "PaymentResponse": {
         "type": "object",
-        "description": "A payment and its measured state.\n\n``status`` is the provider's verdict (created, pending, succeeded,\nfailed, cancelled, expired); ``settlement_status`` is what the\nreference owner did with the money (pending, settled, needs_review).\nA succeeded payment is not \"paid off\" until it is settled.\n``needs_review`` marks a provider answer that contradicted the record\n(``review_reason``: late_success, amount_mismatch, currency_mismatch,\nrecipient_mismatch, status_after_success, repeat_reference_payment,\nheld_amount_mismatch, late_submit, desk_changed).",
+        "description": "A payment and its measured state.\n\n``status`` is the provider's verdict (created, pending, succeeded,\nfailed, cancelled, expired); ``settlement_status`` is what the\nreference owner did with the money (pending, settled, needs_review).\nA succeeded payment is not \"paid off\" until it is settled.\n``needs_review`` marks a provider answer that contradicted the record\n(``review_reason``: late_success, amount_mismatch, currency_mismatch,\nrecipient_mismatch, status_after_success, repeat_reference_payment,\nheld_amount_mismatch, desk_unreachable, late_submit, desk_changed).",
         "properties": {
           "id": {
             "type": "string",

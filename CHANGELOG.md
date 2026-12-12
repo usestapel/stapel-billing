@@ -2,15 +2,16 @@
 
 ## [Unreleased]
 
-Needs a minor version: `create_payment`, `refund_payment`, `refresh_payment`
-and `handle_callback` now refuse to run inside a caller's transaction, an
+Needs a minor version: `create_payment`, `refund_payment`, `refresh_payment`,
+`refresh_refund`, `handle_callback` and a capture reached through
+`apply_snapshot` now refuse to run inside a caller's transaction, an
 unanswered payment ends as `expired` instead of staying `created`, a payment
 whose desk was replaced is not sent to the provider until the desk matches,
 `payment.needs_review` is emitted once per distinct reason (it was once per
 payment) and `review_reason` shows the highest-ranking reason, and `Payment`
 gains columns (migration `0012`, expand-only). Additive on the wire: two keys
-on the payment resource and on the reference-payment facts, and two
-`review_reason` values (`desk_changed`, `late_submit`).
+on the payment resource and on the reference-payment facts, and three
+`review_reason` values (`desk_changed`, `desk_unreachable`, `late_submit`).
 
 ### Added — who was paid, through which desk, frozen at creation
 
@@ -38,17 +39,23 @@ on the payment resource and on the reference-payment facts, and two
   set with `last_error = "desk_changed"` (first seen in the new
   `Payment.desk_changed_at`), provider callbacks are answered 503 so they
   are retried, and `refund_payment` is refused (409 `payments_unavailable`,
-  reason `desk_changed`). While the mismatch lasts the row is checked every
-  `PAYMENT_POLL_MAX_INTERVAL_SECONDS` and `PAYMENT_POLL_GIVE_UP_SECONDS`
-  does not apply (payments and pending refunds); each poll run logs one
-  line with how many rows wait. When the desks match again, processing
-  resumes by itself, however long it took, and the polling window restarts
-  from the match (`Payment.polled_since`, `PaymentRefund.polled_since`). A
-  mismatch episode that lasts longer than the new
+  reason `desk_changed`). The row keeps its normal backoff and horizons;
+  rows waiting on a desk are polled after every other due row and their
+  checks do not use `PAYMENT_POLL_BATCH`; each poll run logs one line with
+  how many rows wait. When the desks match again inside the horizon,
+  processing resumes by itself (at once for a payer's replay or
+  `?refresh=true`). A mismatch episode that lasts longer than the new
   `PAYMENT_DESK_CHANGE_GRACE_SECONDS` (default 3600) also raises
   `needs_review` / `desk_changed`, for information, with at most one
   `payment.needs_review` per payment per 24 h; the flag clears itself on the
   match (history row `desk_matched`) unless a higher reason took the slot.
+  Rows in a final state are never touched by a mismatch.
+- A mismatch that reaches a horizon raises `needs_review` /
+  `desk_unreachable` (sticky; the provider may hold money: check it in the
+  provider's cabinet for the snapshot's desk): an open or late payment still
+  mismatched when its polling stops, an intent that expires with no submit
+  answered since a mismatch began, and a refund whose polling stops while
+  its desk differed (on the payment).
 - `GET/POST payments` answers carry `recipient_name` and `desk_ref`
   (read-only, frozen at creation); `payments/options` and `payments/quote`
   keep the live `recipient_name`. `payment.completed`, `payment.failed`,
@@ -58,19 +65,21 @@ on the payment resource and on the reference-payment facts, and two
 - Migration `0012_payment_recipient_snapshot`: two columns,
   `blank=True, default=""`, with database default `''` so the previous
   release keeps inserting during a rolling deploy; existing rows read blank =
-  not recorded; no backfill. Plus nullable `Payment.desk_changed_at`
-  (indexed), `Payment.desk_notified_at`, `Payment.polled_since` and
-  `PaymentRefund.polled_since`.
+  not recorded; no backfill. Plus nullable `Payment.desk_changed_at` and
+  `Payment.desk_notified_at`.
 - Known limits (documented in MODULE.md): a host that names no `desk_ref`
-  and swaps credentials under the same account id cannot be told apart.
+  and swaps credentials under the same account id cannot be told apart; a
+  retired desk's open payments end in `desk_unreachable` at their horizon;
+  during a rolling deploy, workers still on 0.27.1 do not check the desk.
 
 ### Changed — one review reason on the row, every reason in the history
 
 - `payments.REVIEW_PRECEDENCE` ranks the review reasons: money
   contradictions (`amount_mismatch`, `currency_mismatch`,
   `recipient_mismatch`, `held_amount_mismatch`, `refund_amount_mismatch`,
-  `repeat_reference_payment`, `status_after_success`) over `late_success`
-  over `late_submit` over `desk_changed`. A new reason replaces
+  `repeat_reference_payment`, `status_after_success`) over
+  `desk_unreachable` over `late_success` over `late_submit` over
+  `desk_changed`; a reason billing does not know is never replaced. A new reason replaces
   `Payment.review_reason` only when it ranks higher (a late success for
   another amount shows `amount_mismatch`, not `late_success`); the history
   keeps every reason. `payment.needs_review` is emitted once per distinct
@@ -108,8 +117,9 @@ on the payment resource and on the reference-payment facts, and two
   `late_success` when paid, otherwise `late_submit`, and the row is polled
   until that object is final or for `PAYMENT_POLL_GIVE_UP_SECONDS` after it
   turned up, then stops with `last_error = "poll_stopped"`.
-- The happy path's HTTP answers and facts are byte-for-key what 0.27.1 sent
-  (pinned by `tests/test_payment_create_phases.py`).
+- The happy path's HTTP answers and facts are what 0.27.1 sent plus the two
+  snapshot keys (`recipient_name`, `desk_ref`), pinned by
+  `tests/test_payment_create_phases.py`.
 
 ## [0.27.1] — 2026-12-10
 

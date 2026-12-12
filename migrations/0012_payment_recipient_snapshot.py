@@ -1,8 +1,7 @@
 """Payment.recipient_name and Payment.desk_ref: who was paid, through which
 desk, frozen at creation; Payment.desk_changed_at: since when the scope's
-live merchant differs from that desk; Payment.desk_notified_at,
-Payment.polled_since, PaymentRefund.polled_since: the review-fact rate
-limit and the restarted polling window (all nullable, no default needed).
+live merchant differs from that desk; Payment.desk_notified_at: the
+review-fact rate limit (both nullable, no default needed).
 
 Expand-only: two columns with a constant database default '' (no table
 rewrite on PostgreSQL 11+), kept after the migration so the previous
@@ -35,21 +34,11 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='payment',
             name='desk_changed_at',
-            field=models.DateTimeField(blank=True, db_index=True, null=True),
+            field=models.DateTimeField(blank=True, null=True),
         ),
         migrations.AddField(
             model_name='payment',
             name='desk_notified_at',
-            field=models.DateTimeField(blank=True, null=True),
-        ),
-        migrations.AddField(
-            model_name='payment',
-            name='polled_since',
-            field=models.DateTimeField(blank=True, null=True),
-        ),
-        migrations.AddField(
-            model_name='paymentrefund',
-            name='polled_since',
             field=models.DateTimeField(blank=True, null=True),
         ),
     ]
