@@ -1723,7 +1723,7 @@ def test_after_a_resolved_mismatch_a_success_is_clean_and_a_contradiction_is_nam
     assert Payment.objects.get(pk=clean.pk).needs_review is False
 
 
-def test_an_intent_in_review_for_a_higher_reason_stays_blocked(setup):
+def test_an_intent_in_review_for_a_higher_reason_is_not_resubmitted_and_expires(setup):
     STATE.fail_next = ["transport"]
     with pytest.raises(payments.PaymentError):
         _create(key="k-blocked")
@@ -1733,10 +1733,14 @@ def test_an_intent_in_review_for_a_higher_reason_stays_blocked(setup):
     again, _ = _create(key="k-blocked")
     assert (again.status, again.provider_ref) == ("created", "")
     assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "in_progress"
-    Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=24))
-    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "in_progress"
     assert len(STATE.ops("create")) == 1
-    assert Payment.objects.get(pk=row.pk).status == "created"
+    # Its one end is the expiry, whatever review it carries.
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=24))
+    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "applied"
+    row.refresh_from_db()
+    assert (row.status, row.status_reason, row.review_reason) == (
+        "expired", "provider_unconfirmed", "late_submit")
+    assert len(STATE.ops("create")) == 1
 
 
 # ─── A flapping desk ──────────────────────────────────────────────────
@@ -2091,6 +2095,137 @@ def test_a_refund_without_a_merchant_is_refused_as_a_desk_change(setup):
     assert answer.status_code == 409
     assert "desk_changed" in json.dumps(answer.json())
     assert STATE.ops("refund") == [] and PaymentRefund.objects.count() == 0
+
+
+# ─── An intent ends by expiry; every provider call checks the desk ───
+
+
+def _lost_intent(key):
+    STATE.fail_next = ["lost"]
+    with pytest.raises(payments.PaymentError):
+        _create(key=key)
+    row = Payment.objects.get(idempotency_key=key)
+    (ref,) = STATE.objects
+    return row, ref
+
+
+@pytest.mark.parametrize("desk_returns", [True, False])
+def test_an_intent_met_by_a_callback_past_its_bound_expires(setup, events, desk_returns):
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=3600)
+    row, ref = _lost_intent("k-cb-bound")
+    STATE.set_status(ref, "succeeded")                       # the payer paid
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=2))
+    _replace_desk(setup)
+    assert _callback(ref, payment_id=str(row.pk)) == (503, "error")
+    row.refresh_from_db()
+    assert (row.status, row.status_reason) == ("expired", "provider_unconfirmed")
+    assert (row.needs_review, row.review_reason) == (True, "desk_unreachable")
+    assert [n for n, _ in _ref_events(events)] == ["payment.failed", "payment.needs_review"]
+    assert _needs_review_reasons(events) == ["desk_unreachable"]
+    if desk_returns:
+        _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+        assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "duplicate"
+        assert _callback(ref, payment_id=str(row.pk)) == (200, "review")
+        row.refresh_from_db()
+        assert (row.status, row.review_reason) == ("succeeded", "late_success")
+    else:
+        for age in (3, 30):
+            Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=age))
+            payments.poll_payments()
+            assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "duplicate"
+        row.refresh_from_db()
+        assert (row.status, row.review_reason) == ("expired", "desk_unreachable")
+        assert [n for n, _ in _ref_events(events)] == ["payment.failed", "payment.needs_review"]
+    assert len(STATE.ops("create")) == 1
+
+
+def test_an_intent_is_never_stopped_by_the_give_up_horizon(setup):
+    """The only end of an intent is the expiry: the backoff never empties its
+    schedule before the bound."""
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=3600)
+    row, _ = _lost_intent("k-no-stop")
+    _replace_desk(setup)
+    for minutes in (10, 30, 50, 58):
+        _poll_at_age(row, minutes=minutes)
+        row.refresh_from_db()
+        assert row.status == "created" and row.next_check_at is not None
+        assert row.next_check_at <= row.created_at + timedelta(hours=1, seconds=1)
+
+
+def test_a_failed_expiry_leaves_the_intent_scheduled(setup, monkeypatch):
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=3600)
+    row, _ = _lost_intent("k-expiry-raises")
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=2),
+                                             next_check_at=_ago(seconds=1))
+    real = payments._expire_unconfirmed
+
+    def broken(payment_id, source):
+        raise RuntimeError("database hiccup")
+    monkeypatch.setattr(payments, "_expire_unconfirmed", broken)
+    assert payments.poll_payments()["errors"] == 1
+    row.refresh_from_db()
+    assert (row.status, row.needs_review) == ("created", False)
+    assert row.next_check_at is not None                        # not stopped like a payment
+    monkeypatch.setattr(payments, "_expire_unconfirmed", real)
+    Payment.objects.filter(pk=row.pk).update(next_check_at=_ago(seconds=1))
+    payments.poll_payments()
+    assert Payment.objects.get(pk=row.pk).status == "expired"
+
+
+def test_an_intent_scheduled_past_its_bound_expires_when_met(setup, events):
+    """A schedule beyond the bound (as an older worker may leave it) is not a
+    lease: a refresh that meets the intent expires it at once."""
+    row, _ = _lost_intent("k-far-schedule")
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=24),
+                                             next_check_at=timezone.now() + timedelta(hours=6))
+    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "applied"
+    assert Payment.objects.get(pk=row.pk).status == "expired"
+    assert [n for n, _ in _ref_events(events)] == ["payment.failed"]
+
+
+def test_an_intent_that_lost_its_schedule_still_expires_at_its_bound(setup, events):
+    row, _ = _lost_intent("k-unscheduled")
+    Payment.objects.filter(pk=row.pk).update(
+        created_at=_ago(hours=24), next_check_at=None, needs_review=True,
+        review_reason="desk_unreachable")
+    payments.poll_payments()
+    row.refresh_from_db()
+    assert (row.status, row.status_reason, row.next_check_at) == (
+        "expired", "provider_unconfirmed", None)
+    assert [n for n, _ in _ref_events(events)] == ["payment.failed"]
+    assert len(STATE.ops("create")) == 1
+
+
+def test_a_capture_without_a_given_merchant_checks_the_desk(setup, events):
+    payment, _ = _create(key="k-capture-desk")
+    STATE.set_status(payment.provider_ref, "pending", held=True)
+    _replace_desk(setup)
+    snapshot = FakeProvider()._snapshot(payment.provider_ref)   # measured by the host
+    assert payments.apply_snapshot(payment.id, snapshot, source=payments.SOURCE_POLL) == "desk_changed"
+    assert STATE.ops("capture") == []
+    row = Payment.objects.get(pk=payment.pk)
+    assert (row.status, row.last_error) == ("pending", "desk_changed")
+    assert row.desk_changed_at is not None
+    _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+    payments.refresh_payment(row)
+    row.refresh_from_db()
+    assert (row.status, row.desk_changed_at) == ("succeeded", None)
+    assert len(STATE.ops("capture")) == 1
+
+
+def test_a_live_merchant_without_a_desk_is_another_desk_for_a_payment_that_recorded_one(setup):
+    payment = _paid()
+    intent, _ = _create(key="k-nodesk-live")
+    _merchants(setup, desk_ref="")
+    assert _refund_refused(payment, "r-nodesk") == (
+        409, "error.409.payments_unavailable", {"reason": "desk_changed"})
+    assert STATE.ops("refund") == []
+    fetches = len(STATE.ops("fetch"))
+    assert payments.refresh_payment(Payment.objects.get(pk=intent.pk)) == "desk_changed"
+    assert len(STATE.ops("fetch")) == fetches
+    _merchants(setup, desk_ref=DESK_1)
+    assert payments.refund_payment(payment.id, idempotency_key="r-nodesk",
+                                   amount_minor=1000).status == "succeeded"
 
 
 # ─── Migration ────────────────────────────────────────────────────────

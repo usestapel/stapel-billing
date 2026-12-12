@@ -429,9 +429,13 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
   answers with the object it already holds, or creates it). Past the bound
   (`RESUBMIT_WINDOW`, 23 h, or `PAYMENT_POLL_GIVE_UP_SECONDS` if shorter)
   nothing is re-sent: the intent becomes `expired` with reason
-  `provider_unconfirmed` and `payment.failed` is emitted. The expiry takes
-  the lease in the same conditional UPDATE, so an intent whose submit is in
-  flight is not expired. A provider object that turns up later still matches
+  `provider_unconfirmed` and `payment.failed` is emitted. The expiry is an
+  intent's one end: every path that meets an intent past the bound (poll,
+  callback, replay, refresh; desk matching or not) expires it, the give-up
+  horizon never stops an intent's polling, and the poll finds it by state
+  and bound whatever its schedule or review flag. The expiry takes the lease
+  in the same conditional UPDATE, so an intent whose submit is in flight is
+  not expired. A provider object that turns up later still matches
   by the payment id and goes to `needs_review`: `late_success` when paid,
   otherwise `late_submit` — the row stays `expired` and in the polling set
   until that object is final (a later success then moves it to
@@ -506,13 +510,17 @@ can still insert during a rolling deploy.
 
 **The live desk is checked before every provider call** on an existing
 payment, and a mismatch is a condition re-checked on every attempt, not a
-state. `desk_ref` is compared only when both the payment and the live
-merchant name one (a payment written before the host supplied desks is not
-stranded); an intent is also compared on `provider`, `merchant_account_id`
-and `test`, which decide where a re-submit lands. While they differ:
+state. A payment that recorded a `desk_ref` differs from a live merchant
+that names another desk, names none, or is missing; a payment that recorded
+none (written before the host supplied desks) is not compared on the desk,
+so it is not stranded. An intent is also compared on `provider`,
+`merchant_account_id` and `test`, which decide where a re-submit lands.
+While they differ:
 
 - No provider call is made with the other credentials: no re-submit
-  (replay, poll, `?refresh=true`), no re-fetch, no refund call.
+  (replay, poll, `?refresh=true`), no re-fetch, no capture (including one
+  reached through a host's `apply_snapshot` call without a merchant), no
+  refund call.
 - A payment billing still measures (open, or a late row) keeps its normal
   backoff and its normal horizons (`PAYMENT_POLL_GIVE_UP_SECONDS`, the
   intent's bound), with the evidence in `Payment.desk_changed_at` (below)
@@ -679,7 +687,7 @@ Known limits:
 - The resolver receives only `scope_key`; with several desks per scope,
   choosing one is the host's business (its resolver returns the chosen
   desk's merchant).
-- Without a `desk_ref` on both sides, desks cannot be compared: a host that
+- Without a `desk_ref` on the payment, desks cannot be compared: a host that
   swaps credentials under the same account id cannot be told apart, the
   re-fetch uses the new credentials and only the measured account is
   compared (`recipient_mismatch`; for an intent, the account itself).

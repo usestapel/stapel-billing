@@ -106,7 +106,12 @@ PYTHON ?= python3
 # error keys — the errors section is generated from errors.py, and each key
 # is a refusal a client must handle by name. One surface entry
 # (`poll_payments`) was added and kept to two sentences.
-LLMS_BUDGET ?= 8600
+# Raised again for the reference-payments minor, by one header paragraph
+# (~210 tokens): the entry points, `ProviderCallInTransaction` (a refusal an
+# agent meets the first time it calls them inside `atomic()`), the frozen
+# `recipient_name` / `desk_ref` snapshot and the review reasons. Without it
+# the file says nothing about the payment path a host is most likely to call.
+LLMS_BUDGET ?= 8850
 
 contract:
 	$(PYTHON) -m stapel_billing._codegen --out docs

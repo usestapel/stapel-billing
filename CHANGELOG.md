@@ -32,9 +32,11 @@ on the payment resource and on the reference-payment facts, and three
   entry; a resolver answer with a bad value is treated as no merchant
   (payments unavailable, callback 503), logged without the value.
 - The desk is checked before every provider call on an existing payment
-  (re-submit, re-fetch, refund, refund re-fetch). Desks are compared when
-  both the payment and the live merchant name one; an unanswered payment is
-  also compared on provider, account and test flag. While they differ no
+  (re-submit, re-fetch, capture, refund, refund re-fetch). A payment that
+  recorded a desk differs from a live merchant that names another desk, no
+  desk, or is missing; a payment that recorded none is not compared on the
+  desk. An unanswered payment is also compared on provider, account and
+  test flag. While they differ no
   call is made with the other credentials: the payment stays in the polling
   set with `last_error = "desk_changed"` (an informational marker; the
   evidence is the new `Payment.desk_changed_at`, kept until the payment is
@@ -125,7 +127,8 @@ on the payment resource and on the reference-payment facts, and three
   callback that overtook the create's answer was acknowledged as `unmatched`.
   Every payment view that reaches the provider now opts out of
   `ATOMIC_REQUESTS`, and `create_payment`, `refund_payment`,
-  `refresh_payment` and `handle_callback` raise
+  `refresh_payment`, `refresh_refund`, `handle_callback` and a capture
+  reached through `apply_snapshot` raise
   `payments.ProviderCallInTransaction` when called inside an open
   transaction (`poll_payments` once, before any row); its message names the remedy (`transaction.non_atomic_requests`
   or `ProviderCallViewMixin` on the view, or a call after the commit). Creation is three phases: the intent row (`created`, no
@@ -141,7 +144,10 @@ on the payment resource and on the reference-payment facts, and three
   `poll_payments` re-submits it with its key inside the provider's
   idempotence window and, past the bound (23 h, or
   `PAYMENT_POLL_GIVE_UP_SECONDS` if shorter), moves it to `expired` with
-  reason `provider_unconfirmed` and emits `payment.failed`. The expiry takes
+  reason `provider_unconfirmed` and emits `payment.failed`. The expiry is
+  an intent's only end: a callback, poll, replay or refresh that meets it
+  past the bound expires it (also during a desk mismatch or under review),
+  and the poll finds it whatever its schedule. The expiry takes
   the intent's lease in the same UPDATE, so a submit in flight is never
   expired under it. A provider object that turns up later goes to review:
   `late_success` when paid, otherwise `late_submit`, and the row is polled

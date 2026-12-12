@@ -642,20 +642,20 @@ def _desk_changed(payment, merchant: Optional[Merchant]) -> bool:
     """The live *merchant* is not the desk *payment* was created through.
 
     No usable merchant (the resolver answered ``None``, or an invalid one)
-    is the same condition for a payment that recorded its desk.
+    is the same condition for a payment that recorded its desk, and so is a
+    live merchant that names no desk.
 
-    Desks are compared only when both name one (a payment written before a
-    host supplied ``desk_ref`` is not stranded). An intent (nothing at the
-    provider yet) is also compared on what decides where a submit lands:
-    provider, account, test flag. A payment the provider answered has its
-    account checked on the measured object (``recipient_mismatch``). A host
-    that names no desk and swaps credentials under the same account id
-    cannot be told apart.
+    A payment that recorded no desk (written before a host supplied
+    ``desk_ref``) is not stranded: no desk comparison. An intent (nothing
+    at the provider yet) is also compared on what decides where a submit
+    lands: provider, account, test flag. A payment the provider answered
+    has its account checked on the measured object
+    (``recipient_mismatch``). A host that names no desk and swaps
+    credentials under the same account id cannot be told apart.
     """
     if merchant is None:
         return bool(payment.desk_ref)
-    desks_differ = bool(payment.desk_ref and merchant.desk_ref
-                        and payment.desk_ref != merchant.desk_ref)
+    desks_differ = bool(payment.desk_ref and payment.desk_ref != merchant.desk_ref)
     if _is_intent(payment):
         live = (merchant.provider, merchant.account_id, bool(merchant.test))
         return desks_differ or live != (payment.provider, payment.merchant_account_id,
@@ -689,9 +689,19 @@ def _desk_mismatch(payment_id, source: str) -> str:
     fact); not measured by the give-up horizon counted from that callback,
     it is ``desk_unreachable``. An expired intent named by a callback has no
     ``provider_ref`` to measure later: ``desk_unreachable`` at once.
+
+    An intent past its bound has one end, the expiry: the mismatch met now
+    is recorded as evidence and the intent expires (``desk_unreachable``).
     """
     from .models import Payment
 
+    now = timezone.now()
+    if Payment.objects.filter(pk=payment_id, status="created", provider_ref="",
+                              created_at__lt=now - _intent_bound()).exists():
+        Payment.objects.filter(pk=payment_id, status="created", provider_ref="",
+                               desk_changed_at__isnull=True).update(desk_changed_at=now)
+        _expire_unconfirmed(payment_id, source)
+        return REVIEW_DESK_CHANGED
     with transaction.atomic():
         payment = Payment.objects.select_for_update().get(pk=payment_id)
         now = timezone.now()
@@ -825,18 +835,24 @@ def _expire_unconfirmed(payment_id, source: str) -> str:
     """Expire an intent past the bound, unless a submit holds its lease.
 
     The same conditional UPDATE as :func:`_claim_submit` takes the lease
-    first, so an expiry and an in-flight submit never both proceed.
+    first, so an expiry and an in-flight submit never both proceed. The
+    row is taken by its state and its bound only: whatever review flag it
+    carries, and once no lease can still be running (a submit is claimed
+    before the bound and holds the lease for ``PAYMENT_POLL_FIRST_SECONDS``),
+    whatever its schedule.
     """
     from django.db.models import Q
 
     from .models import Payment
 
     now = timezone.now()
+    lease = timedelta(seconds=_poll_first())
     claimed = (
-        Payment.objects.filter(_submittable(), pk=payment_id, status="created",
-                               provider_ref="")
-        .filter(Q(next_check_at__isnull=True) | Q(next_check_at__lte=now))
-        .update(next_check_at=now + timedelta(seconds=_poll_first()), updated_at=now)
+        Payment.objects.filter(pk=payment_id, status="created", provider_ref="",
+                               created_at__lt=now - _intent_bound())
+        .filter(Q(next_check_at__isnull=True) | Q(next_check_at__lte=now)
+                | Q(created_at__lt=now - _intent_bound() - lease))
+        .update(next_check_at=now + lease, updated_at=now)
     )
     if not claimed:
         return "in_progress"
@@ -1272,7 +1288,12 @@ def _capture(payment_id, snapshot: ProviderPayment, merchant: Optional[Merchant]
 
     _refuse_inside_transaction("apply_snapshot (capture)")
     payment = Payment.objects.get(pk=payment_id)
-    merchant = merchant or resolve_merchant(payment.scope_key)
+    if merchant is None:
+        # The caller measured without handing over the merchant: the live
+        # one must still be the payment's desk before money is moved.
+        merchant = resolve_merchant(payment.scope_key)
+        if _desk_changed(payment, merchant):
+            return _desk_mismatch(payment.id, SOURCE_CAPTURE)
     if merchant is None:
         return "error"
     provider = get_reference_provider(payment.provider)
@@ -1321,13 +1342,22 @@ def _late_since(payment):
 def _schedule_next_check(payment, now) -> bool:
     """Back off the next poll; stop ``PAYMENT_POLL_GIVE_UP_SECONDS`` after
     creation, for a late row after its object turned up, for a final row's
-    re-measurement after the callback that scheduled it. True when this
-    call stopped the polling."""
+    re-measurement after the callback that scheduled it. An intent is never
+    stopped here (it expires at its bound). True when this call stopped the
+    polling."""
     from .conf import billing_settings
 
     first = _poll_first()
     ceiling = max(first, int(billing_settings.PAYMENT_POLL_MAX_INTERVAL_SECONDS or 1800))
     give_up = int(billing_settings.PAYMENT_POLL_GIVE_UP_SECONDS or 0)
+    if _is_intent(payment):
+        # No give-up for an intent: it ends by the expiry, so its next check
+        # is never later than its bound.
+        payment.check_attempts += 1
+        interval = min(ceiling, first * (2 ** min(payment.check_attempts, 20)))
+        bound = payment.created_at + _intent_bound()
+        payment.next_check_at = min(now + timedelta(seconds=interval), max(bound, now))
+        return False
     remeasure = _remeasure(payment)
     origin = _late_since(payment) or (payment.desk_changed_at if remeasure else None) \
         or payment.created_at
@@ -1588,7 +1618,11 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
     from django.db.models import Q
 
     scan = batch * DESK_SCAN_FACTOR
-    due_rows = Payment.objects.filter(next_check_at__lte=now).order_by("next_check_at")
+    # An intent past its bound is due whatever its schedule: it expires.
+    due_rows = Payment.objects.filter(
+        Q(next_check_at__lte=now)
+        | Q(next_check_at__isnull=True, status="created", provider_ref="",
+            created_at__lt=now - _intent_bound())).order_by("next_check_at")
     waiting = list(due_rows.filter(last_error=REVIEW_DESK_CHANGED)[: scan + 1])
     live = list(due_rows.exclude(last_error=REVIEW_DESK_CHANGED).filter(
         Q(status__in=_OPEN) | Q(status="expired", status_reason=REASON_PROVIDER_UNCONFIRMED)
