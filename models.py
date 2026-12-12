@@ -1131,10 +1131,13 @@ class Payment(models.Model):
     last_checked_at = models.DateTimeField(null=True, blank=True)
     next_check_at = models.DateTimeField(null=True, blank=True, db_index=True)
     check_attempts = models.IntegerField(default=0)
-    #: When the scope's live merchant was first seen to differ from this
-    #: payment's desk; NULL = it matches. Cleared when it matches again,
-    #: except on an intent (it stays until a re-submit is sent) and on a final
-    #: row scheduled for a re-measurement (it stays until measured).
+    #: Evidence: a desk mismatch was seen and the payment has not been
+    #: measured through its desk since (a provider answer applied by
+    #: ``apply_snapshot``; for an intent, a re-submit taken to the matching
+    #: desk). A desk match alone does not clear it. While set, the payment
+    #: holds its ``desk_unreachable`` flag. The value is when the latest
+    #: mismatch episode began (it times the ``desk_changed`` grace) or, on a
+    #: final row, the callback that scheduled its re-measurement.
     desk_changed_at = models.DateTimeField(null=True, blank=True)
     #: When the last ``desk_changed`` review fact went out (rate limit).
     desk_notified_at = models.DateTimeField(null=True, blank=True)
@@ -1278,6 +1281,12 @@ class PaymentRefund(models.Model):
     last_error = models.CharField(max_length=255, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    #: Evidence: a desk mismatch was seen while this refund was pending, and
+    #: no provider answer for it has been received through the payment's desk
+    #: since. A pending refund carrying it holds the payment's
+    #: ``desk_unreachable`` flag. NULL = no such evidence.
+    desk_changed_at = models.DateTimeField(null=True, blank=True)
+
     class Meta:
         db_table = "billing_payment_refund"
         constraints = [

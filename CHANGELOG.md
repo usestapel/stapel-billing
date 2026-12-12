@@ -36,8 +36,9 @@ on the payment resource and on the reference-payment facts, and three
   both the payment and the live merchant name one; an unanswered payment is
   also compared on provider, account and test flag. While they differ no
   call is made with the other credentials: the payment stays in the polling
-  set with `last_error = "desk_changed"` (first seen in the new
-  `Payment.desk_changed_at`), provider callbacks are answered 503 so they
+  set with `last_error = "desk_changed"` (an informational marker; the
+  evidence is the new `Payment.desk_changed_at`, kept until the payment is
+  measured through its desk), provider callbacks are answered 503 so they
   are retried, and `refund_payment` is refused (409 `payments_unavailable`,
   reason `desk_changed`). The row keeps its normal backoff and horizons.
   Every poll run compares up to ten times `PAYMENT_POLL_BATCH` rows waiting
@@ -54,19 +55,26 @@ on the payment resource and on the reference-payment facts, and three
   for it during a mismatch is answered 503 and schedules one
   re-measurement once the desk matches (no flag, no fact), so a reversal
   reported meanwhile is still recorded.
-- A mismatch that reaches a horizon raises `needs_review` /
-  `desk_unreachable` (the provider may hold money: check it in the
-  provider's cabinet for the snapshot's desk): an open or late payment still
-  mismatched when its polling stops, an intent that expires after a
-  mismatch held back a re-submit and none was sent since, a final row's
-  scheduled re-measurement still mismatched at its horizon, and a refund
-  whose polling stops while its desk differed (on the payment). Time does
-  not clear it; the next measurement through the payment's desk does
-  (history row `desk_measured`; for a flag a refund raised, the
-  measurement of that refund), and its result applies as usual. Each
-  episode raises its own fact. No usable merchant for a payment that
-  recorded its desk is the same condition as another desk; a resolver
-  that raises stays a transient error.
+- Desk evidence is one field per object: `Payment.desk_changed_at` and
+  `PaymentRefund.desk_changed_at` (new) are set when a check, callback,
+  replay or refresh meets a mismatch, and cleared only by a measurement
+  through the desk (a provider answer applied to the payment, or for that
+  refund; for an intent, a re-submit taken to the matching desk) — not by a
+  match, not by a transient error.
+- An object carrying that evidence when its polling stops raises
+  `needs_review` / `desk_unreachable` (the provider may hold money: check it
+  in the provider's cabinet for the snapshot's desk): an open or late
+  payment at its give-up (also when the desk came back but no fetch through
+  it answered), an intent that expires after a mismatch held back a
+  re-submit and none was sent since, a final row's scheduled re-measurement
+  at its horizon, and a refund that stops (give-up, or create unanswered
+  past its window; flag on the payment). The flag is owed by every object
+  carrying evidence (the payment, its pending refunds); time does not clear
+  it, a measurement through the desk that leaves no owner does (history row
+  `desk_measured`), and the result applies as usual. Each episode raises
+  its own fact. No usable merchant for a payment that recorded its desk is
+  the same condition as another desk; a resolver that raises is a transient
+  error everywhere (a poll run goes on, a callback is answered 503).
 - `GET/POST payments` answers carry `recipient_name` and `desk_ref`
   (read-only, frozen at creation); `payments/options` and `payments/quote`
   keep the live `recipient_name`. `payment.completed`, `payment.failed`,
@@ -76,12 +84,18 @@ on the payment resource and on the reference-payment facts, and three
 - Migration `0012_payment_recipient_snapshot`: two columns,
   `blank=True, default=""`, with database default `''` so the previous
   release keeps inserting during a rolling deploy; existing rows read blank =
-  not recorded; no backfill. Plus nullable `Payment.desk_changed_at` and
-  `Payment.desk_notified_at`.
+  not recorded; no backfill. Plus nullable `Payment.desk_changed_at`,
+  `Payment.desk_notified_at` and `PaymentRefund.desk_changed_at`.
+- An open payment whose provider object is not its own (`rejected`) was
+  polled for ever by 0.27.1; it now stops at the give-up horizon (unflagged
+  unless it carries desk evidence).
 - Known limits (documented in MODULE.md): a host that names no `desk_ref`
   and swaps credentials under the same account id cannot be told apart; a
   retired desk's open payments end in `desk_unreachable` at their horizon;
-  during a rolling deploy, workers still on 0.27.1 do not check the desk.
+  during a rolling deploy, workers still on 0.27.1 do not check the desk; a
+  refund whose create answer was lost past its window keeps the payment
+  flagged until the host clears the review; a pending refund stopped
+  without desk evidence is not flagged (as in 0.27.1).
 
 ### Changed — one review reason on the row, every reason in the history
 

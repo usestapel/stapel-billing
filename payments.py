@@ -109,12 +109,15 @@ REVIEW_DESK_CHANGED = "desk_changed"
 #: A provider object turned up for an intent already expired as
 #: ``provider_unconfirmed`` (an answer that is not a success).
 REVIEW_LATE_SUBMIT = "late_submit"
-#: A desk mismatch outlasted a horizon (the polling give-up, the intent's
-#: bound, a refund's polling): the provider may hold money for this payment.
-#: Check it in the provider's cabinet for the desk named in ``desk_ref``.
-#: Not cleared by time or configuration; cleared when the payment is next
-#: measured through its desk (history row ``desk_measured``), whose result
-#: then applies by the usual rules.
+#: An object that saw a desk mismatch and was never measured through its
+#: desk since stopped being polled (the polling give-up, the intent's bound,
+#: a refund's polling): the provider may hold money for this payment. Check
+#: it in the provider's cabinet for the desk named in ``desk_ref``. Owed by
+#: every object carrying that evidence (``Payment.desk_changed_at``, a
+#: pending ``PaymentRefund.desk_changed_at``); not cleared by time or
+#: configuration; cleared (history row ``desk_measured``) when a measurement
+#: through the desk leaves no owner, and the measured result then applies by
+#: the usual rules.
 REVIEW_DESK_UNREACHABLE = "desk_unreachable"
 
 #: Which reason a payment's ``review_reason`` shows, highest first: money
@@ -617,8 +620,9 @@ def _claim_submit(payment) -> bool:
     The creating call holds it from its INSERT; the polling job, a replay
     and the expiry at the bound take it here. An intent under review is
     not taken, unless the review is the informational ``desk_changed``.
-    Taking it ends an earlier mismatch's evidence (``desk_changed_at``): a
-    re-submit now goes through the matching desk.
+    Taking it ends an earlier mismatch's evidence (``desk_changed_at``): the
+    callers take it only after the desk matched, to send a re-submit
+    through it.
     """
     from django.db.models import Q
 
@@ -669,21 +673,22 @@ def _desk_mismatch(payment_id, source: str) -> str:
     """The live merchant differs from the payment's desk: ask nobody now.
 
     A row billing still measures (open, or a late row) keeps its normal
-    backoff and give-up horizon, with ``last_error = "desk_changed"`` and the
-    first-seen moment in ``desk_changed_at``. On an intent the mismatch is
-    recorded only when it holds back a due re-submit (or a callback). A
-    mismatch older than ``PAYMENT_DESK_CHANGE_GRACE_SECONDS`` flags the row
-    ``needs_review`` / ``desk_changed`` (information, once per mismatch; the
-    fact at most once per payment per ``DESK_NOTIFY_INTERVAL``). Still
-    mismatched when its polling stops: ``desk_unreachable``.
+    backoff and give-up horizon, with the evidence in ``desk_changed_at``
+    (kept until the payment is measured through its desk) and the
+    informational marker ``last_error = "desk_changed"``. On an intent the
+    mismatch is recorded only when it holds back a due re-submit (or a
+    callback). A mismatch episode older than
+    ``PAYMENT_DESK_CHANGE_GRACE_SECONDS`` flags the row ``needs_review`` /
+    ``desk_changed`` (information, once per episode; the fact at most once
+    per payment per ``DESK_NOTIFY_INTERVAL``). Its polling stopping while it
+    carries the evidence: ``desk_unreachable``.
 
     A row in a final state is flagged or stamped only through a provider
     callback, which says the provider has something to tell: the row is
     scheduled for one re-measurement once the desk matches (no flag, no
-    fact); still mismatched past the give-up horizon counted from that
-    callback, it is ``desk_unreachable``. An expired intent named by a
-    callback has no ``provider_ref`` to measure later: ``desk_unreachable``
-    at once.
+    fact); not measured by the give-up horizon counted from that callback,
+    it is ``desk_unreachable``. An expired intent named by a callback has no
+    ``provider_ref`` to measure later: ``desk_unreachable`` at once.
     """
     from .models import Payment
 
@@ -696,7 +701,10 @@ def _desk_mismatch(payment_id, source: str) -> str:
             if (_is_intent(payment) and not due and source != SOURCE_CALLBACK
                     and payment.desk_changed_at is None):
                 return REVIEW_DESK_CHANGED          # no re-submit was held back
-            payment.desk_changed_at = payment.desk_changed_at or now
+            if payment.desk_changed_at is None or payment.last_error != REVIEW_DESK_CHANGED:
+                # A new episode (the marker only times the informational
+                # grace; the evidence is the non-empty stamp itself).
+                payment.desk_changed_at = now
             payment.last_error = REVIEW_DESK_CHANGED
             if now - payment.desk_changed_at >= _desk_grace() and not payment.status_changes.filter(
                     reason=REVIEW_DESK_CHANGED, created_at__gte=payment.desk_changed_at).exists():
@@ -743,14 +751,18 @@ def _desk_matches(payment, source: str) -> None:
     """The desk matches (again). After a mismatch: drop the marker, clear a
     ``desk_changed`` flag that no higher reason replaced (recorded as
     ``desk_matched``), and make the row due at once — the mismatch's
-    schedule is not a lease. An intent keeps ``desk_changed_at`` until a
-    re-submit is sent, a final row until it is measured.
+    schedule is not a lease. The evidence (``desk_changed_at``) stays: a
+    match is not a measurement.
     """
+    from django.db.models import Q
+
     from .models import Payment
 
     with transaction.atomic():
         row = (Payment.objects.select_for_update()
-               .filter(pk=payment.pk, desk_changed_at__isnull=False).first())
+               .filter(Q(last_error=REVIEW_DESK_CHANGED)
+                       | Q(needs_review=True, review_reason=REVIEW_DESK_CHANGED),
+                       pk=payment.pk).first())
         if row is None:
             return
         now = timezone.now()
@@ -758,14 +770,12 @@ def _desk_matches(payment, source: str) -> None:
             row.last_error = ""
             if row.next_check_at is not None:
                 row.next_check_at = min(row.next_check_at, now)
-        if not (_is_intent(row) or _remeasure(row)):
-            row.desk_changed_at = None
         if row.needs_review and row.review_reason == REVIEW_DESK_CHANGED:
             row.needs_review = False
             row.review_reason = ""
             _record_change(row, row.status, row.status, False, DESK_MATCHED, source, "")
-        row.save(update_fields=["desk_changed_at", "last_error", "next_check_at",
-                                "needs_review", "review_reason", "updated_at"])
+        row.save(update_fields=["last_error", "next_check_at", "needs_review",
+                                "review_reason", "updated_at"])
 
 
 def _check_desk(payment) -> str:
@@ -897,13 +907,12 @@ def _fail_unsubmitted(payment_id, reason: str, *, target: str = "failed",
         payment = Payment.objects.select_for_update().get(pk=payment_id)
         if not _is_intent(payment):
             return "duplicate"
-        held_back = payment.desk_changed_at is not None
-        payment.desk_changed_at = None
         _transition(payment, target, source, "", reason)
         events = [EVENT_FAILED]
-        if target == "expired" and held_back:
-            # A mismatch held back a re-submit and none was sent since: the
-            # provider may hold an object made before, under the other desk.
+        if target == "expired" and payment.desk_changed_at is not None:
+            # A mismatch held back a re-submit and none was sent through the
+            # matching desk since: the provider may hold an object made
+            # before, under the other desk. The evidence stays with the row.
             if _flag_review(payment, REVIEW_DESK_UNREACHABLE, source, "", target):
                 events.append(_review_event(REVIEW_DESK_UNREACHABLE))
         payment.save()
@@ -1096,10 +1105,11 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
             if source != SOURCE_CREATE and snapshot.payment_id != str(payment.id):
                 return "rejected"
             payment.provider_ref = snapshot.provider_ref
+        # Measured through the desk: the payment's own evidence ends here.
         payment.desk_changed_at = None
         now = timezone.now()
         if payment.needs_review and payment.review_reason == REVIEW_DESK_UNREACHABLE \
-                and not _refunds_unresolved(payment):
+                and not _desk_owners_remain(payment):
             _clear_desk_unreachable(payment, source)
         if payment.needs_review and payment.review_reason == REVIEW_DESK_CHANGED:
             payment.needs_review = False
@@ -1135,14 +1145,16 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
     return outcome
 
 
-def _refunds_unresolved(payment, *, besides=None) -> bool:
-    """A pending refund billing stopped asking about, or one waiting for its
-    desk: a ``desk_unreachable`` it raised is owed to the refund."""
+def _desk_owners_remain(payment, *, besides=None) -> bool:
+    """Something still owes the payment's ``desk_unreachable``: the payment
+    itself carries desk evidence, or a pending refund (other than
+    *besides*, the one being measured) does."""
     from .models import PaymentRefund, RefundStatus
 
+    if payment.desk_changed_at is not None:
+        return True
     return (PaymentRefund.objects.filter(
-        payment_id=payment.pk, status=RefundStatus.PENDING,
-        last_error__in=(REFUND_POLL_STOPPED, REVIEW_DESK_CHANGED))
+        payment_id=payment.pk, status=RefundStatus.PENDING, desk_changed_at__isnull=False)
         .exclude(pk=besides).exists())
 
 
@@ -1329,7 +1341,6 @@ def _schedule_next_check(payment, now) -> bool:
         payment.next_check_at = None
         if _late_row(payment) or remeasure:
             payment.last_error = POLL_STOPPED
-            payment.desk_changed_at = None
         return was_polled
     payment.check_attempts += 1
     interval = min(ceiling, first * (2 ** min(payment.check_attempts, 20)))
@@ -1516,7 +1527,13 @@ def handle_callback(provider_name: str, *, body: bytes, headers: Mapping[str, st
                     provider_name, verdict.provider_ref)
         return 200, "unmatched"
 
-    merchant = resolve_merchant(payment.scope_key)
+    try:
+        merchant = resolve_merchant(payment.scope_key)
+    except Exception as exc:  # noqa: BLE001 — a failed lookup is transient: redelivered
+        logger.exception("billing: merchant lookup failed for payment %s", payment.id)
+        _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "error", f"resolver: {type(exc).__name__}")
+        return 503, "error"
     if _desk_changed(payment, merchant):
         # Asked again later (503): by then the desk may match.
         _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
@@ -1658,17 +1675,14 @@ def _reschedule(payment) -> None:
 
     with transaction.atomic():
         row = Payment.objects.select_for_update().get(pk=payment.pk)
-        remeasure = _remeasure(row)
-        if row.status in _OPEN or _late_row(row) or remeasure:
-            waiting = remeasure or row.last_error == REVIEW_DESK_CHANGED
+        if row.status in _OPEN or _late_row(row) or _remeasure(row):
             new = False
-            if _schedule_next_check(row, timezone.now()) and waiting:
-                # A message from the provider (or a desk) we could not read
-                # by the horizon.
+            if _schedule_next_check(row, timezone.now()) and row.desk_changed_at is not None:
+                # Polling stops on a row that saw a mismatch and was never
+                # measured through its desk since.
                 new = _flag_review(row, REVIEW_DESK_UNREACHABLE, SOURCE_POLL, "", row.status)
             row.save(update_fields=["next_check_at", "check_attempts", "last_error",
-                                    "desk_changed_at", "needs_review", "review_reason",
-                                    "updated_at"])
+                                    "needs_review", "review_reason", "updated_at"])
             if new:
                 _emit_facts(row, [_review_event(REVIEW_DESK_UNREACHABLE)])
 
@@ -1684,10 +1698,12 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
     ``(payment, key)``; the provider is asked with the row id as its
     idempotence key, so a retry re-sends the same refund and never a second.
 
-    While the payment's desk and the live merchant's both exist and differ,
+    While the payment's desk and the live merchant's both exist and differ
+    (or no usable merchant answers for a payment that recorded its desk),
     nothing is asked and the call is refused (409 ``payments_unavailable``,
-    reason ``desk_changed``); nothing is recorded on the payment, and the
-    same call goes through once the desks match again.
+    reason ``desk_changed``); nothing is recorded on the payment (a replay of
+    a pending refund records the refund's desk evidence), and the same call
+    goes through once the desks match again.
     """
     from .models import Payment, PaymentRefund, RefundStatus
 
@@ -1746,6 +1762,8 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
         return refund
     merchant = resolve_merchant(payment.scope_key)
     if _desk_changed(payment, merchant):
+        if existing is not None:
+            _refund_desk_mismatch(refund)        # a replay met the mismatch
         _refuse_refund_for_desk()
     if merchant is None:
         raise PaymentError(409, "error.409.payments_unavailable", "not_configured",
@@ -1784,6 +1802,10 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
     never dropped). Outcomes: ``applied``, ``pending`` (still open at the
     provider), ``duplicate`` (already final), ``rejected`` (the object is
     not this refund's).
+
+    A provider answer for a pending refund is its measurement through the
+    desk: it ends the refund's desk evidence, and the payment's
+    ``desk_unreachable`` clears when no owner remains.
     """
     from .models import Payment, PaymentRefund, RefundStatus
 
@@ -1800,10 +1822,9 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
         if refund.status != RefundStatus.PENDING:
             return "duplicate"
         refund.last_error = ""
+        refund.desk_changed_at = None
         if (payment.needs_review and payment.review_reason == REVIEW_DESK_UNREACHABLE
-                and payment.last_error not in (POLL_STOPPED, REVIEW_DESK_CHANGED)
-                and not _refunds_unresolved(payment, besides=refund.pk)):
-            # The refund the flag was owed to is measured through the desk.
+                and not _desk_owners_remain(payment, besides=refund.pk)):
             _clear_desk_unreachable(payment, source)
             payment.save(update_fields=["needs_review", "review_reason", "updated_at"])
         if result is None:
@@ -1863,11 +1884,12 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
     A refund whose create never answered is re-sent with its key inside the
     provider's idempotence window (the same refund, never a second one);
     past it the refund is left to a person (``unsubmitted``; also
-    ``desk_unreachable`` on the payment when the window passed while the
-    desk differed). Raises ``ProviderUnavailable`` when the provider cannot
-    be asked, and :class:`ProviderCallInTransaction` inside a caller's
-    transaction. While the desk differs (as in ``refund_payment``) nothing
-    is asked and the refund is measured again later (``desk_changed``).
+    ``desk_unreachable`` on the payment when the refund carries desk
+    evidence: a mismatch seen and no answer for it since). Raises
+    ``ProviderUnavailable`` when the provider cannot be asked, and
+    :class:`ProviderCallInTransaction` inside a caller's transaction. While
+    the desk differs (as in ``refund_payment``) nothing is asked and the
+    refund is measured again later (``desk_changed``).
     """
     from .models import PaymentRefund, RefundStatus
 
@@ -1881,14 +1903,13 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
         return REVIEW_DESK_CHANGED
     if merchant is None:
         raise ProviderUnavailable("no merchant for the payment's scope")
-    waited = _refund_desk_matches(refund)
+    _refund_desk_matches(refund)
     provider = get_reference_provider(payment.provider)
     if not refund.provider_ref:
         if timezone.now() - refund.created_at > RESUBMIT_WINDOW:
             _stop_refund_polling(refund, "its create never answered and the provider's "
                                          "idempotence window has passed")
-            if waited:
-                # The window passed while the desk differed.
+            if _refund_has_evidence(refund):
                 _flag_desk_unreachable(payment.pk, source)
             return "unsubmitted"
         try:
@@ -1922,25 +1943,37 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
 
 def _refund_desk_mismatch(refund) -> None:
     """Nothing asked while the desk differs; the refund keeps its normal
-    polling and horizon (``last_error = "desk_changed"``)."""
-    from .models import PaymentRefund
+    polling and horizon. Records the evidence (``desk_changed_at``, kept
+    until a provider answer for the refund) and the informational marker
+    ``last_error = "desk_changed"``."""
+    from .models import PaymentRefund, RefundStatus
 
-    PaymentRefund.objects.filter(pk=refund.pk).update(
-        last_error=REVIEW_DESK_CHANGED, updated_at=timezone.now())
+    now = timezone.now()
+    rows = PaymentRefund.objects.filter(pk=refund.pk, status=RefundStatus.PENDING)
+    rows.update(last_error=REVIEW_DESK_CHANGED, updated_at=now)
+    rows.filter(desk_changed_at__isnull=True).update(desk_changed_at=now)
     refund.last_error = REVIEW_DESK_CHANGED
+    refund.desk_changed_at = refund.desk_changed_at or now
 
 
-def _refund_desk_matches(refund) -> bool:
-    """The desk matches (again): drop the refund's marker. True when it was
-    waiting for the desk."""
+def _refund_desk_matches(refund) -> None:
+    """The desk matches (again): drop the refund's informational marker. The
+    evidence stays until the refund is answered."""
     from .models import PaymentRefund
 
     if refund.last_error != REVIEW_DESK_CHANGED:
-        return False
+        return
     PaymentRefund.objects.filter(pk=refund.pk, last_error=REVIEW_DESK_CHANGED).update(
         last_error="", updated_at=timezone.now())
     refund.last_error = ""
-    return True
+
+
+def _refund_has_evidence(refund) -> bool:
+    """The refund saw a desk mismatch and has not been answered since (read
+    from the row: another worker may have stamped or measured it)."""
+    from .models import PaymentRefund
+
+    return PaymentRefund.objects.filter(pk=refund.pk, desk_changed_at__isnull=False).exists()
 
 
 def _stop_refund_polling(refund, why: str) -> None:
@@ -1991,9 +2024,7 @@ def _poll_refunds(report: dict, *, batch: int, budget: float, started: float) ->
             report["truncated"] = True
             break
         if give_up and (now - refund.created_at).total_seconds() > give_up:
-            _stop_refund_polling(refund, f"no final answer after {give_up}s")
-            if _refund_waits_for_desk(refund):
-                _flag_desk_unreachable(refund.payment_id, SOURCE_POLL)
+            _give_up_refund(refund, give_up, report)
             continue
         try:
             outcome = refresh_refund(refund, source=SOURCE_POLL)
@@ -2011,11 +2042,21 @@ def _poll_refunds(report: dict, *, batch: int, budget: float, started: float) ->
             PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=timezone.now())
 
 
-def _refund_waits_for_desk(refund) -> bool:
-    """The refund's desk differs now, or did at its last look."""
-    if refund.last_error == REVIEW_DESK_CHANGED:
-        return True
-    return _desk_changed(refund.payment, resolve_merchant(refund.payment.scope_key))
+def _give_up_refund(refund, give_up: int, report: dict) -> None:
+    """Stop polling a refund past the horizon. Its last look is a desk
+    comparison (a mismatch met now is evidence); the payment is flagged
+    ``desk_unreachable`` when the refund carries evidence. A resolver that
+    raises is transient: logged and counted, nothing stamped, the run goes
+    on."""
+    try:
+        if _desk_changed(refund.payment, resolve_merchant(refund.payment.scope_key)):
+            _refund_desk_mismatch(refund)
+    except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
+        report["errors"] += 1
+        logger.exception("billing.poll_payments: refund %s: desk check failed", refund.id)
+    _stop_refund_polling(refund, f"no final answer after {give_up}s")
+    if _refund_has_evidence(refund):
+        _flag_desk_unreachable(refund.payment_id, SOURCE_POLL)
 
 
 def _handle_refund_callback(provider_name: str, provider, verdict, source_ip) -> tuple[int, str]:
@@ -2038,7 +2079,13 @@ def _handle_refund_callback(provider_name: str, provider, verdict, source_ip) ->
         _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
                  SOURCE_CALLBACK, source_ip, True, "rejected", "payment mismatch")
         return 200, "rejected"
-    merchant = resolve_merchant(payment.scope_key)
+    try:
+        merchant = resolve_merchant(payment.scope_key)
+    except Exception as exc:  # noqa: BLE001 — a failed lookup is transient: redelivered
+        logger.exception("billing: merchant lookup failed for refund %s", refund.id)
+        _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "error", f"resolver: {type(exc).__name__}")
+        return 503, "error"
     if merchant is None and not _desk_changed(payment, merchant):
         _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
                  SOURCE_CALLBACK, source_ip, True, "error", "no merchant")

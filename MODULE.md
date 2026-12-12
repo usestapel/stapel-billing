@@ -458,7 +458,7 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
 | Key | Default | Contract |
 |---|---|---|
 | `REFERENCE_TYPES` | `{}` | MERGE `{type: {"quote_function": "<comm fn>" \| "quote_callable": "<dotted>", "allow_repeat_payments": bool, "single_item_only": bool}}`. `single_item_only` (since 0.26.1, default false): the type's consumers read only the single-reference fact shape, so the type is refused in a multi-item payment (400 `payment_items_single_only`, `data.reference_types`) instead of being paid and never settled. The quote receives `{reference_type, reference_key, payer_id}` and answers `{payable, amount_minor:int, currency, scope_key, description, facets:{k:v}, reason}`. Access is the host's: a reference the payer may not pay answers `payable: false, reason: "forbidden"`. A payable answer without an integer amount, a currency or a scope is "unmeasured" → 503, nothing created. |
-| `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options, desk_ref)`; `secret` is `repr=False`, never persisted, never logged. `desk_ref` (Unreleased): the host's opaque id of the cash desk, a string of at most 64 characters; it may not equal the secret, and neither may contain the other once the contained one is at least `SECRET_OVERLAP_MIN_LENGTH` (8) characters long (`merchants.InvalidMerchant`, a `ValueError`; `E109` for a `MERCHANTS` entry). A resolver answer that breaks these rules is treated as no merchant on every path, logged with the scope and the rule but not the value. `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`; a callback answers 503). |
+| `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options, desk_ref)`; `secret` is `repr=False`, never persisted, never logged. `desk_ref` (Unreleased): the host's opaque id of the cash desk, a string of at most 64 characters; it may not equal the secret, and neither may contain the other once the contained one is at least `SECRET_OVERLAP_MIN_LENGTH` (8) characters long (`merchants.InvalidMerchant`, a `ValueError`; `E109` for a `MERCHANTS` entry). A resolver answer that breaks these rules is treated as no merchant on every path, logged with the scope and the rule but not the value. `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`; a callback answers 503). For an existing payment that recorded its `desk_ref`, `None` is the desk condition instead (below): a payer's replay answers 200 with the intent as it stands (no provider call), `refund_payment` answers 409 `payments_unavailable` with `reason: desk_changed`. A resolver that raises is a transient error (the poll goes on, a callback answers 503). |
 | `MERCHANTS` | `{}` | For the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options, desk_ref}}`; `secret_env` names an env var read per call. |
 | `REFERENCE_PROVIDERS` | `{}` | MERGE `{name: dotted PaymentProvider}` over the registered adapters and the built-ins (`providers/registry.py`). |
 | `PAYMENT_SCOPE_PROVIDER` | `stapel_billing.payments.StaffPaymentScopeProvider` | `has_capability(request, scope_key, capability) -> bool` (no_env). Default: staff only (fail-closed). A host answers from its membership/roles. |
@@ -515,8 +515,8 @@ and `test`, which decide where a re-submit lands. While they differ:
   (replay, poll, `?refresh=true`), no re-fetch, no refund call.
 - A payment billing still measures (open, or a late row) keeps its normal
   backoff and its normal horizons (`PAYMENT_POLL_GIVE_UP_SECONDS`, the
-  intent's bound), with `last_error = "desk_changed"` and the first-seen
-  moment in `Payment.desk_changed_at`; `refresh_payment` answers
+  intent's bound), with the evidence in `Payment.desk_changed_at` (below)
+  and the informational marker `last_error = "desk_changed"`; `refresh_payment` answers
   `desk_changed`, the poll report counts `desk_changed`. A check asks no
   provider (a handful of queries on the row). Each poll run logs one
   WARNING line with how many polled payments and pending refunds are
@@ -530,16 +530,18 @@ and `test`, which decide where a re-submit lands. While they differ:
   `last_error = "desk_changed"`, `desk_changed_at` = that moment; no flag,
   no fact): once the desk matches, one fetch through it applies whatever
   the provider says (a reversal after success is `status_after_success`; a
-  duplicate ends untouched) and the row leaves the poll set. Still
-  mismatched `PAYMENT_POLL_GIVE_UP_SECONDS` after that callback, it leaves
-  the poll set as `desk_unreachable`. A callback that names an expired
+  duplicate ends untouched) and the row leaves the poll set. Not measured
+  `PAYMENT_POLL_GIVE_UP_SECONDS` after that callback, it leaves the poll
+  set as `desk_unreachable`. A callback that names an expired
   intent (no `provider_ref`, so nothing to fetch later) is
   `desk_unreachable` at once.
 - A callback for an open payment or a pending refund is journaled and
   answered `503`; one for a finished refund is answered `200 duplicate`
   (a finished refund takes no new answer: a fetch would change nothing).
 - `refund_payment` is refused with 409 `payments_unavailable`,
-  `reason: desk_changed`, and records nothing; a pending refund keeps
+  `reason: desk_changed`, and records nothing on the payment; a pending
+  refund (polled, re-fetched after its callback, or replayed) records its
+  evidence in `PaymentRefund.desk_changed_at` and keeps
   `last_error = "desk_changed"`, its normal backoff and horizon.
 - A mismatch episode of an open or late row older than
   `PAYMENT_DESK_CHANGE_GRACE_SECONDS` (default 3600) also sets
@@ -548,7 +550,20 @@ and `test`, which decide where a re-submit lands. While they differ:
   24 h (`payments.DESK_NOTIFY_INTERVAL`). An episode inside those 24 h is
   flagged but never notified (the limit suppresses, it does not defer).
   This flag is information: it does not stop polling and clears itself on
-  a match.
+  a match. An episode begins when a mismatch is met while the marker is
+  absent; `desk_changed_at` then moves to that moment (the marker times
+  only this flag, never a money decision).
+
+**Desk evidence is one field per object.** `Payment.desk_changed_at` and
+`PaymentRefund.desk_changed_at` mean "a mismatch was seen and this object
+has not been measured through its desk since". Set when a due check, a
+callback, a replay or a refresh meets the mismatch (no usable merchant for
+a payment that recorded its desk included). Cleared only by a measurement:
+`apply_snapshot` applying a provider answer for the payment, `_apply_refund`
+receiving a provider answer for that refund, and for an intent with no
+provider object, taking the lease to send a re-submit through the matching
+desk. A match alone, a transient error, a rejected object or a stopped poll
+do not clear it.
 
 **The poll is fair in both directions.** Every run handles two
 populations independently. First, rows waiting for their desk, oldest
@@ -565,39 +580,53 @@ max(1800 s, ⌈N / 1000⌉ poll runs) — 10 000 rows with a 60 s beat: every
 10 minutes, well under the ceiling. A row reaches `desk_unreachable` at
 its first comparison past the horizon.
 
-**A mismatch that reaches a horizon ends in `desk_unreachable`** — the
-provider may hold money for this payment; check it in the provider's
-cabinet for the desk named in `desk_ref`:
+**An object whose polling stops while it carries desk evidence ends in
+`desk_unreachable`** — the provider may hold money for this payment; check
+it in the provider's cabinet for the desk named in `desk_ref`:
 
-- an open payment (it has a `provider_ref`) or a late row still mismatched
-  when its polling stops at `PAYMENT_POLL_GIVE_UP_SECONDS`;
+- an open payment (it has a `provider_ref`) or a late row at its give-up
+  (`PAYMENT_POLL_GIVE_UP_SECONDS`), whether the desk still differs or came
+  back without a fetch through it answering before the horizon;
 - an intent that expires (`provider_unconfirmed`) after a mismatch held
   back a due re-submit and no re-submit was sent through the matching desk
   since — whatever the grace setting (a re-submit sent and left unanswered
   is the ordinary `provider_unconfirmed` uncertainty, not the desk's);
-- a final row's re-measurement (above) still mismatched at its horizon, or
-  a callback naming an expired intent during a mismatch;
-- a refund whose polling stops (`poll_stopped`: past the horizon, or its
-  create unanswered past the provider's idempotence window) while its desk
-  differed — flagged on the payment.
+- a final row's re-measurement (above) not measured by its horizon, or a
+  callback naming an expired intent during a mismatch;
+- a refund that stops (`poll_stopped`: past the horizon — its last look is
+  a desk comparison — or its create unanswered past the provider's
+  idempotence window; also `refresh_refund` answering `unsubmitted`) —
+  flagged on the payment.
 
-Each raises one `payment.needs_review` (`review_reason: desk_unreachable`).
-Time and configuration changes do not clear it; a measurement through the
-payment's desk does: `apply_snapshot` records `desk_measured`, the slot
-falls back to a `late_success` / `late_submit` the row recorded before (or
-the review ends), and the measured result then applies by the usual rules
-— a clean success emits a plain `payment.completed`, a contradiction or a
-late success raises its own reason.
+Without evidence a stop raises no desk flag: an open payment whose object
+is `rejected` or whose fetch keeps failing while its desk always matched
+stops at its horizon with the error log (0.27.1 polled a `rejected` row
+for ever), and a pending refund stopped without evidence is not flagged
+(unchanged from 0.27.1).
+
+One `payment.needs_review` (`review_reason: desk_unreachable`) per
+episode: a raise is new when no `desk_unreachable` history row follows the
+last `desk_measured`. **The flag is owed by every object carrying
+evidence**: the payment itself, and each of its pending refunds. Time,
+configuration and a desk match do not clear it. It is evaluated after a
+successful payment measurement (`apply_snapshot`) and after a successful
+refund measurement (a provider answer for a pending refund); when no owner
+remains it clears (history `desk_measured`), the slot falls back to a
+`late_success` / `late_submit` the row recorded before (or the review
+ends), and the measured result then applies by the usual rules — a clean
+success emits a plain `payment.completed`, a contradiction or a late
+success raises its own reason. No decision about the flag reads
+`last_error`.
 
 When the live merchant matches the payment again inside its horizon,
 processing resumes by itself: at once for a payer's replay or
-`?refresh=true` (the mismatch's schedule is not a lease), otherwise at the
-next poll run. `desk_changed_at` is cleared (on an intent: once a
-re-submit is sent; on a final row: once measured), a `desk_changed` flag
-that no higher reason replaced is cleared (`needs_review = false`, history
-row `desk_matched`), and a success then emits a plain `payment.completed`.
-A replay of a payment the provider answered returns it as before, whatever
-the live desk.
+`?refresh=true` (the mismatch's schedule is not a lease); a released row
+otherwise resumes at its next desk comparison, up to
+`PAYMENT_POLL_MAX_INTERVAL_SECONDS` later. A `desk_changed` flag that no
+higher reason replaced is cleared (`needs_review = false`, history row
+`desk_matched`); the evidence stays until the first measurement, and a
+success then emits a plain `payment.completed`. A replay of a payment the
+provider answered returns it as before, whatever the live desk.
 
 After `desk_unreachable`, the human path: restore the desk (or a resolver
 answer with its credentials), then an operator calls
@@ -611,36 +640,36 @@ own record identifies it — by our payment id, which was its idempotence
 key and is in its metadata; a provider callback that names that id still
 records it (`late_success`).
 
-A flag raised because a refund's polling stopped is owed to that refund:
-measuring the payment does not clear it while a pending refund stays
-stopped or waits for its desk. The operator calls
+A pending refund with evidence keeps the flag through any measurement of
+the payment, and through its own transient failures. The operator calls
 `payments.refresh_refund(refund)` for each such refund after restoring the
-desk; when the last one is measured through the desk, the flag clears
+desk; when the last owner is measured through the desk, the flag clears
 (`desk_measured`) and the refund's result applies (`payment.refunded` /
 `payment.refund_failed`). A refund whose create answer was lost and whose
 idempotence window passed has no provider id: `refresh_refund` answers
-`unsubmitted`, nothing billing holds can find it, and the flag stays —
-the provider's refund carries our refund id as its idempotence key.
+`unsubmitted`, nothing billing holds can find it, and the payment stays
+flagged until the host clears the review itself (no library call resolves
+it yet) — the provider's refund carries our refund id as its idempotence
+key.
 
 No usable merchant (the resolver answers `None`, or a merchant that
 breaks a rule) is the same condition as another desk for a payment that
-recorded its `desk_ref`: marker, grace flag, horizons, `desk_unreachable`,
-auto-clear when a usable merchant for the desk returns. A resolver that
-raises is a transient error: the row is rescheduled, nothing stamped.
+recorded its `desk_ref`: evidence, marker, grace flag, horizons,
+`desk_unreachable`, the grace flag clearing when a usable merchant for the
+desk returns. A resolver that raises is a transient error everywhere: a
+poll run logs it, reschedules the row (a refund at its give-up is stopped
+without a stamp) and goes on with the rest of the batch; a callback is
+answered 503. Nothing is stamped from a raise.
 
-Each `desk_unreachable` episode (one that ends with a measurement through
-the desk) raises its own `payment.needs_review`. A measurement through the
-desk also clears a `desk_changed` flag raised meanwhile (for example by a
-mismatch seen while the fetch ran) before its result applies:
-`payment.completed` never carries a desk reason.
+A measurement through the desk also clears a `desk_changed` flag raised
+meanwhile (for example by a mismatch seen while the fetch ran) before its
+result applies: `payment.completed` never carries a desk reason.
 
 A settled row's re-measurement is scheduled by a callback when it has no
 schedule (`next_check_at` empty), whatever stamp an older worker left.
 Its horizon applies to every outcome: a fetch that keeps failing, or an
 object that is not this payment's (`rejected`), stops at the horizon as
-`desk_unreachable` with one fact. An open payment whose object is
-`rejected` or whose fetch keeps failing (with its desk matching) stops at
-its horizon with the error log, unflagged, as before this release.
+`desk_unreachable` with one fact.
 
 Known limits:
 
@@ -661,6 +690,15 @@ Known limits:
   never got a confirmation URL; the ordinary `provider_unconfirmed` case).
 - A callback redelivered after a settled row's horizon re-arms one more
   re-measurement cycle.
+- Released rows are not prioritised: after the run that released them
+  they queue first-in-first-out (by `next_check_at`) with live rows for
+  the provider-asking batch, so under a sustained backlog a released row
+  waits its turn like any due row.
+- A `payment.refunded` for a later refund carries the payment's current
+  review reason (`desk_unreachable` included) like every other reason.
+- A missing merchant that flaps slower than the grace costs one
+  `desk_changed` and one `desk_matched` history row per episode (the fact
+  stays limited to one per 24 h).
 
 ### Provider interface additions (`providers/base.py`)
 
@@ -706,8 +744,8 @@ once per distinct reason; the fact carries the reason that raised it.
 ranks higher; a reason billing does not know (a host's) is never replaced.
 The history (`PaymentStatusChange`) keeps every reason. `desk_changed`
 clears itself when the desk matches and nothing higher holds the slot;
-`desk_unreachable` when the payment is next measured through its desk; the
-others stay until a person acts.
+`desk_unreachable` when a measurement through the desk leaves no object
+carrying desk evidence; the others stay until a person acts.
 
 | Reported | On | Result |
 |---|---|---|
@@ -716,7 +754,7 @@ others stay until a person acts.
 | succeeded | failed / cancelled / expired | `succeeded` (the money is real) + `late_success` |
 | anything but succeeded, first answer | expired as `provider_unconfirmed` | stays `expired` + `late_submit`; polled until the object is final or the give-up horizon |
 | (no call made) | open or late row, the live desk differs for longer than the grace period | unchanged + `desk_changed` (information; resumes and clears on a match) |
-| (no call made) | open or late row still mismatched when polling stops; intent expiring after a mismatch held back a re-submit, none sent since; a final row's callback-scheduled re-measurement still mismatched at its horizon; refund polling stopped under a mismatch | + `desk_unreachable` (until measured through the desk) |
+| (no call made) | polling stops on an object carrying desk evidence (a mismatch seen, not measured through the desk since): open or late row at its give-up; intent expiring after a mismatch held back a re-submit, none sent since; a final row's callback-scheduled re-measurement at its horizon; a refund that stops | + `desk_unreachable` (until a measurement through the desk leaves no owner) |
 | failed / cancelled / expired | succeeded | stays `succeeded` + `status_after_success` |
 | held for capture at another amount | open | stays `pending`, not captured, `held_amount_mismatch` |
 
@@ -745,7 +783,7 @@ at least half the refund's age between looks, within the poll interval
 bounds; a refund whose create answer was lost is re-sent with its key inside
 the idempotence window). Past `PAYMENT_POLL_GIVE_UP_SECONDS` polling stops
 with an ERROR and `last_error = "poll_stopped"` (with `desk_unreachable` on
-the payment when its desk differed). A refund measured for
+the payment when the refund carries desk evidence). A refund measured for
 another amount raises `needs_review` (`refund_amount_mismatch`).
 
 The reference owner settles on `payment.completed` and records the outcome
