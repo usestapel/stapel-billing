@@ -193,6 +193,15 @@
     "dispute_id": {
       "type": "string",
       "description": "Provider dispute, for refund_kind = dispute."
+    },
+    "recipient_name": {
+      "type": "string",
+      "description": "Reference payment (from the refunded payment): who was paid, frozen when the payment was created (the merchant's recipient_name then). Empty = not recorded."
+    },
+    "desk_ref": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Reference payment (from the refunded payment): the host's opaque id of the cash desk the payment was created through, frozen at creation. Empty = not recorded."
     }
   },
   "allOf": [

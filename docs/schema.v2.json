@@ -2333,7 +2333,7 @@
       },
       "PaymentResponse": {
         "type": "object",
-        "description": "A payment and its measured state.\n\n``status`` is the provider's verdict (created, pending, succeeded,\nfailed, cancelled, expired); ``settlement_status`` is what the\nreference owner did with the money (pending, settled, needs_review).\nA succeeded payment is not \"paid off\" until it is settled.\n``needs_review`` marks a provider answer that contradicted the record\n(``review_reason``: late_success, amount_mismatch, currency_mismatch,\nrecipient_mismatch, status_after_success, repeat_reference_payment,\nheld_amount_mismatch).",
+        "description": "A payment and its measured state.\n\n``status`` is the provider's verdict (created, pending, succeeded,\nfailed, cancelled, expired); ``settlement_status`` is what the\nreference owner did with the money (pending, settled, needs_review).\nA succeeded payment is not \"paid off\" until it is settled.\n``needs_review`` marks a provider answer that contradicted the record\n(``review_reason``: late_success, amount_mismatch, currency_mismatch,\nrecipient_mismatch, status_after_success, repeat_reference_payment,\nheld_amount_mismatch, desk_unreachable, late_submit, desk_changed).",
         "properties": {
           "id": {
             "type": "string",
@@ -2416,6 +2416,14 @@
             "type": "boolean",
             "description": "Mock provider; no money moved"
           },
+          "recipient_name": {
+            "type": "string",
+            "description": "Who was paid, frozen at creation (payments/options and quotes show the live name). Empty = not recorded"
+          },
+          "desk_ref": {
+            "type": "string",
+            "description": "The recipient's cash desk the payment went through, frozen at creation; the host's opaque id. Empty = not recorded"
+          },
           "created_at": {
             "type": "string",
             "description": "ISO 8601"
@@ -2440,6 +2448,7 @@
           "confirmation",
           "created_at",
           "currency",
+          "desk_ref",
           "id",
           "items",
           "method",
@@ -2447,6 +2456,7 @@
           "payer_id",
           "provider",
           "provider_ref",
+          "recipient_name",
           "refunded_minor",
           "review_reason",
           "scope_key",

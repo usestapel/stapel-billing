@@ -101,7 +101,7 @@ class PaymentResponse:
     ``needs_review`` marks a provider answer that contradicted the record
     (``review_reason``: late_success, amount_mismatch, currency_mismatch,
     recipient_mismatch, status_after_success, repeat_reference_payment,
-    held_amount_mismatch).
+    held_amount_mismatch, desk_unreachable, late_submit, desk_changed).
 
     Attributes:
         id: Payment UUID.
@@ -122,6 +122,8 @@ class PaymentResponse:
         refunded_minor: Refunded so far.
         test: The recipient's account is a test account.
         simulated: Mock provider; no money moved.
+        recipient_name: Who was paid, frozen at creation (payments/options and quotes show the live name). Empty = not recorded.
+        desk_ref: The recipient's cash desk the payment went through, frozen at creation; the host's opaque id. Empty = not recorded.
         created_at: ISO 8601.
         updated_at: ISO 8601.
         succeeded_at: ISO 8601 when the provider confirmed the money.
@@ -146,6 +148,8 @@ class PaymentResponse:
     refunded_minor: int
     test: bool
     simulated: bool
+    recipient_name: str
+    desk_ref: str
     created_at: str
     updated_at: str
     succeeded_at: Optional[str] = None

@@ -557,6 +557,7 @@ class TestRefundsAndSettlement:
             "items", "method", "payment_id", "provider", "provider_ref",
             "reference_key", "reference_type", "refund_amount_minor", "simulated",
             "refund_id", "refunded_minor", "scope_key", "status", "test", "user_id",
+            "recipient_name", "desk_ref",
         ])
         assert payload["amount_cents"] == payload["amount_minor"] == p.amount_minor
         assert payload["refund_amount_minor"] == 100000
@@ -677,4 +678,6 @@ def test_an_unsubmitted_payment_is_not_resubmitted_after_the_key_window(setup, f
     payments.poll_payments()
     p = Payment.objects.get()
     assert len(fake.calls) == calls_before and not fake.objects
-    assert p.status == "created" and p.next_check_at > timezone.now()
+    # Not left open for ever: the intent expires with its own reason.
+    assert p.status == "expired" and p.next_check_at is None
+    assert p.status_reason == payments.REASON_PROVIDER_UNCONFIRMED

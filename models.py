@@ -1026,6 +1026,45 @@ class SettlementStatus(models.TextChoices):
     NEEDS_REVIEW = "needs_review", "Needs review"
 
 
+class FrozenFieldError(ValueError):
+    """A write tried to change a column that is fixed when the row is created."""
+
+
+#: Columns of ``Payment`` written once, at creation: who was paid and
+#: through which desk, as the merchant said then.
+PAYMENT_FROZEN_FIELDS = ("recipient_name", "desk_ref")
+
+
+class PaymentQuerySet(models.QuerySet):
+    """Refuses bulk writes of the frozen snapshot columns.
+
+    Covers ``Payment.objects.filter(...).update()``, ``bulk_update`` and
+    the upsert form of ``bulk_create`` (``update_conflicts`` naming them).
+    Not covered: raw SQL, ``_base_manager`` / a host's own manager on
+    another queryset class, historical models in migrations, and
+    ``save(force_update=True)`` on an instance built by hand rather than
+    read (it carries no loaded snapshot to compare with).
+    """
+
+    def update(self, **kwargs):
+        frozen = sorted(set(kwargs) & set(PAYMENT_FROZEN_FIELDS))
+        if frozen:
+            raise FrozenFieldError(f"Payment.{', '.join(frozen)} is fixed at creation")
+        return super().update(**kwargs)
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        frozen = sorted(set(fields) & set(PAYMENT_FROZEN_FIELDS))
+        if frozen:
+            raise FrozenFieldError(f"Payment.{', '.join(frozen)} is fixed at creation")
+        return super().bulk_update(objs, fields, batch_size=batch_size)
+
+    def bulk_create(self, objs, *args, **kwargs):
+        frozen = sorted(set(kwargs.get("update_fields") or ()) & set(PAYMENT_FROZEN_FIELDS))
+        if kwargs.get("update_conflicts") and frozen:
+            raise FrozenFieldError(f"Payment.{', '.join(frozen)} is fixed at creation")
+        return super().bulk_create(objs, *args, **kwargs)
+
+
 class Payment(models.Model):
     """One payment at a provider, paying for one or more references.
 
@@ -1069,6 +1108,12 @@ class Payment(models.Model):
     idempotency_key = ProviderStringField()
     #: Hash of what the key was first used for; a reuse for something else is refused.
     request_fingerprint = models.CharField(max_length=64)
+    #: Frozen at creation from the scope's merchant (``Merchant.recipient_name``):
+    #: who the payer paid. Blank = not recorded (rows written before it existed).
+    recipient_name = models.CharField(max_length=255, blank=True, default="", db_default="")
+    #: Frozen at creation: the host's opaque id of the cash desk (provider
+    #: connection) the payment was created through (``Merchant.desk_ref``).
+    desk_ref = models.CharField(max_length=64, blank=True, default="", db_default="")
     return_url = models.CharField(max_length=2048, blank=True, default="")
     description = models.CharField(max_length=255, blank=True, default="")
     #: What the payer opens: ``{"type": "redirect"|"qr", "url": ..., "qr_payload": ...}``.
@@ -1086,6 +1131,18 @@ class Payment(models.Model):
     last_checked_at = models.DateTimeField(null=True, blank=True)
     next_check_at = models.DateTimeField(null=True, blank=True, db_index=True)
     check_attempts = models.IntegerField(default=0)
+    #: Evidence: a desk mismatch was seen and the payment has not been
+    #: measured through its desk since (a provider answer applied by
+    #: ``apply_snapshot``; for an intent, a re-submit taken to the matching
+    #: desk). A desk match alone does not clear it. While set, the payment
+    #: holds its ``desk_unreachable`` flag. The value is when the latest
+    #: mismatch episode began (it times the ``desk_changed`` grace) or, on a
+    #: final row, the callback that scheduled its re-measurement.
+    desk_changed_at = models.DateTimeField(null=True, blank=True)
+    #: When the last ``desk_changed`` review fact went out (rate limit).
+    desk_notified_at = models.DateTimeField(null=True, blank=True)
+
+    objects = PaymentQuerySet.as_manager()
 
     class Meta:
         db_table = "billing_payment"
@@ -1107,6 +1164,35 @@ class Payment(models.Model):
 
     def __str__(self):
         return f"Payment({self.id}: {self.status} {self.amount_minor} {self.currency})"
+
+    @classmethod
+    def from_db(cls, db, field_names, values, **kwargs):
+        obj = super().from_db(db, field_names, values, **kwargs)
+        obj._frozen_loaded = {
+            name: getattr(obj, name) for name in PAYMENT_FROZEN_FIELDS if name in field_names
+        }
+        return obj
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            self._refuse_frozen_change(kwargs.get("update_fields"))
+        super().save(*args, **kwargs)
+        self._frozen_loaded = {name: getattr(self, name) for name in PAYMENT_FROZEN_FIELDS
+                               if name in self.__dict__}
+
+    def _refuse_frozen_change(self, update_fields) -> None:
+        written = [name for name in PAYMENT_FROZEN_FIELDS
+                   if name in self.__dict__ and (update_fields is None or name in update_fields)]
+        if not written:
+            return
+        loaded = dict(getattr(self, "_frozen_loaded", {}))
+        unknown = [name for name in written if name not in loaded]
+        if unknown:
+            row = type(self)._base_manager.using(self._state.db).filter(pk=self.pk).values(*unknown).first()
+            loaded.update(row or {})
+        changed = [name for name in written if name in loaded and getattr(self, name) != loaded[name]]
+        if changed:
+            raise FrozenFieldError(f"Payment.{', '.join(changed)} is fixed at creation")
 
 
 class PaymentItem(models.Model):
@@ -1195,6 +1281,11 @@ class PaymentRefund(models.Model):
     last_error = models.CharField(max_length=255, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    #: Evidence: a desk mismatch was seen while this refund was pending, and
+    #: no provider answer for it has been received through the payment's desk
+    #: since. A pending refund carrying it holds the payment's
+    #: ``desk_unreachable`` flag. NULL = no such evidence.
+    desk_changed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = "billing_payment_refund"

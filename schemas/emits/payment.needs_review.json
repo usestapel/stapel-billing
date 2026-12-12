@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "payment.needs_review",
-  "description": "A reference payment's provider answer contradicted what was recorded, and a person must decide. Emitted once per payment, when the review flag is first raised. review_reason: late_success (succeeded after failed/cancelled/expired \u2014 status is now succeeded), amount_mismatch / currency_mismatch / recipient_mismatch (succeeded for something other than what was quoted), status_after_success (the provider reported a failure after a success \u2014 status stays succeeded), repeat_reference_payment (succeeded while another succeeded payment already paid one of its references), held_amount_mismatch (held for capture at a different amount; not captured). The reference owner must NOT settle automatically on this fact: record the settlement as needs_review.",
+  "description": "A reference payment's provider answer contradicted what was recorded, and a person must decide. Emitted once per distinct review_reason a payment gets, carrying that reason (desk_changed: once per mismatch episode, at most once per payment per 24 h). The payment row's review_reason shows the highest-ranking reason it has (money contradictions > desk_unreachable > late_success > late_submit > desk_changed). review_reason: late_success (succeeded after failed/cancelled/expired \u2014 status is now succeeded), amount_mismatch / currency_mismatch / recipient_mismatch (succeeded for something other than what was quoted), status_after_success (the provider reported a failure after a success \u2014 status stays succeeded), repeat_reference_payment (succeeded while another succeeded payment already paid one of its references), held_amount_mismatch (held for capture at a different amount; not captured), late_submit (a provider object turned up for a payment already expired as provider_unconfirmed, and it is not a success \u2014 status stays expired and billing keeps measuring it until the object is final or the give-up horizon passes), desk_changed (the scope's merchant is no longer the desk the payment was created through, or there is no usable merchant \u2014 for longer than PAYMENT_DESK_CHANGE_GRACE_SECONDS, and billing has made no provider call with other credentials since; the status is unchanged, and billing resumes by itself when the desk matches again; cleared by that match or by a measurement through the desk unless a higher reason holds it), desk_unreachable (polling stopped on an object that saw a desk mismatch and was not measured through the payment's desk since: an open or late payment at its give-up; an intent that expires after a mismatch held back a re-submit and none was sent since; a callback naming an expired intent during a mismatch; a settled payment's callback-scheduled re-measurement at its horizon; a pending refund that stops. The provider may hold money for this payment: check it in the provider's cabinet for the desk named in desk_ref. One fact per episode. Owed by every object carrying that evidence (the payment, its pending refunds); cleared by a measurement through that desk that leaves no owner, whose result then applies by the usual rules). The reference owner must NOT settle automatically on this fact: record the settlement as needs_review.",
   "type": "object",
   "required": [
     "payment_id",
@@ -132,6 +132,15 @@
     },
     "provider_currency": {
       "type": "string"
+    },
+    "recipient_name": {
+      "type": "string",
+      "description": "Reference payment: who was paid, frozen when the payment was created (the merchant's recipient_name then). Empty = not recorded."
+    },
+    "desk_ref": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Reference payment: the host's opaque id of the cash desk the payment was created through, frozen at creation. Empty = not recorded."
     }
   },
   "additionalProperties": true

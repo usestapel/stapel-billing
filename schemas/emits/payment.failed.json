@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "payment.failed",
-  "description": "A payment attempt was declined. The opposite fact to payment.completed, and deliberately a separate event rather than a flag on it: a consumer subscribed to 'money arrived' must never be handed 'money did not arrive'. Nothing was granted and nothing is clawed back \u2014 a declined charge credited nothing \u2014 so this fact exists to be told to the payer. Since 0.26.0 also emitted for a reference payment (payment_id + items) that ended failed, cancelled or expired; status says which.",
+  "description": "A payment attempt was declined. The opposite fact to payment.completed, and deliberately a separate event rather than a flag on it: a consumer subscribed to 'money arrived' must never be handed 'money did not arrive'. Nothing was granted and nothing is clawed back \u2014 a declined charge credited nothing \u2014 so this fact exists to be told to the payer. Since 0.26.0 also emitted for a reference payment (payment_id + items) that ended failed, cancelled or expired; status says which. reason provider_unconfirmed: the provider never confirmed the payment within the resubmit bound and billing holds no provider object for it (status expired); should the provider report an object for it later, payment.needs_review follows (late_success or late_submit).",
   "type": "object",
   "required": [
     "user_id",
@@ -151,6 +151,15 @@
     },
     "provider_currency": {
       "type": "string"
+    },
+    "recipient_name": {
+      "type": "string",
+      "description": "Reference payment: who was paid, frozen when the payment was created (the merchant's recipient_name then). Empty = not recorded."
+    },
+    "desk_ref": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "Reference payment: the host's opaque id of the cash desk the payment was created through, frozen at creation. Empty = not recorded."
     }
   },
   "additionalProperties": true
