@@ -1133,7 +1133,8 @@ class Payment(models.Model):
     check_attempts = models.IntegerField(default=0)
     #: When the scope's live merchant was first seen to differ from this
     #: payment's desk; NULL = it matches. Cleared when it matches again,
-    #: except on an intent: there it stays until a submit is answered.
+    #: except on an intent (it stays until a re-submit is sent) and on a final
+    #: row scheduled for a re-measurement (it stays until measured).
     desk_changed_at = models.DateTimeField(null=True, blank=True)
     #: When the last ``desk_changed`` review fact went out (rate limit).
     desk_notified_at = models.DateTimeField(null=True, blank=True)

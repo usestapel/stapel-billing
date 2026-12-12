@@ -600,14 +600,47 @@ A replay of a payment the provider answered returns it as before, whatever
 the live desk.
 
 After `desk_unreachable`, the human path: restore the desk (or a resolver
-answer with its credentials), then `refresh_payment(payment)` /
-`GET payments/{id}?refresh=true` measures a payment that has a
-`provider_ref` again, past its horizon too, and the result applies as
-above. An expired intent has no `provider_ref`: nothing billing holds names
-the provider object, and a refresh answers `duplicate`. Only the
-provider's own record identifies it — by our payment id, which was its
-idempotence key and is in its metadata; a provider callback that names
-that id still records it (`late_success`).
+answer with its credentials), then an operator calls
+`payments.refresh_payment(payment)`: it measures any payment that has a
+`provider_ref`, past its horizon and in a final state too, and the result
+applies as above. (`GET payments/{id}?refresh=true` measures only
+`created` / `pending` rows; it is the payer's path, not the operator's.)
+An expired intent has no `provider_ref`: nothing billing holds names the
+provider object, and a refresh answers `duplicate`. Only the provider's
+own record identifies it — by our payment id, which was its idempotence
+key and is in its metadata; a provider callback that names that id still
+records it (`late_success`).
+
+A flag raised because a refund's polling stopped is owed to that refund:
+measuring the payment does not clear it while a pending refund stays
+stopped or waits for its desk. The operator calls
+`payments.refresh_refund(refund)` for each such refund after restoring the
+desk; when the last one is measured through the desk, the flag clears
+(`desk_measured`) and the refund's result applies (`payment.refunded` /
+`payment.refund_failed`). A refund whose create answer was lost and whose
+idempotence window passed has no provider id: `refresh_refund` answers
+`unsubmitted`, nothing billing holds can find it, and the flag stays —
+the provider's refund carries our refund id as its idempotence key.
+
+No usable merchant (the resolver answers `None`, or a merchant that
+breaks a rule) is the same condition as another desk for a payment that
+recorded its `desk_ref`: marker, grace flag, horizons, `desk_unreachable`,
+auto-clear when a usable merchant for the desk returns. A resolver that
+raises is a transient error: the row is rescheduled, nothing stamped.
+
+Each `desk_unreachable` episode (one that ends with a measurement through
+the desk) raises its own `payment.needs_review`. A measurement through the
+desk also clears a `desk_changed` flag raised meanwhile (for example by a
+mismatch seen while the fetch ran) before its result applies:
+`payment.completed` never carries a desk reason.
+
+A settled row's re-measurement is scheduled by a callback when it has no
+schedule (`next_check_at` empty), whatever stamp an older worker left.
+Its horizon applies to every outcome: a fetch that keeps failing, or an
+object that is not this payment's (`rejected`), stops at the horizon as
+`desk_unreachable` with one fact. An open payment whose object is
+`rejected` or whose fetch keeps failing (with its desk matching) stops at
+its horizon with the error log, unflagged, as before this release.
 
 Known limits:
 
@@ -623,6 +656,11 @@ Known limits:
   the provider.
 - During a rolling deploy, workers still on 0.27.1 do not check the desk:
   they may call the provider with the scope's current credentials.
+- A re-submit sent through the matching desk whose answer is lost, followed
+  by another desk change until the bound, expires unflagged (the payer
+  never got a confirmation URL; the ordinary `provider_unconfirmed` case).
+- A callback redelivered after a settled row's horizon re-arms one more
+  re-measurement cycle.
 
 ### Provider interface additions (`providers/base.py`)
 

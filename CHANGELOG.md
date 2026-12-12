@@ -62,7 +62,11 @@ on the payment resource and on the reference-payment facts, and three
   scheduled re-measurement still mismatched at its horizon, and a refund
   whose polling stops while its desk differed (on the payment). Time does
   not clear it; the next measurement through the payment's desk does
-  (history row `desk_measured`), and its result applies as usual.
+  (history row `desk_measured`; for a flag a refund raised, the
+  measurement of that refund), and its result applies as usual. Each
+  episode raises its own fact. No usable merchant for a payment that
+  recorded its desk is the same condition as another desk; a resolver
+  that raises stays a transient error.
 - `GET/POST payments` answers carry `recipient_name` and `desk_ref`
   (read-only, frozen at creation); `payments/options` and `payments/quote`
   keep the live `recipient_name`. `payment.completed`, `payment.failed`,
