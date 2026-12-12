@@ -74,7 +74,8 @@ on the payment resource and on the reference-payment facts, and three
   `desk_measured`), and the result applies as usual. Each episode raises
   its own fact. No usable merchant for a payment that recorded its desk is
   the same condition as another desk; a resolver that raises is a transient
-  error everywhere (a poll run goes on, a callback is answered 503).
+  error in the poll (the run goes on) and in callbacks (503); on a caller's
+  path the exception propagates to the caller.
 - `GET/POST payments` answers carry `recipient_name` and `desk_ref`
   (read-only, frozen at creation); `payments/options` and `payments/quote`
   keep the live `recipient_name`. `payment.completed`, `payment.failed`,
@@ -96,6 +97,10 @@ on the payment resource and on the reference-payment facts, and three
   refund whose create answer was lost past its window keeps the payment
   flagged until the host clears the review; a pending refund stopped
   without desk evidence is not flagged (as in 0.27.1).
+- Adapter contract made explicit in MODULE.md: provider `create_payment` and
+  `refund_payment` must be idempotent on the supplied key for the re-submit
+  window, and must not build a different request body from mutable
+  `merchant.options` between submits of one intent.
 
 ### Changed — one review reason on the row, every reason in the history
 

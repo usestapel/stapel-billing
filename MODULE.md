@@ -458,7 +458,7 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
 | Key | Default | Contract |
 |---|---|---|
 | `REFERENCE_TYPES` | `{}` | MERGE `{type: {"quote_function": "<comm fn>" \| "quote_callable": "<dotted>", "allow_repeat_payments": bool, "single_item_only": bool}}`. `single_item_only` (since 0.26.1, default false): the type's consumers read only the single-reference fact shape, so the type is refused in a multi-item payment (400 `payment_items_single_only`, `data.reference_types`) instead of being paid and never settled. The quote receives `{reference_type, reference_key, payer_id}` and answers `{payable, amount_minor:int, currency, scope_key, description, facets:{k:v}, reason}`. Access is the host's: a reference the payer may not pay answers `payable: false, reason: "forbidden"`. A payable answer without an integer amount, a currency or a scope is "unmeasured" → 503, nothing created. |
-| `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options, desk_ref)`; `secret` is `repr=False`, never persisted, never logged. `desk_ref` (Unreleased): the host's opaque id of the cash desk, a string of at most 64 characters; it may not equal the secret, and neither may contain the other once the contained one is at least `SECRET_OVERLAP_MIN_LENGTH` (8) characters long (`merchants.InvalidMerchant`, a `ValueError`; `E109` for a `MERCHANTS` entry). A resolver answer that breaks these rules is treated as no merchant on every path, logged with the scope and the rule but not the value. `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`; a callback answers 503). For an existing payment that recorded its `desk_ref`, `None` is the desk condition instead (below): a payer's replay answers 200 with the intent as it stands (no provider call), `refund_payment` answers 409 `payments_unavailable` with `reason: desk_changed`. A resolver that raises is a transient error (the poll goes on, a callback answers 503). |
+| `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options, desk_ref)`; `secret` is `repr=False`, never persisted, never logged. `desk_ref` (Unreleased): the host's opaque id of the cash desk, a string of at most 64 characters; it may not equal the secret, and neither may contain the other once the contained one is at least `SECRET_OVERLAP_MIN_LENGTH` (8) characters long (`merchants.InvalidMerchant`, a `ValueError`; `E109` for a `MERCHANTS` entry). A resolver answer that breaks these rules is treated as no merchant on every path, logged with the scope and the rule but not the value. `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`; a callback answers 503). For an existing payment that recorded its `desk_ref`, `None` is the desk condition instead (below): a payer's replay answers 200 with the intent as it stands (no provider call), `refund_payment` answers 409 `payments_unavailable` with `reason: desk_changed`. A resolver that raises is a transient error in the poll (it goes on) and in callbacks (503); on a caller's path (create, replay, refresh, refund, `refresh_refund`) the exception propagates to the caller. |
 | `MERCHANTS` | `{}` | For the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options, desk_ref}}`; `secret_env` names an env var read per call. |
 | `REFERENCE_PROVIDERS` | `{}` | MERGE `{name: dotted PaymentProvider}` over the registered adapters and the built-ins (`providers/registry.py`). |
 | `PAYMENT_SCOPE_PROVIDER` | `stapel_billing.payments.StaffPaymentScopeProvider` | `has_capability(request, scope_key, capability) -> bool` (no_env). Default: staff only (fail-closed). A host answers from its membership/roles. |
@@ -600,9 +600,8 @@ it in the provider's cabinet for the desk named in `desk_ref`:
 
 Without evidence a stop raises no desk flag: an open payment whose object
 is `rejected` or whose fetch keeps failing while its desk always matched
-stops at its horizon with the error log (0.27.1 polled a `rejected` row
-for ever), and a pending refund stopped without evidence is not flagged
-(unchanged from 0.27.1).
+stops at its horizon with the error log, and a pending refund stopped
+without evidence is not flagged.
 
 One `payment.needs_review` (`review_reason: desk_unreachable`) per
 episode: a raise is new when no `desk_unreachable` history row follows the
@@ -656,10 +655,14 @@ No usable merchant (the resolver answers `None`, or a merchant that
 breaks a rule) is the same condition as another desk for a payment that
 recorded its `desk_ref`: evidence, marker, grace flag, horizons,
 `desk_unreachable`, the grace flag clearing when a usable merchant for the
-desk returns. A resolver that raises is a transient error everywhere: a
-poll run logs it, reschedules the row (a refund at its give-up is stopped
-without a stamp) and goes on with the rest of the batch; a callback is
-answered 503. Nothing is stamped from a raise.
+desk returns. A resolver that raises is a transient error in the poll and
+in callbacks: a poll run logs it, reschedules the row (a refund at its
+give-up is stopped without a stamp) and goes on with the rest of the
+batch; a callback is answered 503. Nothing is stamped from a raise. On a
+caller's path (`create_payment`, a payer's replay, `refresh_payment`,
+`refund_payment`, `refresh_refund`) the exception propagates to the
+caller and nothing changes. A resolver that raises at every poll through
+a row's horizon lets the row stop unflagged.
 
 A measurement through the desk also clears a `desk_changed` flag raised
 meanwhile (for example by a mismatch seen while the fetch ran) before its
@@ -699,6 +702,12 @@ Known limits:
 - A missing merchant that flaps slower than the grace costs one
   `desk_changed` and one `desk_matched` history row per episode (the fact
   stays limited to one per 24 h).
+- Not desk-related, and older than this release (tracked separately):
+  a payment paid after its give-up horizon with no callback stays as it
+  was last read; a refund the provider finalises after its polling stopped
+  (including after a `pending` answer) is not recorded; a rejected
+  re-submit of a lost create or refund marks the row failed (see the
+  idempotence requirement below).
 
 ### Provider interface additions (`providers/base.py`)
 
@@ -725,6 +734,15 @@ Raise `ProviderUnavailable` for anything that is not the provider's answer
 (transport, 5xx, 429, credentials, unreadable body) — the payment keeps its
 status; `ProviderRejected` for the provider's refusal of the request (the
 payment fails with `provider_rejected:<code>`).
+
+Billing re-submits an unanswered create (payment or refund) with the same
+key. `create_payment` and `refund_payment` must be idempotent on the
+supplied key for at least that re-submit window (23 h; for a payment,
+`PAYMENT_POLL_GIVE_UP_SECONDS` if shorter): a replay returns the object
+the key already made, never a refusal. The request an adapter builds must
+not depend on mutable `merchant.options` in a way that changes the body
+between submits of one intent; the desk comparison does not cover
+`options`.
 
 ### State machine
 

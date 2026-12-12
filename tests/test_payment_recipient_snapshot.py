@@ -1663,6 +1663,24 @@ def test_a_desk_flag_clears_itself_when_the_desk_matches(setup, events):
     assert _needs_review_reasons(events) == ["desk_changed"]
 
 
+def test_a_desk_flag_without_its_marker_clears_when_the_desk_matches(setup, events):
+    """The flag alone (the marker was overwritten meanwhile) is enough for a
+    match to clear it, before and without a measurement."""
+    _conf(setup, PAYMENT_DESK_CHANGE_GRACE_SECONDS=0)
+    payment, _ = _create(key="k-clear-flag-only")
+    _replace_desk(setup)
+    assert payments.refresh_payment(Payment.objects.get(pk=payment.pk)) == "desk_changed"
+    Payment.objects.filter(pk=payment.pk).update(last_error="fetch: connection reset")
+    _merchants(setup, desk_ref=DESK_1, recipient_name="Recipient B")
+    STATE.fail_next = ["transport"]                             # matched, not measured
+    with pytest.raises(payments.ProviderUnavailable):
+        payments.refresh_payment(Payment.objects.get(pk=payment.pk))
+    row = Payment.objects.get(pk=payment.pk)
+    assert (row.needs_review, row.review_reason) == (False, "")
+    assert row.desk_changed_at is not None
+    assert row.status_changes.filter(reason="desk_matched").count() == 1
+
+
 def test_a_higher_reason_keeps_the_payment_in_review_after_the_desk_matches(setup, events):
     _conf(setup, PAYMENT_DESK_CHANGE_GRACE_SECONDS=0, HELD_PAYMENT_POLICY="wait")
     payment, _ = _create(key="k-keep")
