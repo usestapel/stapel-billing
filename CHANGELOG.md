@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-12-12
+
 Needs a minor version: `create_payment`, `refund_payment`, `refresh_payment`,
 `refresh_refund`, `handle_callback` and a capture reached through
 `apply_snapshot` now refuse to run inside a caller's transaction, an
@@ -1063,6 +1065,8 @@ orchestrator counts a success.
 Floor moves to `stapel-core>=0.81.0`, the release that ships the two schemas.
 
 ## [Unreleased]
+
+## [0.28.0] — 2026-12-12
 
 ## [0.18.1] — 2026-09-17
 
