@@ -439,7 +439,10 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
   expiry takes the lease in the same conditional UPDATE, and no submit is
   claimed past the bound (the claim fails and the caller treats the intent
   as past it), so every lease ends by the bound plus one lease and an
-  intent whose submit is in flight is not expired. A provider object that turns up later still matches
+  intent whose submit is in flight is not expired while the provider
+  answers within one lease (`PAYMENT_POLL_FIRST_SECONDS`, 60 s by
+  default); beyond that the outcome is as in the late-object rules below
+  (`late_submit` / `late_success` review). A provider object that turns up later still matches
   by the payment id and goes to `needs_review`: `late_success` when paid,
   otherwise `late_submit` — the row stays `expired` and in the polling set
   until that object is final (a later success then moves it to
@@ -606,7 +609,10 @@ it in the provider's cabinet for the desk named in `desk_ref`:
   since — whatever the grace setting (a re-submit sent and left unanswered
   is the ordinary `provider_unconfirmed` uncertainty, not the desk's);
 - a final row's re-measurement (above) not measured by its horizon, or a
-  callback naming an expired intent during a mismatch;
+  callback naming an expired intent during a mismatch (only the callback
+  path takes a mismatch met at or after the intent's bound as evidence: a
+  poll or a refresh checks the bound before the desk, and the intent
+  expires unflagged unless it already carries evidence);
 - a refund that stops (`poll_stopped`: past the horizon — its last look is
   a desk comparison — or its create unanswered past the provider's
   idempotence window; also `refresh_refund` answering `unsubmitted`) —

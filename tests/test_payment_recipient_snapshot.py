@@ -2183,6 +2183,43 @@ def test_an_intent_scheduled_past_its_bound_expires_when_met(setup, events):
     assert [n for n, _ in _ref_events(events)] == ["payment.failed"]
 
 
+def test_a_refresh_expires_a_deskless_intent_past_its_bound_without_a_merchant(setup, events):
+    """The bound is checked before the merchant is looked up: an intent that
+    recorded no desk expires although nothing could resolve a merchant."""
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=3600)
+    _merchants(setup, desk_ref="")
+    row, _ = _lost_intent("k-deskless-bound")
+    assert Payment.objects.get(pk=row.pk).desk_ref == ""
+    _without_merchant(setup)
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=2),
+                                             next_check_at=_ago(seconds=1))
+    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "applied"
+    row.refresh_from_db()
+    assert (row.status, row.status_reason) == ("expired", "provider_unconfirmed")
+    assert (row.needs_review, row.review_reason) == (False, "")
+    assert [n for n, _ in _ref_events(events)] == ["payment.failed"]
+    assert len(STATE.ops("create")) == 1
+
+
+def test_a_refresh_expires_an_intent_past_its_bound_although_the_resolver_raises(
+        setup, events, monkeypatch):
+    """The bound is checked before the resolver is called: a resolver that
+    raises does not keep an intent past its bound from expiring."""
+    _conf(setup, PAYMENT_POLL_GIVE_UP_SECONDS=3600)
+    row, _ = _lost_intent("k-resolver-bound")
+    Payment.objects.filter(pk=row.pk).update(created_at=_ago(hours=2),
+                                             next_check_at=_ago(seconds=1))
+
+    def resolver_down(scope_key):
+        raise RuntimeError("resolver down")
+    monkeypatch.setattr(payments, "resolve_merchant", resolver_down)
+    assert payments.refresh_payment(Payment.objects.get(pk=row.pk)) == "applied"
+    row.refresh_from_db()
+    assert (row.status, row.status_reason) == ("expired", "provider_unconfirmed")
+    assert [n for n, _ in _ref_events(events)] == ["payment.failed"]
+    assert len(STATE.ops("create")) == 1
+
+
 def _shift(row, seconds):
     """*seconds* pass: the row's own timestamps move back."""
     p = Payment.objects.get(pk=row.pk)

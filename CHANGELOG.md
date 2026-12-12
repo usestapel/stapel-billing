@@ -68,7 +68,9 @@ on the payment resource and on the reference-payment facts, and three
   in the provider's cabinet for the snapshot's desk): an open or late
   payment at its give-up (also when the desk came back but no fetch through
   it answered), an intent that expires after a mismatch held back a
-  re-submit and none was sent since, a final row's scheduled re-measurement
+  re-submit and none was sent since (a mismatch met only at the bound
+  counts as evidence on the callback path alone; poll and refresh check the
+  bound before the desk), a final row's scheduled re-measurement
   at its horizon, and a refund that stops (give-up, or create unanswered
   past its window; flag on the payment). The flag is owed by every object
   carrying evidence (the payment, its pending refunds); time does not clear
