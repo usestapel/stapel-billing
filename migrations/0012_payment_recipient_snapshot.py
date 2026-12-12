@@ -1,5 +1,6 @@
 """Payment.recipient_name and Payment.desk_ref: who was paid, through which
-desk, frozen at creation.
+desk, frozen at creation; Payment.desk_changed_at: since when the scope's
+live merchant differs from that desk (nullable, no default needed).
 
 Expand-only: two columns with a constant database default '' (no table
 rewrite on PostgreSQL 11+), kept after the migration so the previous
@@ -28,5 +29,10 @@ class Migration(migrations.Migration):
             model_name='payment',
             name='desk_ref',
             field=models.CharField(blank=True, db_default='', default='', max_length=64),
+        ),
+        migrations.AddField(
+            model_name='payment',
+            name='desk_changed_at',
+            field=models.DateTimeField(blank=True, null=True),
         ),
     ]

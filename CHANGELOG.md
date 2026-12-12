@@ -28,17 +28,18 @@ and two `review_reason` values (`desk_changed`, `late_submit`).
   `merchants.InvalidMerchant` (a `ValueError`), and `E109` for a `MERCHANTS`
   entry; a resolver answer with a bad value is treated as no merchant
   (payments unavailable, callback 503), logged without the value.
-- The desk is checked before the provider is asked: a replay, the poll or
-  `?refresh=true` re-submits an unanswered payment only when the live
-  merchant matches it on provider, account, test flag and desk, and a
-  callback, the poll or `?refresh=true` re-fetches an answered payment only
-  when the desks match (if both name one). Otherwise no provider call is
-  made and the payment goes to `needs_review` / `desk_changed`, out of the
-  polling set, for a person. Refunds too, when both sides name a desk:
-  `refund_payment` is refused (409 `payments_unavailable`, reason
-  `desk_changed`) with no provider call, and a pending refund is neither
-  re-sent nor re-fetched; the refusal stands until a person clears the
-  payment's `needs_review`.
+- The desk is checked before every provider call on an existing payment
+  (re-submit, re-fetch, refund, refund re-fetch). Desks are compared when
+  both the payment and the live merchant name one; an unanswered payment is
+  also compared on provider, account and test flag. While they differ no
+  call is made with the other credentials: the payment stays in the polling
+  set with `last_error = "desk_changed"` (first seen in the new
+  `Payment.desk_changed_at`), provider callbacks are answered 503 so they
+  are retried, and `refund_payment` is refused (409 `payments_unavailable`,
+  reason `desk_changed`). When the desks match again, processing resumes by
+  itself. A mismatch that lasts longer than the new
+  `PAYMENT_DESK_CHANGE_GRACE_SECONDS` (default 3600) also raises
+  `needs_review` / `desk_changed` once, for information.
 - `GET/POST payments` answers carry `recipient_name` and `desk_ref`
   (read-only, frozen at creation); `payments/options` and `payments/quote`
   keep the live `recipient_name`. `payment.completed`, `payment.failed`,
@@ -48,7 +49,7 @@ and two `review_reason` values (`desk_changed`, `late_submit`).
 - Migration `0012_payment_recipient_snapshot`: two columns,
   `blank=True, default=""`, with database default `''` so the previous
   release keeps inserting during a rolling deploy; existing rows read blank =
-  not recorded; no backfill.
+  not recorded; no backfill. Plus `desk_changed_at`, nullable.
 - Known limits (documented in MODULE.md): a host that names no `desk_ref`
   and swaps credentials under the same account id cannot be told apart.
 
@@ -63,7 +64,7 @@ and two `review_reason` values (`desk_changed`, `late_submit`).
   `ATOMIC_REQUESTS`, and `create_payment`, `refund_payment`,
   `refresh_payment` and `handle_callback` raise
   `payments.ProviderCallInTransaction` when called inside an open
-  transaction; its message names the remedy (`transaction.non_atomic_requests`
+  transaction (`poll_payments` once, before any row); its message names the remedy (`transaction.non_atomic_requests`
   or `ProviderCallViewMixin` on the view, or a call after the commit). Creation is three phases: the intent row (`created`, no
   `provider_ref`) commits first, the provider is asked with no transaction
   open (idempotence key = payment id, unchanged), and the answer is applied
@@ -81,7 +82,8 @@ and two `review_reason` values (`desk_changed`, `late_submit`).
   the intent's lease in the same UPDATE, so a submit in flight is never
   expired under it. A provider object that turns up later goes to review:
   `late_success` when paid, otherwise `late_submit`, and the row is polled
-  until that object is final.
+  until that object is final or for `PAYMENT_POLL_GIVE_UP_SECONDS` after it
+  turned up, then stops with `last_error = "poll_stopped"`.
 - The happy path's HTTP answers and facts are byte-for-key what 0.27.1 sent
   (pinned by `tests/test_payment_create_phases.py`).
 

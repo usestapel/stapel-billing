@@ -1131,6 +1131,9 @@ class Payment(models.Model):
     last_checked_at = models.DateTimeField(null=True, blank=True)
     next_check_at = models.DateTimeField(null=True, blank=True, db_index=True)
     check_attempts = models.IntegerField(default=0)
+    #: When the scope's live merchant was first seen to differ from this
+    #: payment's desk; NULL = it matches. Cleared when it matches again.
+    desk_changed_at = models.DateTimeField(null=True, blank=True)
 
     objects = PaymentQuerySet.as_manager()
 

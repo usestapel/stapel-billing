@@ -606,6 +606,120 @@ def test_a_late_object_that_ends_unpaid_leaves_the_polling_set(setup, monkeypatc
     assert payments.poll_payments()["due"] == 0
 
 
+def _late_row(monkeypatch, settings, key):
+    conf = dict(settings.STAPEL_BILLING)
+    conf["PAYMENT_POLL_GIVE_UP_SECONDS"] = 3600
+    settings.STAPEL_BILLING = conf
+    _invoice_b()
+    _crash_in_phase_three(monkeypatch)
+    with pytest.raises(SystemExit):
+        _create(key=key)
+    monkeypatch.undo()
+    payment = Payment.objects.get()
+    (ref,) = STATE.objects
+    _age(payment, hours=2)
+    payments.poll_payments()
+    assert _callback(ref, payment_id=str(payment.id)) == (200, "review")
+    return payment, ref
+
+
+def _poll_due(payment, **shift):
+    Payment.objects.filter(pk=payment.pk).update(next_check_at=timezone.now() - timedelta(seconds=1))
+    if shift:
+        from stapel_billing.models import PaymentStatusChange
+
+        PaymentStatusChange.objects.filter(payment=payment, reason="late_submit").update(
+            created_at=timezone.now() - timedelta(**shift))
+    return payments.poll_payments()
+
+
+@pytest.mark.django_db
+def test_a_late_object_final_before_the_horizon_ends_the_polling(setup, monkeypatch, settings):
+    payment, ref = _late_row(monkeypatch, settings, "k-late-final")
+    assert _poll_due(payment, minutes=30)["checked"] == 1
+    STATE.set_status(ref, "cancelled")
+    _poll_due(payment, minutes=40)
+    payment.refresh_from_db()
+    assert (payment.status, payment.next_check_at, payment.last_error) == ("expired", None, "")
+    assert payment.review_reason == "late_submit"
+
+
+@pytest.mark.django_db
+def test_a_late_object_is_polled_no_longer_than_the_horizon(setup, monkeypatch, settings, caplog):
+    """Counted from when the object turned up, not from creation (the row
+    is already older than the horizon), and a failing fetch obeys it too."""
+    payment, ref = _late_row(monkeypatch, settings, "k-late-bound")
+    assert _poll_due(payment, minutes=59)["checked"] == 1
+    payment.refresh_from_db()
+    assert payment.next_check_at is not None
+    STATE.fail_next = ["transport"]
+    assert _poll_due(payment, minutes=61)["unavailable"] == 1
+    payment.refresh_from_db()
+    assert (payment.status, payment.next_check_at, payment.last_error) == (
+        "expired", None, payments.POLL_STOPPED)
+    assert (payment.needs_review, payment.review_reason) == (True, "late_submit")
+    assert payments.poll_payments()["due"] == 0
+
+
+@pytest.mark.django_db
+def test_a_late_object_still_open_at_the_horizon_stops_with_the_marker(setup, monkeypatch, settings):
+    payment, ref = _late_row(monkeypatch, settings, "k-late-open")
+    _poll_due(payment, minutes=61)
+    payment.refresh_from_db()
+    assert (payment.next_check_at, payment.last_error) == (None, payments.POLL_STOPPED)
+    assert len(STATE.ops("fetch")) == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_poll_refuses_once_inside_a_callers_transaction(setup):
+    _invoice_b()
+    payment, _ = _create(key="k-poll-tx")
+    STATE.set_status(payment.provider_ref, "succeeded")
+    Payment.objects.filter(pk=payment.pk).update(next_check_at=timezone.now() - timedelta(seconds=1))
+    from stapel_billing import tasks
+
+    with pytest.raises(payments.ProviderCallInTransaction):
+        with transaction.atomic():
+            tasks.poll_payments()
+    assert STATE.ops("fetch") == []
+    assert tasks.poll_payments()["changed"] == 1
+
+
+@pytest.mark.django_db
+def test_one_wrong_resolver_answer_leaves_every_payment_healthy(setup, events):
+    """A bad deploy answers another desk for one poll run, fixed before the
+    next: nothing is asked meanwhile, nothing is parked, no fact is sent."""
+    conf = dict(setup.STAPEL_BILLING)
+    table = dict(conf["MERCHANTS"])
+    table[host.SCOPE_B] = {**table[host.SCOPE_B], "desk_ref": "desk-1"}
+    conf["MERCHANTS"] = table
+    setup.STAPEL_BILLING = conf
+    for i in range(6):
+        _invoice_b(f"inv-{i}")
+        _create(payer=f"u-{i}", keys=(f"inv-{i}",), key=f"k-flap-{i}")
+    STATE.fail_next = ["transport"]
+    _invoice_b("inv-x")
+    with pytest.raises(payments.PaymentError):
+        _create(payer="u-x", keys=("inv-x",), key="k-flap-x")
+    Payment.objects.update(next_check_at=timezone.now() - timedelta(seconds=1))
+    calls = len(STATE.calls)
+
+    table[host.SCOPE_B] = {**table[host.SCOPE_B], "desk_ref": "desk-typo"}
+    setup.STAPEL_BILLING = {**conf, "MERCHANTS": dict(table)}
+    assert payments.poll_payments()["desk_changed"] == 7
+    assert len(STATE.calls) == calls
+
+    table[host.SCOPE_B] = {**table[host.SCOPE_B], "desk_ref": "desk-1"}
+    setup.STAPEL_BILLING = {**conf, "MERCHANTS": dict(table)}
+    Payment.objects.update(next_check_at=timezone.now() - timedelta(seconds=1))
+    report = payments.poll_payments()
+    assert report["due"] == 7 and report["desk_changed"] == 0
+    assert Payment.objects.filter(needs_review=True).count() == 0
+    assert Payment.objects.filter(desk_changed_at__isnull=False).count() == 0
+    assert Payment.objects.filter(status="pending", next_check_at__isnull=False).count() == 7
+    assert _ref_events(events) == []
+
+
 @pytest.mark.django_db
 def test_an_expiry_from_a_stale_read_spares_a_row_the_provider_answered(setup, monkeypatch):
     _invoice_b()

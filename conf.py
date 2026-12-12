@@ -187,6 +187,10 @@ DEFAULTS = {
     "PAYMENT_POLL_FIRST_SECONDS": 60,
     "PAYMENT_POLL_MAX_INTERVAL_SECONDS": 1800,
     "PAYMENT_POLL_GIVE_UP_SECONDS": 3 * 24 * 3600,
+    # A payment whose desk differs from the scope's live merchant is not sent
+    # to the provider; past this many seconds of mismatch it is also flagged
+    # needs_review / desk_changed (information; it resumes on a match).
+    "PAYMENT_DESK_CHANGE_GRACE_SECONDS": 3600,
     # One poll run stops after this many payments or seconds (whichever first).
     "PAYMENT_POLL_BATCH": 100,
     "PAYMENT_POLL_BUDGET_SECONDS": 50,
