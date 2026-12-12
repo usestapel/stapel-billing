@@ -520,61 +520,94 @@ and `test`, which decide where a re-submit lands. While they differ:
   `desk_changed`, the poll report counts `desk_changed`. A check asks no
   provider (a handful of queries on the row). Each poll run logs one
   WARNING line with how many polled payments and pending refunds are
-  waiting. Rows already waiting are taken after every other due row, and
-  desk checks do not use `PAYMENT_POLL_BATCH` (up to ten times it are
-  examined per run), so a retired desk's payments do not starve the rest.
+  waiting. On an intent the mismatch is recorded only when it holds back a
+  due re-submit (or meets a callback); a flap while no re-submit was due
+  leaves no trace.
 - A payment in a final state (succeeded, failed, cancelled, expired without
-  a late object) is not touched: a callback for it is answered `503`
-  (asked again later; the answer needs a provider call), a refresh answers
-  `desk_changed`; no stamp, flag or fact.
+  a late object) is not touched by a refresh (`desk_changed`, nothing
+  written). A provider callback for it is journaled and answered `503`, and
+  schedules one re-measurement (`next_check_at` from the first interval,
+  `last_error = "desk_changed"`, `desk_changed_at` = that moment; no flag,
+  no fact): once the desk matches, one fetch through it applies whatever
+  the provider says (a reversal after success is `status_after_success`; a
+  duplicate ends untouched) and the row leaves the poll set. Still
+  mismatched `PAYMENT_POLL_GIVE_UP_SECONDS` after that callback, it leaves
+  the poll set as `desk_unreachable`. A callback that names an expired
+  intent (no `provider_ref`, so nothing to fetch later) is
+  `desk_unreachable` at once.
 - A callback for an open payment or a pending refund is journaled and
-  answered `503`; one for a finished refund is answered `200 duplicate`.
+  answered `503`; one for a finished refund is answered `200 duplicate`
+  (a finished refund takes no new answer: a fetch would change nothing).
 - `refund_payment` is refused with 409 `payments_unavailable`,
   `reason: desk_changed`, and records nothing; a pending refund keeps
   `last_error = "desk_changed"`, its normal backoff and horizon.
-- A mismatch episode older than `PAYMENT_DESK_CHANGE_GRACE_SECONDS`
-  (default 3600) also sets `needs_review` / `desk_changed` (one
-  `PaymentStatusChange` per episode) and emits `payment.needs_review`; at
-  most one such fact per payment per 24 h (`payments.DESK_NOTIFY_INTERVAL`).
-  An episode inside those 24 h is flagged but never notified (the limit
-  suppresses, it does not defer). This flag is information: it does not
-  stop polling and clears itself on a match.
+- A mismatch episode of an open or late row older than
+  `PAYMENT_DESK_CHANGE_GRACE_SECONDS` (default 3600) also sets
+  `needs_review` / `desk_changed` (one `PaymentStatusChange` per episode)
+  and emits `payment.needs_review`; at most one such fact per payment per
+  24 h (`payments.DESK_NOTIFY_INTERVAL`). An episode inside those 24 h is
+  flagged but never notified (the limit suppresses, it does not defer).
+  This flag is information: it does not stop polling and clears itself on
+  a match.
 
-**A mismatch that reaches a horizon ends in `desk_unreachable`**, a review
-that is not cleared by billing — the provider may hold money for this
-payment; check it in the provider's cabinet for the desk named in
-`desk_ref`:
+**The poll is fair in both directions.** Every run handles two
+populations independently. First, rows waiting for their desk, oldest
+`next_check_at` first, up to `DESK_SCAN_FACTOR` (10) times
+`PAYMENT_POLL_BATCH`: compared again, no provider call, not counted in the
+batch; a row whose desk matches is released into the due set. Then up to
+`PAYMENT_POLL_BATCH` rows that ask the provider, released rows last (asked
+in this run when the batch has room, otherwise in the next). Waiting rows
+cannot starve other payments, and a stream of other payments cannot keep
+waiting rows from their horizon. Worst case at the defaults (batch 100,
+`PAYMENT_POLL_MAX_INTERVAL_SECONDS` 1800): 1000 waiting rows are compared
+per run, so N waiting rows are each compared at least every
+max(1800 s, ⌈N / 1000⌉ poll runs) — 10 000 rows with a 60 s beat: every
+10 minutes, well under the ceiling. A row reaches `desk_unreachable` at
+its first comparison past the horizon.
+
+**A mismatch that reaches a horizon ends in `desk_unreachable`** — the
+provider may hold money for this payment; check it in the provider's
+cabinet for the desk named in `desk_ref`:
 
 - an open payment (it has a `provider_ref`) or a late row still mismatched
   when its polling stops at `PAYMENT_POLL_GIVE_UP_SECONDS`;
-- an intent that expires (`provider_unconfirmed`) with no submit answered
-  since the mismatch began — whatever the grace setting; an intent keeps
-  `desk_changed_at` after a match until a submit is answered;
+- an intent that expires (`provider_unconfirmed`) after a mismatch held
+  back a due re-submit and no re-submit was sent through the matching desk
+  since — whatever the grace setting (a re-submit sent and left unanswered
+  is the ordinary `provider_unconfirmed` uncertainty, not the desk's);
+- a final row's re-measurement (above) still mismatched at its horizon, or
+  a callback naming an expired intent during a mismatch;
 - a refund whose polling stops (`poll_stopped`: past the horizon, or its
   create unanswered past the provider's idempotence window) while its desk
   differed — flagged on the payment.
 
 Each raises one `payment.needs_review` (`review_reason: desk_unreachable`).
+Time and configuration changes do not clear it; a measurement through the
+payment's desk does: `apply_snapshot` records `desk_measured`, the slot
+falls back to a `late_success` / `late_submit` the row recorded before (or
+the review ends), and the measured result then applies by the usual rules
+— a clean success emits a plain `payment.completed`, a contradiction or a
+late success raises its own reason.
 
 When the live merchant matches the payment again inside its horizon,
 processing resumes by itself: at once for a payer's replay or
 `?refresh=true` (the mismatch's schedule is not a lease), otherwise at the
-next normal check (at most `PAYMENT_POLL_MAX_INTERVAL_SECONDS` later).
-`desk_changed_at` is cleared (on an intent: once a submit is answered), a
-`desk_changed` flag that no higher reason replaced is cleared
-(`needs_review = false`, history row `desk_matched`), and a success then
-emits a plain `payment.completed`. A replay of a payment the provider
-answered returns it as before, whatever the live desk.
+next poll run. `desk_changed_at` is cleared (on an intent: once a
+re-submit is sent; on a final row: once measured), a `desk_changed` flag
+that no higher reason replaced is cleared (`needs_review = false`, history
+row `desk_matched`), and a success then emits a plain `payment.completed`.
+A replay of a payment the provider answered returns it as before, whatever
+the live desk.
 
 After `desk_unreachable`, the human path: restore the desk (or a resolver
 answer with its credentials), then `refresh_payment(payment)` /
 `GET payments/{id}?refresh=true` measures a payment that has a
-`provider_ref` again, past its horizon too (a later success emits
-`payment.completed`, the flag stays). An expired intent has no
-`provider_ref`: nothing billing holds names the provider object, and a
-refresh answers `duplicate`. Only the provider's own record identifies it —
-by our payment id, which was its idempotence key and is in its metadata; a
-provider callback that names that id still records it (`late_success`).
+`provider_ref` again, past its horizon too, and the result applies as
+above. An expired intent has no `provider_ref`: nothing billing holds names
+the provider object, and a refresh answers `duplicate`. Only the
+provider's own record identifies it — by our payment id, which was its
+idempotence key and is in its metadata; a provider callback that names
+that id still records it (`late_success`).
 
 Known limits:
 
@@ -633,9 +666,10 @@ once per distinct reason; the fact carries the reason that raised it.
 (money contradictions), then `desk_unreachable`, `late_success`,
 `late_submit`, `desk_changed`. A new reason replaces the row's only when it
 ranks higher; a reason billing does not know (a host's) is never replaced.
-The history (`PaymentStatusChange`) keeps every reason. Only `desk_changed`
-clears itself (when the desk matches and nothing higher holds the slot);
-the others stay until a person acts.
+The history (`PaymentStatusChange`) keeps every reason. `desk_changed`
+clears itself when the desk matches and nothing higher holds the slot;
+`desk_unreachable` when the payment is next measured through its desk; the
+others stay until a person acts.
 
 | Reported | On | Result |
 |---|---|---|
@@ -644,7 +678,7 @@ the others stay until a person acts.
 | succeeded | failed / cancelled / expired | `succeeded` (the money is real) + `late_success` |
 | anything but succeeded, first answer | expired as `provider_unconfirmed` | stays `expired` + `late_submit`; polled until the object is final or the give-up horizon |
 | (no call made) | open or late row, the live desk differs for longer than the grace period | unchanged + `desk_changed` (information; resumes and clears on a match) |
-| (no call made) | open or late row still mismatched when polling stops; intent expiring with no answered submit since a mismatch; refund polling stopped under a mismatch | + `desk_unreachable` (sticky) |
+| (no call made) | open or late row still mismatched when polling stops; intent expiring after a mismatch held back a re-submit, none sent since; a final row's callback-scheduled re-measurement still mismatched at its horizon; refund polling stopped under a mismatch | + `desk_unreachable` (until measured through the desk) |
 | failed / cancelled / expired | succeeded | stays `succeeded` + `status_after_success` |
 | held for capture at another amount | open | stays `pending`, not captured, `held_amount_mismatch` |
 

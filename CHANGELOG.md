@@ -39,23 +39,30 @@ on the payment resource and on the reference-payment facts, and three
   set with `last_error = "desk_changed"` (first seen in the new
   `Payment.desk_changed_at`), provider callbacks are answered 503 so they
   are retried, and `refund_payment` is refused (409 `payments_unavailable`,
-  reason `desk_changed`). The row keeps its normal backoff and horizons;
-  rows waiting on a desk are polled after every other due row and their
-  checks do not use `PAYMENT_POLL_BATCH`; each poll run logs one line with
-  how many rows wait. When the desks match again inside the horizon,
+  reason `desk_changed`). The row keeps its normal backoff and horizons.
+  Every poll run compares up to ten times `PAYMENT_POLL_BATCH` rows waiting
+  on a desk (no provider call, not counted in the batch) besides the
+  batch of rows that ask the provider, so neither population starves the
+  other; each poll run logs one line with how many rows wait. When the desks match again inside the horizon,
   processing resumes by itself (at once for a payer's replay or
   `?refresh=true`). A mismatch episode that lasts longer than the new
   `PAYMENT_DESK_CHANGE_GRACE_SECONDS` (default 3600) also raises
   `needs_review` / `desk_changed`, for information, with at most one
   `payment.needs_review` per payment per 24 h; the flag clears itself on the
   match (history row `desk_matched`) unless a higher reason took the slot.
-  Rows in a final state are never touched by a mismatch.
+  A row in a final state is not touched by a refresh; a provider callback
+  for it during a mismatch is answered 503 and schedules one
+  re-measurement once the desk matches (no flag, no fact), so a reversal
+  reported meanwhile is still recorded.
 - A mismatch that reaches a horizon raises `needs_review` /
-  `desk_unreachable` (sticky; the provider may hold money: check it in the
+  `desk_unreachable` (the provider may hold money: check it in the
   provider's cabinet for the snapshot's desk): an open or late payment still
-  mismatched when its polling stops, an intent that expires with no submit
-  answered since a mismatch began, and a refund whose polling stops while
-  its desk differed (on the payment).
+  mismatched when its polling stops, an intent that expires after a
+  mismatch held back a re-submit and none was sent since, a final row's
+  scheduled re-measurement still mismatched at its horizon, and a refund
+  whose polling stops while its desk differed (on the payment). Time does
+  not clear it; the next measurement through the payment's desk does
+  (history row `desk_measured`), and its result applies as usual.
 - `GET/POST payments` answers carry `recipient_name` and `desk_ref`
   (read-only, frozen at creation); `payments/options` and `payments/quote`
   keep the live `recipient_name`. `payment.completed`, `payment.failed`,
