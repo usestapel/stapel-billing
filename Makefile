@@ -111,7 +111,9 @@ PYTHON ?= python3
 # agent meets the first time it calls them inside `atomic()`), the frozen
 # `recipient_name` / `desk_ref` snapshot and the review reasons. Without it
 # the file says nothing about the payment path a host is most likely to call.
-LLMS_BUDGET ?= 8850
+# Raised again in 0.29.0, by the five route axes (one line each, summaries
+# cut to a sentence first) and GET capabilities: measured 9037.
+LLMS_BUDGET ?= 9050
 
 contract:
 	$(PYTHON) -m stapel_billing._codegen --out docs

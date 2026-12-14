@@ -505,6 +505,26 @@ def _products_empty(call):
         return call(anonymous())
 
 
+# ── capabilities ─────────────────────────────────────────────────────────────
+
+
+@recipe("GET", "/capabilities")
+def _capabilities(call):
+    """Every surface on — read before anybody signs in."""
+    return call(anonymous())
+
+
+@empty_state("GET", "/capabilities")
+def _capabilities_empty(call):
+    """Every route axis off: every key still present, false."""
+    with billing_conf(
+        BILLING_CREDITS=False, BILLING_CREDIT_PURCHASES=False,
+        BILLING_STRIPE_WEBHOOK=False, BILLING_INTERNAL_API=False,
+        BILLING_REFERENCE_PAYMENTS=False,
+    ):
+        return call(anonymous())
+
+
 # ── checkout and the portal ──────────────────────────────────────────────────
 
 

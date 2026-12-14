@@ -49,6 +49,26 @@
     "PAYMENT_PROVIDER": {
       "business_label": "Payment processor",
       "summary": "Which payment backend handles checkout, subscriptions and webhooks. Stripe out of the box; any other processor plugs in as a host-project provider class."
+    },
+    "BILLING_CREDITS": {
+      "business_label": "Credit wallet",
+      "summary": "Balance and history. On by default."
+    },
+    "BILLING_CREDIT_PURCHASES": {
+      "business_label": "Buy credits and plans",
+      "summary": "Checkout and the staff simulated purchase. On by default; needs the wallet."
+    },
+    "BILLING_STRIPE_WEBHOOK": {
+      "business_label": "Stripe notifications",
+      "summary": "The Stripe webhook. On by default."
+    },
+    "BILLING_INTERNAL_API": {
+      "business_label": "Charging from other services",
+      "summary": "Service-to-service debit. On by default."
+    },
+    "BILLING_REFERENCE_PAYMENTS": {
+      "business_label": "Pay the host's own invoices",
+      "summary": "Reference payments, refunds, callbacks, the mock driver and the poll's beat entry. Off by default; merchants or reference types configured while off fail the boot (E110)."
     }
   },
   "surface_roots": [

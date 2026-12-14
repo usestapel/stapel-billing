@@ -37,7 +37,10 @@ dependencies = [
     # so STRICT_CHECKOUT_RECONCILIATION= keeps the reconciliation on (core
     # 0.93.0-0.95.x read it as False), and an unrecognised word keeps the
     # declared default with stapel_core.conf.E004 at manage.py check.
-    "stapel-core>=0.100.0,<1.0",
+    #
+    # 0.101.0: stapel_core.django.surface (gated_urls, flags_on, the surface
+    # boot checks) — every URL block of urls_v1.py is mounted through it.
+    "stapel-core>=0.101.0,<1.0",
 ]
 
 [project.urls]
@@ -54,6 +57,9 @@ stripe = ["stripe>=8.0,<12"]
 # celery crontab entries — the extra is for hosts that want that factory.
 celery = ["celery>=5.3"]
 all = ["stapel-billing[stripe,celery]"]
+# What CI installs to test and lint; stapel-tools 0.91.0 carries the
+# tightened MIG004 the migration gate runs.
+dev = ["pytest", "pytest-django", "pytest-cov", "ruff", "stapel-tools>=0.91.0,<1"]
 
 [tool.setuptools]
 package-dir = {"stapel_billing" = "."}

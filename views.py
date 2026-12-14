@@ -94,6 +94,7 @@ from .models import (
 from .conf import credit_purchases_disabled
 from .providers.base import NoProviderCustomerError, ProviderNotConfiguredError
 from .serializers import (
+    BillingCapabilitiesSerializer,
     SimulatedCheckoutRequestSerializer,
     SimulatedCheckoutResponseSerializer,
     CatalogResponseSerializer,
@@ -784,3 +785,31 @@ class InternalDebitView(SerializerSeamMixin, APIView):
                 )
             )
         )
+
+
+@extend_schema(tags=["Capabilities"])
+class BillingCapabilitiesView(SerializerSeamMixin, APIView):
+    """Which billing surfaces this deployment serves. Public, always on."""
+
+    stapel_anonymous_access = ANONYMOUS_ALLOWED
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    response_serializer_class = BillingCapabilitiesSerializer
+
+    @extend_schema(
+        summary="Which billing screens exist here",
+        description=(
+            "One boolean per route block: the wallet, credit purchases, the "
+            "Stripe webhook, the internal API, reference payments — and "
+            "whether the mock payment driver answers. Every key is always "
+            "present; false means the block's routes are not mounted on this "
+            "deployment (404, absent from the schema). Read it before "
+            "rendering a wallet, a top-up or a payment screen."
+        ),
+        responses={200: BillingCapabilitiesSerializer},
+    )
+    def get(self, request):  # noqa: R007
+        from .capabilities import surface_capabilities
+
+        response_cls = self.get_response_serializer_class()
+        return StapelResponse(response_cls(surface_capabilities()))

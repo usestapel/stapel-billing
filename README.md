@@ -26,8 +26,8 @@ pip install stapel-billing
 |---|---|
 | Version | `0.28.0` |
 | Python | `>=3.11` (3.11, 3.12, 3.13, 3.14) |
-| HTTP operations | 20 |
-| Config axes | 1 |
+| HTTP operations | 21 |
+| Config axes | 6 |
 | Usage surface | 72 |
 | Extension points | 6 |
 | Error codes | 79 |

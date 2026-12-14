@@ -847,10 +847,16 @@ subscribers skip facts that carry `payment_id`.
 
 `E107`/`W107` a `MERCHANTS` entry on the mock outside / inside the prototype
 stage; `E109` a merchant naming an unregistered provider or a reference type
-without a quote; `W108` reference types declared and a beat host without
-`poll_payments`. `tasks.poll_payments` runs every minute from
-`get_billing_beat_schedule()`; each payment carries its own `next_check_at`
-(backoff), one run is bounded and logs `handling N, budget S` and its report.
+without a quote; `E110` reference settings configured while
+`BILLING_REFERENCE_PAYMENTS` is off; `E112` / `W109` the axis and the beat
+schedule disagree about `poll_payments`; `W110` (database check) open payments
+or pending refunds while the axis is off. `tasks.poll_payments` runs every
+minute from `get_billing_beat_schedule()` while the axis is on; each payment
+carries its own `next_check_at` (backoff), one run is bounded and logs
+`handling N, budget S` and its report.
+
+The whole surface above is mounted only while `BILLING_REFERENCE_PAYMENTS` is
+on (off by default since 0.29.0) — see "Route axes" below.
 
 ### A host that sells no credits (since 0.26.1)
 
@@ -937,6 +943,60 @@ touches, and why it is not done in 0.26.0:
   throughout: they need a provider-neutral event layer first.
 - Boot checks `E101`–`E106`/`W101`–`W104` (key, webhook secret, provider
   configured, handler registry).
+
+## Route axes (since 0.29.0)
+
+Each block of the URLconf is mounted through
+`stapel_core.django.surface.gated_urls` by a factory in `urls_v1.py`
+(re-exported from `stapel_billing.urls`). A block whose axis is off does not
+exist: 404, absent from the OpenAPI schema, reported `false` by
+`GET v1/capabilities`. The axes are booleans in `STAPEL_BILLING` (or flat
+settings), never read from the environment.
+
+| Block (factory) | Routes | Axis | Default |
+|---|---|---|---|
+| `wallet` (`get_wallet_urls`) | `wallet`, `wallet/transactions` | `BILLING_CREDITS` | on |
+| `checkout` (`get_checkout_urls`) | `checkout`, `checkout/simulate` | `BILLING_CREDIT_PURCHASES` (needs `BILLING_CREDITS`, `E111`) | on |
+| `stripe_webhook` (`get_stripe_webhook_urls`) | `webhooks/stripe` | `BILLING_STRIPE_WEBHOOK` | on |
+| `internal_api` (`get_internal_urls`) | `internal/debit` | `BILLING_INTERNAL_API` | on |
+| `reference_payments` (`get_reference_payments_urls`) | every `payments/...` route, incl. callbacks and the mock driver | `BILLING_REFERENCE_PAYMENTS` | **off** |
+| `catalog` (`get_catalog_urls`) | `products` | always on: the public price list | — |
+| `subscriptions` (`get_subscription_urls`) | `portal`, `subscription`, `subscription/cancel` | always on: a subscriber keeps a way to see and end what they pay for | — |
+| `error_keys` (`get_error_keys_urls`) | `error-keys/` | always on: the translation collector's registry | — |
+| `capabilities` (`get_capabilities_urls`) | `capabilities` | always on, public | — |
+
+A host assembling its own URLconf calls the factories under its own `v1/`
+prefix; `enabled=True/False` overrides the axis (a block forced on against its
+axis is `stapel_core.surface.W001` at boot). The comm Functions
+(`billing.debit`, `billing.credit`, `billing.check_entitlement`) and the admin
+registrations are not routes and are not gated.
+
+`GET v1/capabilities` (public, unauthenticated) answers from the same flag
+tuples the URLconf is gated by:
+
+```json
+{"credits": {"wallet": true, "purchases": true}, "webhooks": {"stripe": true},
+ "internal_api": true, "reference_payments": false, "mock_driver": false}
+```
+
+`mock_driver` is true while reference payments are on and the deployment is in
+the prototype posture stage (the mock routes answer there only).
+
+`BILLING_REFERENCE_PAYMENTS` also decides the `billing-poll-payments` entry of
+`get_billing_beat_schedule()`. In a settings module pass the same value:
+`get_billing_beat_schedule(reference_payments=REFERENCE_PAYMENTS)`.
+
+Boot checks: `E110` (`MERCHANTS` / `MERCHANT_RESOLVER` / `REFERENCE_TYPES` /
+`REFERENCE_PROVIDERS` configured, axis off — the fix is
+`STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"] = True`), `E111` (purchases
+without the wallet), `E112` (axis on, a beat schedule without `poll_payments`),
+`W109` (the reverse), `W110` (database: open payments or pending refunds with
+the axis off).
+
+The suite and `make contract` run with every axis on
+(`_codegen_settings.FULL_SURFACE`; `conftest.py` overlays
+`SUITE_OPEN_DEFAULTS` so partial `STAPEL_BILLING` overrides keep reference
+payments on); `tests/test_route_axes.py` reads the shipped defaults.
 
 ## Extension points (fork-free)
 

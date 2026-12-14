@@ -148,6 +148,12 @@ def settings_kwargs(
         # Checkout/portal redirect fallbacks derive from this when the
         # request and STAPEL_BILLING don't provide URLs.
         FRONTEND_URL="https://front.example",
+        # The contract and the suite describe the WHOLE surface: every route
+        # axis on. The published schema is what the frontend pairs are
+        # generated from, and it has to name every operation any deployment
+        # may turn on. Tests of the shipped defaults build their own URLconf
+        # (tests/test_route_axes.py).
+        STAPEL_BILLING=dict(FULL_SURFACE),
         # Skip migrations — create tables directly from models. Fast, and
         # the default everywhere EXCEPT the Postgres job, which asks for
         # the opposite: `migrate --run-syncdb` creates unmigrated apps
@@ -165,6 +171,23 @@ def settings_kwargs(
     if rest_framework is not None:
         kwargs["REST_FRAMEWORK"] = rest_framework
     return kwargs
+
+
+#: Every route axis on. The contract emitter and the suite run against this.
+FULL_SURFACE = {
+    "BILLING_CREDITS": True,
+    "BILLING_CREDIT_PURCHASES": True,
+    "BILLING_STRIPE_WEBHOOK": True,
+    "BILLING_INTERNAL_API": True,
+    "BILLING_REFERENCE_PAYMENTS": True,
+}
+
+#: The axes whose PRODUCT default is off but which the suite's tests
+#: (written before the axes existed) read as on. Overlaid on the test
+#: process's settings object only (conftest.py), so a test that sets a
+#: partial STAPEL_BILLING keeps reference payments on; the shipped defaults
+#: are ``stapel_billing.conf.DEFAULTS``.
+SUITE_OPEN_DEFAULTS = {"BILLING_REFERENCE_PAYMENTS": True}
 
 
 # The multi-module common path prefix drf-spectacular auto-detects in the monolith

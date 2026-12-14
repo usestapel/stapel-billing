@@ -28,6 +28,8 @@ EXPIRE_HOLDS_TASK_NAME = "stapel_billing.tasks.expire_holds"
 RECONCILE_TASK_NAME = "stapel_billing.tasks.reconcile_wallets"
 GRANT_PLAN_BUNDLES_TASK_NAME = "stapel_billing.tasks.grant_plan_bundles"
 POLL_PAYMENTS_TASK_NAME = "stapel_billing.tasks.poll_payments"
+#: The beat entry name ``get_billing_beat_schedule()`` gives the poll.
+POLL_PAYMENTS_BEAT_ENTRY = "billing-poll-payments"
 
 
 def expire_credit_lots() -> int:
@@ -173,13 +175,47 @@ def grant_plan_bundles(period_key: str | None = None) -> int:
     return granted
 
 
-def get_billing_beat_schedule() -> dict:
+def _reference_payments_scheduled(reference_payments: bool | None) -> bool:
+    """Whether the schedule carries ``billing-poll-payments``.
+
+    An explicit argument wins. Otherwise the ``BILLING_REFERENCE_PAYMENTS``
+    axis is read when Django settings are ready; inside a settings module
+    they are not, so the axis default (off) applies and the host passes the
+    value it puts into ``STAPEL_BILLING``.
+    """
+    if reference_payments is not None:
+        return bool(reference_payments)
+    from django.conf import settings
+
+    if not settings.configured:
+        from .conf import DEFAULTS
+
+        return bool(DEFAULTS["BILLING_REFERENCE_PAYMENTS"])
+    from .conf import reference_payments_on
+
+    return reference_payments_on()
+
+
+def get_billing_beat_schedule(*, reference_payments: bool | None = None) -> dict:
     """Add to ``CELERY_BEAT_SCHEDULE`` in your Django settings.
 
     Hourly expiry rather than daily: the credits die at a moment the
     customer was told (their period end), and a daily sweep would let them
     stay spendable for up to a day past it. The reconciliation is daily —
     it is an audit, not a mechanism.
+
+    ``billing-poll-payments`` is included only while reference payments are
+    on. Called from a settings module, pass the same bool you give
+    ``STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"]``::
+
+        REFERENCE_PAYMENTS = env.bool("REFERENCE_PAYMENTS", False)
+        STAPEL_BILLING = {"BILLING_REFERENCE_PAYMENTS": REFERENCE_PAYMENTS}
+        CELERY_BEAT_SCHEDULE = {
+            **get_billing_beat_schedule(reference_payments=REFERENCE_PAYMENTS),
+        }
+
+    A mismatch is a boot finding: E112 (axis on, no entry) or W109 (entry,
+    axis off).
     """
     try:
         from celery.schedules import crontab
@@ -193,7 +229,7 @@ def get_billing_beat_schedule() -> dict:
             "cron."
         ) from exc
 
-    return {
+    schedule = {
         "billing-expire-credit-lots": {
             "task": EXPIRE_LOTS_TASK_NAME,
             "schedule": crontab(minute=5),          # every hour at :05
@@ -214,13 +250,15 @@ def get_billing_beat_schedule() -> dict:
             "task": GRANT_PLAN_BUNDLES_TASK_NAME,
             "schedule": crontab(hour=5, minute=10),  # daily at 05:10 UTC
         },
+    }
+    if _reference_payments_scheduled(reference_payments):
         # Every minute: only payments whose own backoff says "due" are read,
         # so an idle deployment costs one indexed query per minute.
-        "billing-poll-payments": {
+        schedule[POLL_PAYMENTS_BEAT_ENTRY] = {
             "task": POLL_PAYMENTS_TASK_NAME,
             "schedule": crontab(),
-        },
-    }
+        }
+    return schedule
 
 
 def poll_payments() -> dict:
@@ -255,6 +293,7 @@ __all__ = [
     "EXPIRE_HOLDS_TASK_NAME",
     "EXPIRE_LOTS_TASK_NAME",
     "GRANT_PLAN_BUNDLES_TASK_NAME",
+    "POLL_PAYMENTS_BEAT_ENTRY",
     "POLL_PAYMENTS_TASK_NAME",
     "RECONCILE_TASK_NAME",
     "expire_credit_lots",

@@ -19,7 +19,10 @@ Two rules the boolean keys add to that order: an environment value is text, not
 truth (`bool("false")` is `True`), so the default-off `ALLOW_*` switches are on
 only for `1` / `true` / `yes` / `on`, and the default-on
 `STRICT_CHECKOUT_RECONCILIATION` gate is off only for `0` / `false` / `no` /
-`off`. Anything else leaves the safe value in place.
+`off`. Anything else leaves the safe value in place. The `BILLING_*` route axes
+(source `settings`) are never read from the environment at all: a host that
+wants an environment switch reads its own variable and passes a real bool into
+`STAPEL_BILLING`.
 
 ## stapel-billing
 
@@ -64,6 +67,11 @@ only for `1` / `true` / `yes` / `on`, and the default-on
 | PAYMENT_POLL_BUDGET_SECONDS | env | seconds one poll run may take before it stops (`truncated`). | no | 50 |
 | PAYMENT_REFRESH_MIN_SECONDS | env | how often a payer's `?refresh=true` may ask the provider. | no | 10 |
 | HELD_PAYMENT_POLICY | env | a payment the provider holds for capture: `capture` (take it when the amount matches) or `wait` (let the provider release it at its deadline). | no | capture |
+| BILLING_CREDITS | settings | route axis: `wallet`, `wallet/transactions`. Off: 404, absent from the schema, `GET capabilities` reports `credits.wallet: false`. Never read from the environment. | no | true |
+| BILLING_CREDIT_PURCHASES | settings | route axis: `checkout` (packages and plans) and `checkout/simulate`. Needs `BILLING_CREDITS` (`E111`). The portal, `subscription` and `subscription/cancel` stay mounted. Never read from the environment. | no | true |
+| BILLING_STRIPE_WEBHOOK | settings | route axis: `webhooks/stripe`. Never read from the environment. | no | true |
+| BILLING_INTERNAL_API | settings | route axis: `internal/debit`. The `billing.debit` / `billing.credit` comm Functions are not routes and stay. Never read from the environment. | no | true |
+| BILLING_REFERENCE_PAYMENTS | settings | route axis: every `payments/...` route (create, lists, options, quote, detail and refresh, refund, provider callbacks, the mock driver) and the `billing-poll-payments` entry of `get_billing_beat_schedule()`. Off while `MERCHANTS`, `MERCHANT_RESOLVER`, `REFERENCE_TYPES` or `REFERENCE_PROVIDERS` is configured fails the boot (`E110`). Off by default since 0.29.0. Never read from the environment. | no | false |
 
 ## Scheduling (not a settings key, but required configuration)
 
@@ -83,9 +91,12 @@ worker is safe to run daily and safe to run by hand. System check
 credits with no worker scheduled to hand them over.
 
 Since 0.26.0 it also carries `poll_payments` (every minute): the safety net
-under provider callbacks for reference payments. System check
-`stapel_billing.W108` reports a beat-driven host with reference types and no
-entry for it.
+under provider callbacks for reference payments. Since 0.29.0 the entry
+(`billing-poll-payments`) is there only while `BILLING_REFERENCE_PAYMENTS` is
+on; a settings module, where Django settings are not ready yet, passes the
+value itself: `get_billing_beat_schedule(reference_payments=True)`. System
+check `stapel_billing.E112` reports a beat-driven host with the axis on and no
+entry for `poll_payments`; `stapel_billing.W109` the entry with the axis off.
 
 ### Host wiring for non-Stripe plans
 

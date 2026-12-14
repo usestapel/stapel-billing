@@ -11,6 +11,16 @@ def pytest_configure(config):
         import django
         django.setup()
 
+        # The suite runs against the whole surface: a test that overrides
+        # STAPEL_BILLING with a partial dict keeps reference payments on. Only
+        # this process's settings object is overlaid; tests of the shipped
+        # defaults put DEFAULTS back (tests/test_route_axes.py).
+        from stapel_billing._codegen_settings import SUITE_OPEN_DEFAULTS
+        from stapel_billing.conf import billing_settings
+
+        billing_settings.defaults.update(SUITE_OPEN_DEFAULTS)
+        billing_settings.reload()
+
         # Register schemas/emits/*.json with the comm registries so emit()
         # payloads are validated against the committed contracts in tests.
         from stapel_core.comm.schemas import autoload_schemas

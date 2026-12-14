@@ -5,6 +5,7 @@ from stapel_core.django.api.serializers import StapelDataclassSerializer
 
 from .catalog import CREDIT_PACKAGES_BY_SLUG, get_plan
 from .dto import (
+    BillingCapabilities,
     CatalogResponse,
     CheckoutRequest,
     CheckoutResponse,
@@ -152,3 +153,8 @@ class CreditDebitRequestSerializer(StapelDataclassSerializer):
 class CreditOperationResponseSerializer(StapelDataclassSerializer):
     class Meta:
         dataclass = CreditOperationResponse
+
+
+class BillingCapabilitiesSerializer(StapelDataclassSerializer):
+    class Meta:
+        dataclass = BillingCapabilities

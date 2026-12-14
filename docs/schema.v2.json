@@ -6,6 +6,31 @@
     "x-stapel-contract": 2
   },
   "paths": {
+    "/billing/api/v1/capabilities": {
+      "get": {
+        "operationId": "billing_api_v1_capabilities_retrieve",
+        "description": "One boolean per route block: the wallet, credit purchases, the Stripe webhook, the internal API, reference payments — and whether the mock payment driver answers. Every key is always present; false means the block's routes are not mounted on this deployment (404, absent from the schema). Read it before rendering a wallet, a top-up or a payment screen.\n\n**Permissions:** `AllowAny`",
+        "summary": "Which billing screens exist here",
+        "tags": [
+          "Capabilities"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingCapabilities"
+                }
+              }
+            },
+            "description": ""
+          }
+        }
+      }
+    },
     "/billing/api/v1/checkout": {
       "post": {
         "operationId": "billing_api_v1_checkout_create",
@@ -1583,6 +1608,47 @@
   },
   "components": {
     "schemas": {
+      "BillingCapabilities": {
+        "type": "object",
+        "description": "Which billing surfaces this deployment serves. Every key is always present.",
+        "properties": {
+          "credits": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CreditsCapabilities"
+              }
+            ],
+            "description": "Wallet and credit purchases"
+          },
+          "webhooks": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/WebhooksCapabilities"
+              }
+            ],
+            "description": "Provider webhooks"
+          },
+          "internal_api": {
+            "type": "boolean",
+            "description": "internal/debit is mounted (BILLING_INTERNAL_API)"
+          },
+          "reference_payments": {
+            "type": "boolean",
+            "description": "payments/... is mounted (BILLING_REFERENCE_PAYMENTS)"
+          },
+          "mock_driver": {
+            "type": "boolean",
+            "description": "The mock payment driver answers here: reference payments"
+          }
+        },
+        "required": [
+          "credits",
+          "internal_api",
+          "mock_driver",
+          "reference_payments",
+          "webhooks"
+        ]
+      },
       "CatalogResponse": {
         "type": "object",
         "description": "CatalogResponse(packages: List[stapel_billing.dto.PackageResponse] = <factory>, plans: List[stapel_billing.dto.PlanResponse] = <factory>)",
@@ -1824,6 +1890,24 @@
         "required": [
           "balance_after",
           "transaction_id"
+        ]
+      },
+      "CreditsCapabilities": {
+        "type": "object",
+        "description": "The credit surfaces this deployment serves.",
+        "properties": {
+          "wallet": {
+            "type": "boolean",
+            "description": "wallet and wallet/transactions are mounted (BILLING_CREDITS)"
+          },
+          "purchases": {
+            "type": "boolean",
+            "description": "checkout and checkout/simulate are mounted"
+          }
+        },
+        "required": [
+          "purchases",
+          "wallet"
         ]
       },
       "CustomerPortalResponse": {
@@ -2780,6 +2864,19 @@
           "low_balance_alert",
           "updated_at",
           "user_id"
+        ]
+      },
+      "WebhooksCapabilities": {
+        "type": "object",
+        "description": "The provider webhooks this deployment receives.",
+        "properties": {
+          "stripe": {
+            "type": "boolean",
+            "description": "webhooks/stripe is mounted (BILLING_STRIPE_WEBHOOK)"
+          }
+        },
+        "required": [
+          "stripe"
         ]
       }
     },

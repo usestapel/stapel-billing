@@ -2,6 +2,56 @@
 
 ## [Unreleased]
 
+### Breaking — reference payments are off by default
+
+- `BILLING_REFERENCE_PAYMENTS` defaults to `False`: every `payments/...`
+  route (create, lists, options, quote, scope, detail and refresh, refund,
+  provider callbacks, the mock driver) is not mounted and
+  `get_billing_beat_schedule()` leaves out `billing-poll-payments`. A host
+  that takes reference payments adds one line:
+  `STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"] = True` (and passes
+  `reference_payments=True` to `get_billing_beat_schedule()` when it builds
+  the schedule in its settings module). A host that configures `MERCHANTS`,
+  `MERCHANT_RESOLVER`, `REFERENCE_TYPES` or `REFERENCE_PROVIDERS` without it
+  fails the boot with `stapel_billing.E110`.
+
+### Added — route off-switch axes
+
+- Five route axes in `STAPEL_BILLING` (booleans, never read from the
+  environment): `BILLING_CREDITS` (`wallet`, `wallet/transactions`; on),
+  `BILLING_CREDIT_PURCHASES` (`checkout`, `checkout/simulate`; on),
+  `BILLING_STRIPE_WEBHOOK` (`webhooks/stripe`; on), `BILLING_INTERNAL_API`
+  (`internal/debit`; on), `BILLING_REFERENCE_PAYMENTS` (above; off). A block
+  whose axis is off answers 404 and is absent from the OpenAPI schema.
+  `products`, `portal`, `subscription`, `subscription/cancel` and
+  `error-keys/` are always on.
+- Per-block URL factories `get_*_urls(enabled=None)` in
+  `stapel_billing.urls` for hosts that assemble their own URLconf, and the
+  flag tuples they are gated by (`CREDITS_FLAGS`, …).
+- `GET v1/capabilities` (public, unauthenticated):
+  `{"credits": {"wallet", "purchases"}, "webhooks": {"stripe"},
+  "internal_api", "reference_payments", "mock_driver"}`, every key always
+  present. `mock_driver` is true while reference payments are on in the
+  prototype posture stage.
+- `get_billing_beat_schedule(*, reference_payments=None)`; `None` reads the
+  axis once Django settings are ready, the axis default (off) inside a
+  settings module.
+- Boot checks `E110` (above), `E111` (`BILLING_CREDIT_PURCHASES` on with
+  `BILLING_CREDITS` off), `E112` (axis on, a beat schedule without
+  `poll_payments`), `W109` (the beat schedule polls with the axis off), `W110`
+  (database check: open reference payments or pending refunds with the axis
+  off).
+
+### Changed
+
+- `W108` (reference types without a scheduled poll) is retired: `E110` and
+  `E112` cover both of its cases.
+- The published contract is emitted with every axis on; against 0.28.0 it adds
+  one operation (`billing_api_v1_capabilities_retrieve`) and three component
+  schemas. `llms.txt` budget 8850 → 9050.
+- `stapel-core>=0.101.0` (`stapel_core.django.surface`); CI installs
+  `stapel-tools>=0.91.0`.
+
 ## [0.28.0] — 2026-12-12
 
 Needs a minor version: `create_payment`, `refund_payment`, `refresh_payment`,
