@@ -899,3 +899,44 @@ def test_a_create_picked_as_the_deadlock_victim_is_refused_not_crashed(settings,
     assert a.status == "succeeded" and _held_by(a, "inv-1")
     assert _held_by(h, "inv-2")
     assert not Payment.objects.filter(payer_id="u-3").exists()
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+def test_the_backfill_does_not_wait_on_a_create_in_progress(settings, monkeypatch):
+    """An old open payment without a claim, and a create inserting the same
+    reference's claim right now (not committed). The backfill's INSERT
+    waits at most the claim lock timeout, reports the payment busy and goes
+    on; a rerun after the create settles finds the reference contested."""
+    assert connection.vendor == "postgresql"
+    _settings(settings)
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    old, _ = _create(payer="u-0", key="k-0")
+    _claims().all().delete()
+    Payment.objects.filter(pk=old.pk).update(status="created")
+    holding, release = threading.Event(), threading.Event()
+    real = payments._insert_claim
+
+    def staged(payment, ref_type, ref_key):
+        out = real(payment, ref_type, ref_key)
+        if payment.payer_id == "u-1":
+            holding.set()
+            release.wait(timeout=5)
+        return out
+
+    monkeypatch.setattr(payments, "_insert_claim", staged)
+
+    def create():
+        return _create(payer="u-1", key="k-a")
+
+    def backfill():
+        assert holding.wait(timeout=10)
+        try:
+            return _backfill()
+        finally:
+            release.set()
+
+    results, errors = _run_together([create, backfill], timeout=30)
+    assert errors == [None, None], errors
+    assert f"busy: payment {old.pk}" in results[1] and "busy 1" in results[1], results[1]
+    assert "contested 1" in _backfill()
