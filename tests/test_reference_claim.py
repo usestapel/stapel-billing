@@ -1,0 +1,487 @@
+"""One open-or-paid payment per reference: the reference claim.
+
+A reference type that does not allow repeat payments is CLAIMED by the
+payment that pays it (``PaymentReferenceClaim``, unique per reference),
+in the transaction that inserts the payment. A second payment for the
+same reference is refused with ``409 reference_not_payable`` and
+``data.reason`` ``payment_in_progress`` (the holder is open) or ``paid``
+(the holder succeeded and is not fully refunded). The claim is released
+when its payment ends unpaid or is refunded in full; a claim whose holder
+ended without releasing it (a row written by an older release) is
+collected when somebody else needs the reference.
+
+The race tests need a real server (``STAPEL_TEST_DATABASE_URL``): SQLite
+serialises writers and ignores ``SELECT ... FOR UPDATE``, and an
+``IntegrityError`` there does not abort the transaction, so it can show
+neither the race nor a missing savepoint.
+"""
+
+import os
+import threading
+from datetime import timedelta
+
+import pytest
+from django.db import IntegrityError, connection, connections
+from django.utils import timezone
+
+from stapel_billing import models, payments
+from stapel_billing.models import Payment, PaymentItem
+from stapel_billing.tests import payment_host as host
+from stapel_billing.tests.fake_provider import SIGNATURE_HEADER, SIGNATURE_OK, STATE
+
+REPEATABLE = "acme.donation"
+
+
+def _settings(settings):
+    host.reset()
+    STATE.reset()
+    base = host.billing_settings(settings.STAPEL_BILLING, provider_b="fake")
+    base["REFERENCE_TYPES"] = {
+        **base["REFERENCE_TYPES"],
+        REPEATABLE: {"quote_callable": "stapel_billing.tests.payment_host.quote",
+                     "allow_repeat_payments": True},
+    }
+    settings.STAPEL_BILLING = base
+    settings.STAPEL_POSTURE = host.LIVE
+
+
+@pytest.fixture
+def setup(settings, db):
+    _settings(settings)
+    return settings
+
+
+def _claims():
+    return models.PaymentReferenceClaim.objects
+
+
+def _create(payer="u-1", keys=("inv-1",), key="k-1", ref_type=host.REFERENCE_TYPE):
+    return payments.create_payment(
+        payer_id=payer,
+        items=[{"reference_type": ref_type, "reference_key": k} for k in keys],
+        method="sbp", idempotency_key=key,
+    )
+
+
+def _refused(**kw) -> str:
+    with pytest.raises(payments.PaymentError) as exc:
+        _create(**kw)
+    assert exc.value.status == 409
+    assert exc.value.key == "error.409.reference_not_payable"
+    return exc.value.data["reason"]
+
+
+def _callback(ref):
+    return payments.handle_callback("fake", body=STATE.notification(ref),
+                                    headers={SIGNATURE_HEADER: SIGNATURE_OK},
+                                    source_ip="192.0.2.10")
+
+
+def _settle(payment, status):
+    STATE.set_status(payment.provider_ref, status)
+    _callback(payment.provider_ref)
+    payment.refresh_from_db()
+    assert payment.status == status
+
+
+def _held_by(payment, key="inv-1") -> bool:
+    return _claims().filter(reference_type=host.REFERENCE_TYPE, reference_key=key,
+                            payment=payment).exists()
+
+
+# ─── Refused while another payment holds the reference ───────────────
+
+
+def test_a_second_payer_is_refused_while_the_first_payment_is_open(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    assert first.status == "pending"
+    assert _refused(payer="u-2", key="k-b") == "payment_in_progress"
+    assert list(Payment.objects.values_list("pk", flat=True)) == [first.pk]
+    assert _held_by(first)
+
+
+def test_the_same_payer_with_a_new_key_is_refused_too(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    _create(payer="u-1", key="k-a")
+    assert _refused(payer="u-1", key="k-b") == "payment_in_progress"
+
+
+def test_a_paid_reference_is_refused_as_paid(setup):
+    """The host's quote has not caught up yet (it still answers payable)."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    _settle(first, "succeeded")
+    assert _refused(payer="u-2", key="k-b") == "paid"
+    assert Payment.objects.count() == 1
+
+
+def test_the_same_payers_replay_answers_with_the_same_payment(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, created = _create(payer="u-1", key="k-a")
+    again, created_again = _create(payer="u-1", key="k-a")
+    assert created and not created_again
+    assert again.pk == first.pk
+    assert _claims().count() == 1
+
+
+def test_a_multi_item_payment_claims_every_item_or_none(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    host.add_invoice("inv-2", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", keys=("inv-2",), key="k-a")
+    assert _refused(payer="u-2", keys=("inv-1", "inv-2"), key="k-b") == "payment_in_progress"
+    assert set(_claims().values_list("reference_key", "payment_id")) == {("inv-2", first.pk)}
+    alone, _ = _create(payer="u-2", keys=("inv-1",), key="k-c")
+    assert _held_by(alone, "inv-1")
+
+
+def test_a_type_that_allows_repeats_is_never_claimed(setup):
+    host.add_invoice("don-1", scope=host.SCOPE_B)
+    a, _ = _create(payer="u-1", keys=("don-1",), key="k-a", ref_type=REPEATABLE)
+    b, _ = _create(payer="u-2", keys=("don-1",), key="k-b", ref_type=REPEATABLE)
+    assert a.pk != b.pk
+    assert _claims().count() == 0
+
+
+def test_the_refusal_reaches_the_client_with_its_reason(setup):
+    from django.contrib.auth import get_user_model
+    from rest_framework.test import APIClient
+
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    _create(payer="u-1", key="k-a")
+    user = get_user_model().objects.create_user(username="second", password="pw")
+    client = APIClient()
+    client.force_authenticate(user=user)
+    body = {"items": [{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-1"}],
+            "method": "sbp", "idempotency_key": "k-http"}
+    resp = client.post("/billing/api/v1/payments", body, format="json")
+    assert resp.status_code == 409
+    assert resp.json()["localizable_error"] == "error.409.reference_not_payable"
+    assert resp.json()["params"]["reason"] == "payment_in_progress"
+    assert resp.json()["params"]["reference_key"] == "inv-1"
+
+
+# ─── Released when the payment ends unpaid or is refunded in full ────
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "expired"])
+def test_a_payment_that_ends_unpaid_releases_the_reference(setup, status):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    _settle(first, status)
+    assert not _claims().exists()
+    second, created = _create(payer="u-2", key="k-b")
+    assert created and _held_by(second)
+
+
+def test_an_intent_the_provider_refused_releases_the_reference(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    STATE.fail_next = ["reject"]
+    first, _ = _create(payer="u-1", key="k-a")
+    assert first.status == "failed"
+    assert not _claims().exists()
+
+
+def test_an_intent_expired_at_its_bound_releases_the_reference(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        _create(payer="u-1", key="k-a")
+    first = Payment.objects.get()
+    assert _held_by(first)
+    Payment.objects.update(created_at=timezone.now() - timedelta(hours=25), next_check_at=None)
+    again, _ = _create(payer="u-1", key="k-a")
+    assert (again.pk, again.status) == (first.pk, "expired")
+    assert not _claims().exists()
+
+
+def test_a_full_refund_releases_the_reference(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    _settle(first, "succeeded")
+    payments.refund_payment(first.id, idempotency_key="r-1")
+    first.refresh_from_db()
+    assert first.refunded_minor == first.amount_minor
+    assert not _claims().exists()
+    second, created = _create(payer="u-2", key="k-b")
+    assert created and _held_by(second)
+
+
+def test_a_partial_refund_keeps_the_reference_paid(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    _settle(first, "succeeded")
+    payments.refund_payment(first.id, idempotency_key="r-1", amount_minor=100000)
+    first.refresh_from_db()
+    assert 0 < first.refunded_minor < first.amount_minor
+    assert _held_by(first)
+    assert _refused(payer="u-2", key="k-b") == "paid"
+
+
+def test_partial_refunds_that_add_up_release_on_the_last_one(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    _settle(first, "succeeded")
+    payments.refund_payment(first.id, idempotency_key="r-1", amount_minor=150000)
+    assert _held_by(first)
+    payments.refund_payment(first.id, idempotency_key="r-2", amount_minor=300000)
+    assert not _claims().exists()
+
+
+def test_releasing_a_payment_without_a_claim_is_a_no_op(setup):
+    """A row an older release wrote has no claim; ending it must not fail."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    _claims().all().delete()
+    _settle(first, "failed")
+    assert not _claims().exists()
+
+
+def test_a_release_never_takes_another_payments_claim(setup):
+    """The old holder ended unpaid without releasing (an older pod), a new
+    payment collected the reference, then the old one turned out paid
+    after all and was refunded in full: the new payment keeps its claim."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    old, _ = _create(payer="u-1", key="k-a")
+    Payment.objects.filter(pk=old.pk).update(status="failed", finished_at=timezone.now())
+    new, created = _create(payer="u-2", key="k-b")
+    assert created and _held_by(new)
+    Payment.objects.filter(pk=old.pk).update(status="succeeded", succeeded_at=timezone.now())
+    payments.refund_payment(old.id, idempotency_key="r-1")
+    old.refresh_from_db()
+    assert old.refunded_minor == old.amount_minor
+    assert _held_by(new)
+
+
+# ─── A claim its holder never released is collected ──────────────────
+
+
+@pytest.mark.parametrize("status,refunded", [("failed", 0), ("cancelled", 0), ("expired", 0),
+                                              ("succeeded", 450000)])
+def test_a_stale_claim_is_collected_by_the_next_payer(setup, status, refunded):
+    """An older release ended the holder without releasing its claim."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    old, _ = _create(payer="u-1", key="k-a")
+    Payment.objects.filter(pk=old.pk).update(status=status, refunded_minor=refunded)
+    assert _held_by(old)
+    new, created = _create(payer="u-2", key="k-b")
+    assert created and new.pk != old.pk
+    assert _held_by(new) and not _held_by(old)
+    assert _claims().count() == 1
+
+
+def test_a_partially_refunded_holder_is_not_collected(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    old, _ = _create(payer="u-1", key="k-a")
+    Payment.objects.filter(pk=old.pk).update(status="succeeded", refunded_minor=1)
+    assert _refused(payer="u-2", key="k-b") == "paid"
+    assert _held_by(old)
+
+
+def test_the_claim_is_retried_exactly_once(setup, monkeypatch):
+    """A second conflict after collecting is a refusal, not a loop."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    attempts = []
+
+    def always_taken(payment, ref_type, ref_key):
+        attempts.append((ref_type, ref_key))
+        raise IntegrityError("taken again")
+
+    monkeypatch.setattr(payments, "_insert_claim", always_taken)
+    monkeypatch.setattr(payments, "_claim_holder_verdict", lambda ref_type, ref_key: "")
+    assert _refused(payer="u-2", key="k-b") == "payment_in_progress"
+    assert len(attempts) == 2
+    assert Payment.objects.count() == 0
+
+
+# ─── The schema ──────────────────────────────────────────────────────
+
+
+def test_the_claim_is_unique_per_reference(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    other = Payment.objects.create(
+        payer_id="u-9", scope_key=host.SCOPE_B, provider="fake", method="sbp", currency="RUB",
+        amount_minor=1, idempotency_key="k-z", request_fingerprint="x")
+    with pytest.raises(IntegrityError):
+        _claims().create(reference_type=host.REFERENCE_TYPE, reference_key="inv-1", payment=other)
+
+
+def test_an_older_release_still_inserts_a_payment_without_a_claim(setup):
+    """N-1: a 0.28.x pod writes payments and items and knows no claim."""
+    p = Payment.objects.create(
+        payer_id="u-9", scope_key=host.SCOPE_B, provider="fake", method="sbp", currency="RUB",
+        amount_minor=1, idempotency_key="k-z", request_fingerprint="x")
+    PaymentItem.objects.create(payment=p, reference_type=host.REFERENCE_TYPE,
+                               reference_key="inv-1", amount_minor=1)
+    assert not _claims().exists()
+
+
+# ─── Concurrency (PostgreSQL) ─────────────────────────────────────────
+
+needs_postgres = pytest.mark.skipif(
+    not os.environ.get("STAPEL_TEST_DATABASE_URL"),
+    reason="needs a real Postgres: set STAPEL_TEST_DATABASE_URL",
+)
+
+
+def _run_together(fns, timeout=20):
+    """Start every fn at once, each on its own connection; return results/errors."""
+    barrier = threading.Barrier(len(fns))
+    results, errors = [None] * len(fns), [None] * len(fns)
+
+    def runner(i, fn):
+        try:
+            barrier.wait(timeout=timeout)
+            results[i] = fn()
+        except Exception as exc:  # noqa: BLE001 — reported by the caller
+            errors[i] = exc
+        finally:
+            connections.close_all()
+
+    threads = [threading.Thread(target=runner, args=(i, fn)) for i, fn in enumerate(fns)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout)
+    assert not any(t.is_alive() for t in threads), "a worker hung"
+    return results, errors
+
+
+def _both_inside_the_insert(monkeypatch):
+    """Hold each create at the claim INSERT until both have inserted their
+    payment row: both transactions are open when the claims collide."""
+    gate = threading.Barrier(2)
+    real = getattr(payments, "_insert_claim", None)
+    if real is None:
+        return  # nothing to stage: the creates still start together
+
+    def staged(payment, ref_type, ref_key):
+        try:
+            gate.wait(timeout=3)
+        except threading.BrokenBarrierError:
+            pass  # the retry after a collected claim passes alone
+        return real(payment, ref_type, ref_key)
+
+    monkeypatch.setattr(payments, "_insert_claim", staged)
+
+
+def _one_winner(results, errors, reason):
+    won = [r for r in results if r is not None]
+    lost = [e for e in errors if e is not None]
+    assert len(won) == 1 and len(lost) == 1, (results, errors)
+    assert isinstance(lost[0], payments.PaymentError), repr(lost[0])
+    assert (lost[0].status, lost[0].key) == (409, "error.409.reference_not_payable")
+    assert lost[0].data["reason"] == reason
+    payment, created = won[0]
+    assert created
+    assert _held_by(payment)
+    return payment
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+def test_two_payers_racing_for_one_reference_one_wins(settings, monkeypatch):
+    assert connection.vendor == "postgresql"
+    _settings(settings)
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    _both_inside_the_insert(monkeypatch)
+    results, errors = _run_together([
+        lambda: _create(payer="u-1", key="k-a"),
+        lambda: _create(payer="u-2", key="k-b"),
+    ])
+    _one_winner(results, errors, "payment_in_progress")
+    assert Payment.objects.count() == 1
+    assert len(STATE.ops("create")) == 1
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+def test_two_payers_racing_for_a_stale_claim_one_wins(settings, monkeypatch):
+    """Both find the claim of an ended holder; one collects it, the other
+    waits on the holder's lock and then loses to the collector's claim."""
+    assert connection.vendor == "postgresql"
+    _settings(settings)
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    old, _ = _create(payer="u-0", key="k-0")
+    Payment.objects.filter(pk=old.pk).update(status="failed")
+    _both_inside_the_insert(monkeypatch)
+    results, errors = _run_together([
+        lambda: _create(payer="u-1", key="k-a"),
+        lambda: _create(payer="u-2", key="k-b"),
+    ])
+    winner = _one_winner(results, errors, "payment_in_progress")
+    assert Payment.objects.exclude(pk=old.pk).count() == 1
+    assert not _held_by(old) and _claims().count() == 1
+    assert winner.pk != old.pk
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+def test_the_holder_is_decided_after_its_lock_not_before(settings):
+    """The holder ended unpaid without releasing its claim, and money is
+    being applied to it right now (a late success, under its row lock).
+    The next payer waits for that lock and then finds the reference paid;
+    reading the row without the lock would collect the claim of a payment
+    that is about to be paid."""
+    assert connection.vendor == "postgresql"
+    _settings(settings)
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    old, _ = _create(payer="u-0", key="k-0")
+    Payment.objects.filter(pk=old.pk).update(status="failed")
+    locked, done = threading.Event(), threading.Event()
+
+    def late_success():
+        from django.db import transaction
+
+        with transaction.atomic():
+            Payment.objects.select_for_update().get(pk=old.pk)
+            Payment.objects.filter(pk=old.pk).update(status="succeeded")
+            locked.set()
+            done.wait(timeout=1.5)
+        return "committed"
+
+    def next_payer():
+        assert locked.wait(timeout=10)
+        try:
+            return _create(payer="u-1", key="k-a")
+        finally:
+            done.set()
+
+    results, errors = _run_together([late_success, next_payer])
+    assert results[0] == "committed" and errors[0] is None
+    assert isinstance(errors[1], payments.PaymentError), (results, errors)
+    assert errors[1].data["reason"] == "paid"
+    assert _held_by(old) and Payment.objects.count() == 1
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+def test_a_paid_holder_refuses_on_postgres_and_the_transaction_survives(settings):
+    """The conflict is answered from inside the same transaction: without a
+    savepoint around the INSERT, Postgres refuses every statement after it."""
+    assert connection.vendor == "postgresql"
+    _settings(settings)
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    _settle(first, "succeeded")
+    assert _refused(payer="u-2", key="k-b") == "paid"
+    Payment.objects.filter(pk=first.pk).update(status="expired")
+    second, created = _create(payer="u-2", key="k-c")
+    assert created and _held_by(second)
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+def test_the_same_payers_racing_replays_get_one_payment(settings):
+    assert connection.vendor == "postgresql"
+    _settings(settings)
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    results, errors = _run_together([
+        lambda: _create(payer="u-1", key="k-a"),
+        lambda: _create(payer="u-1", key="k-a"),
+    ])
+    assert errors == [None, None], errors
+    assert len({p.pk for p, _ in results}) == 1
+    assert sorted(created for _, created in results) == [False, True]
+    assert _claims().count() == 1
