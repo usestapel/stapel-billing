@@ -69,7 +69,7 @@
 - `get_billing_beat_schedule(*, reference_payments=None)`; `None` reads the
   axis once Django settings are ready, the axis default (off) inside a
   settings module.
-- Boot checks `E110` (above), `E111` (`BILLING_CREDIT_PURCHASES` on with
+- System checks `E110` (above), `E111` (`BILLING_CREDIT_PURCHASES` on with
   `BILLING_CREDITS` off), `E112` (axis on, a beat schedule without
   `poll_payments`), `W109` (the beat schedule polls with the axis off), `W110`
   (database check: open reference payments or pending refunds with the axis

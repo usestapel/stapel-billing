@@ -1164,7 +1164,7 @@ in the database (django-celery-beat's `DatabaseScheduler`) or in the host's
 own cron is invisible to them, so such a host checks there that
 `stapel_billing.tasks.poll_payments` runs every minute.
 
-Boot checks: `E110` (`MERCHANTS` / `MERCHANT_RESOLVER` / `REFERENCE_TYPES` /
+System checks: `E110` (`MERCHANTS` / `MERCHANT_RESOLVER` / `REFERENCE_TYPES` /
 `REFERENCE_PROVIDERS` configured, axis off — the fix is
 `STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"] = True`), `E111` (purchases
 without the wallet), `E112` (axis on, a beat schedule without `poll_payments`),
