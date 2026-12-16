@@ -120,10 +120,23 @@ REVIEW_LATE_SUBMIT = "late_submit"
 #: through the desk leaves no owner, and the measured result then applies by
 #: the usual rules.
 REVIEW_DESK_UNREACHABLE = "desk_unreachable"
+#: Billing stopped measuring an object of the payment without a final answer:
+#: the payment (or one of its pending refunds) reached the end of its polling
+#: tail while the provider kept answering non-final or could not be asked.
+#: Its status is kept (nothing unmeasured counts against the customer). Owed
+#: by every object carrying ``poll_gave_up_at``; cleared by a measurement that
+#: finds the object final, or by ``resolve_review``.
+REVIEW_POLL_GAVE_UP = "poll_gave_up"
+#: The provider rejected a re-submit of a create whose first answer was lost
+#: (a payment intent, or a refund on this payment): it may hold the object
+#: the first submit made, and billing has no way to fetch it by its key. The
+#: row stays open and is not re-sent; owed and cleared like ``poll_gave_up``
+#: (a payment's also when its provider object turns up).
+REVIEW_RESUBMIT_REJECTED = "resubmit_rejected"
 
 #: Which reason a payment's ``review_reason`` shows, highest first: money
-#: contradictions, then an unreachable desk, a late success, a late submit, a
-#: changed desk. A new
+#: contradictions, then an unreachable desk, a stopped poll, a rejected
+#: re-submit, a late success, a late submit, a changed desk. A new
 #: reason takes the slot only when it ranks higher; the history
 #: (``PaymentStatusChange``) keeps every reason, and each distinct reason
 #: emits its ``payment.needs_review`` once, carrying that reason.
@@ -136,10 +149,15 @@ REVIEW_PRECEDENCE = (
     REVIEW_REPEAT_REFERENCE,
     REVIEW_STATUS_AFTER_SUCCESS,
     REVIEW_DESK_UNREACHABLE,
+    REVIEW_POLL_GAVE_UP,
+    REVIEW_RESUBMIT_REJECTED,
     REVIEW_LATE_SUCCESS,
     REVIEW_LATE_SUBMIT,
     REVIEW_DESK_CHANGED,
 )
+#: The reasons that mean "billing stopped measuring": owed by
+#: ``poll_gave_up_at`` evidence.
+_STOP_REASONS = (REVIEW_POLL_GAVE_UP, REVIEW_RESUBMIT_REJECTED)
 
 #: ``resolution`` of a ``payment.needs_review`` fact: ``automatic`` — the
 #: reason clears by itself (a ``payment.review_cleared`` follows);
@@ -161,6 +179,9 @@ DESK_MEASURED = "desk_measured"
 #: History reason of a review a person ended (``resolve_review``). Episodes
 #: restart after it: a reason recorded before it raises its fact again.
 OPERATOR_RESOLVED = "review_resolved"
+#: History reason of a ``poll_gave_up`` / ``resubmit_rejected`` cleared by a
+#: measurement that left no object owing it.
+POLL_MEASURED = "poll_measured"
 
 #: ``cleared_by`` of a ``payment.review_cleared`` fact.
 CLEARED_BY_MEASUREMENT = "measurement"
@@ -179,12 +200,16 @@ DESK_NOTIFY_INTERVAL = timedelta(hours=24)
 #: bound (``RESUBMIT_WINDOW``, or the polling give-up horizon if shorter).
 REASON_PROVIDER_UNCONFIRMED = "provider_unconfirmed"
 
-#: ``PaymentRefund.last_error`` of a pending refund the polling job stopped
-#: asking about (past the give-up horizon); a person checks it.
+#: ``last_error`` an older release wrote on a pending refund (or a late row)
+#: whose polling it stopped. Still read: such a refund is not polled again.
+#: Billing now records a stop as ``poll_gave_up_at`` evidence instead.
 REFUND_POLL_STOPPED = "poll_stopped"
-#: ``Payment.last_error`` of a late row (``late_submit``) the polling job
-#: stopped asking about (past the give-up horizon); it stays in review.
 POLL_STOPPED = REFUND_POLL_STOPPED
+
+#: ``_schedule_next_check`` results: the row entered its polling tail, or the
+#: tail ended without a final answer.
+_ENTERED_TAIL = "tail"
+_GAVE_UP = "gave_up"
 
 SOURCE_CREATE = "create"
 SOURCE_CALLBACK = "callback"
@@ -669,7 +694,8 @@ def _claim_submit(payment) -> bool:
     now = timezone.now()
     return bool(
         Payment.objects.filter(_submittable(), pk=payment.pk, status="created",
-                               provider_ref="", created_at__gte=now - _intent_bound())
+                               provider_ref="", poll_gave_up_at__isnull=True,
+                               created_at__gte=now - _intent_bound())
         .filter(Q(next_check_at__isnull=True) | Q(next_check_at__lte=now))
         .update(next_check_at=now + timedelta(seconds=_poll_first()), desk_changed_at=None,
                 updated_at=now)
@@ -761,15 +787,11 @@ def _desk_mismatch(payment_id, source: str) -> str:
                         or now - payment.desk_notified_at >= DESK_NOTIFY_INTERVAL):
                     payment.desk_notified_at = now
                     events.append(_review_event(REVIEW_DESK_CHANGED))
-            if _schedule_next_check(payment, now):
-                if _flag_review(payment, REVIEW_DESK_UNREACHABLE, source, "", payment.status):
-                    events.append(_review_event(REVIEW_DESK_UNREACHABLE))
+            events += _poll_stop_events(payment, _schedule_next_check(payment, now), source)
         elif _remeasure(payment):
             if payment.next_check_at > now:
                 return REVIEW_DESK_CHANGED          # already scheduled
-            if _schedule_next_check(payment, now):
-                if _flag_review(payment, REVIEW_DESK_UNREACHABLE, source, "", payment.status):
-                    events.append(_review_event(REVIEW_DESK_UNREACHABLE))
+            events += _poll_stop_events(payment, _schedule_next_check(payment, now), source)
         elif source != SOURCE_CALLBACK:
             return REVIEW_DESK_CHANGED
         elif payment.provider_ref:
@@ -777,6 +799,7 @@ def _desk_mismatch(payment_id, source: str) -> str:
             payment.next_check_at = now
             payment.last_error = REVIEW_DESK_CHANGED
             payment.check_attempts = 0
+            payment.poll_tail_at = None
             _schedule_next_check(payment, now)
         else:
             if _flag_review(payment, REVIEW_DESK_UNREACHABLE, source, "", payment.status):
@@ -847,16 +870,20 @@ def _check_desk(payment) -> str:
     return "released"
 
 
-def _flag_desk_unreachable(payment_id, source: str) -> None:
-    """Raise ``desk_unreachable`` on a payment (from a refund that stopped)."""
+def _flag_payment_review(payment_id, reason: str, source: str) -> None:
+    """Raise *reason* on a payment on behalf of one of its refunds. A reason
+    the payment already shows raised in this episode is not recorded again
+    (a refund's tail looks would otherwise add a history row each)."""
     from .models import Payment
 
     with transaction.atomic():
         payment = Payment.objects.select_for_update().get(pk=payment_id)
-        new = _flag_review(payment, REVIEW_DESK_UNREACHABLE, source, "", payment.status)
+        if payment.needs_review and _raised_before(payment, reason):
+            return
+        new = _flag_review(payment, reason, source, "", payment.status)
         payment.save(update_fields=["needs_review", "review_reason", "updated_at"])
         if new:
-            _emit_facts(payment, [_review_event(REVIEW_DESK_UNREACHABLE)])
+            _emit_facts(payment, [_review_event(reason)])
 
 
 def _refuse_refund_for_desk():
@@ -880,7 +907,8 @@ def _expire_unconfirmed(payment_id, source: str) -> str:
     row is taken by its state and its bound only: whatever review flag it
     carries, and once no lease can still be running (a submit is claimed
     before the bound and holds the lease for ``PAYMENT_POLL_FIRST_SECONDS``),
-    whatever its schedule.
+    whatever its schedule. An intent whose re-submit the provider rejected
+    (``poll_gave_up_at``) is not expired: the provider may hold its object.
     """
     from django.db.models import Q
 
@@ -890,6 +918,7 @@ def _expire_unconfirmed(payment_id, source: str) -> str:
     lease = timedelta(seconds=_poll_first())
     claimed = (
         Payment.objects.filter(pk=payment_id, status="created", provider_ref="",
+                               poll_gave_up_at__isnull=True,
                                created_at__lt=now - _intent_bound())
         .filter(Q(next_check_at__isnull=True) | Q(next_check_at__lte=now)
                 | Q(created_at__lt=now - _intent_bound() - lease))
@@ -918,8 +947,10 @@ def _submit(payment, merchant: Merchant) -> None:
 
     ``ProviderUnavailable`` leaves the payment ``created`` with
     ``last_error`` and is re-raised as a 502: the client retries with the
-    same key, or the polling job does. ``ProviderRejected`` is the
-    provider's measured refusal: the payment fails.
+    same key, or the polling job does. ``ProviderRejected`` of the first
+    submit is the provider's measured refusal: the payment fails. Rejecting a
+    re-submit (an earlier submit went unanswered) says nothing about the
+    object that submit may have made: ``resubmit_rejected``, the intent stays.
     """
     provider = get_reference_provider(payment.provider)
     request = ProviderPaymentRequest(
@@ -941,9 +972,13 @@ def _submit(payment, merchant: Merchant) -> None:
                  "error", str(exc))
         raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
     except ProviderRejected as exc:
+        resubmit = _was_submitted(payment)
         _journal(payment.provider, payment, "", "create", SOURCE_CREATE, None, True,
                  "rejected", exc.code)
-        _fail_unsubmitted(payment.id, f"provider_rejected:{exc.code}"[:64])
+        if resubmit:
+            _flag_resubmit_rejected(payment.id, exc.code)
+        else:
+            _fail_unsubmitted(payment.id, f"provider_rejected:{exc.code}"[:64])
         return
     except ReferencePaymentsUnsupported as exc:
         _release_submit(payment, str(exc))
@@ -951,6 +986,38 @@ def _submit(payment, merchant: Merchant) -> None:
     _journal(payment.provider, payment, snapshot.provider_ref, "create", SOURCE_CREATE,
              None, True, "accepted", "", snapshot.provider_status)
     apply_snapshot(payment.id, snapshot, source=SOURCE_CREATE, merchant=merchant)
+
+
+def _was_submitted(payment) -> bool:
+    """An earlier submit of this intent went unanswered (journaled as an
+    error, or rescheduled by the polling job): this one is a re-submit."""
+    from .models import Payment, PaymentProviderEvent
+
+    attempts = Payment.objects.filter(pk=payment.pk).values_list(
+        "check_attempts", flat=True).first()
+    return bool(attempts) or PaymentProviderEvent.objects.filter(
+        payment_id=payment.pk, event_type="create", outcome="error").exists()
+
+
+def _flag_resubmit_rejected(payment_id, code: str) -> None:
+    """The provider rejected a re-submit: keep the intent (not failed, not
+    expired, not re-sent), record the evidence and flag it for a person."""
+    from .models import Payment
+
+    with transaction.atomic():
+        payment = Payment.objects.select_for_update().get(pk=payment_id)
+        if not _is_intent(payment):
+            return
+        logger.error(
+            "billing: the provider rejected a re-submit of payment %s (%s); its first "
+            "submit may have created an object — check it at the provider", payment.id, code)
+        payment.poll_gave_up_at = payment.poll_gave_up_at or timezone.now()
+        payment.next_check_at = None
+        new = _flag_review(payment, REVIEW_RESUBMIT_REJECTED, SOURCE_CREATE,
+                           f"provider_rejected:{code}"[:64], payment.status)
+        payment.save()
+        if new:
+            _emit_facts(payment, [_review_event(REVIEW_RESUBMIT_REJECTED)])
 
 
 def _fail_unsubmitted(payment_id, reason: str, *, target: str = "failed",
@@ -1048,17 +1115,25 @@ def _flag_review(payment, reason: str, source: str, provider_status: str, target
     resolved its review): each distinct reason emits its fact once per
     episode.
     """
-    earlier = _episode_changes(payment).filter(reason=reason)
-    if reason == REVIEW_DESK_UNREACHABLE:
-        # One fact per episode: an episode ends with a measurement.
-        measured = (payment.status_changes.filter(reason=DESK_MEASURED)
-                    .order_by("-id").values_list("id", flat=True).first())
-        if measured is not None:
-            earlier = earlier.filter(id__gt=measured)
-    new = not earlier.exists()
+    new = not _raised_before(payment, reason)
     _record_change(payment, payment.status, target, False, reason, source, provider_status)
     _take_review(payment, reason)
     return new
+
+
+def _raised_before(payment, reason: str) -> bool:
+    """*reason* was recorded in the current episode: since a person last
+    resolved the review and, for a reason a measurement clears, since that
+    measurement."""
+    earlier = _episode_changes(payment).filter(reason=reason)
+    ended_by = {REVIEW_DESK_UNREACHABLE: DESK_MEASURED, REVIEW_POLL_GAVE_UP: POLL_MEASURED,
+                REVIEW_RESUBMIT_REJECTED: POLL_MEASURED}.get(reason)
+    if ended_by:
+        measured = (payment.status_changes.filter(reason=ended_by)
+                    .order_by("-id").values_list("id", flat=True).first())
+        if measured is not None:
+            earlier = earlier.filter(id__gt=measured)
+    return earlier.exists()
 
 
 def _review_rank(reason: str) -> int:
@@ -1179,6 +1254,7 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
             return "rejected"
         if payment.provider_ref and snapshot.provider_ref and payment.provider_ref != snapshot.provider_ref:
             return "rejected"
+        tied = False
         if not payment.provider_ref and snapshot.provider_ref:
             # Only the create's own answer, or an object whose metadata names
             # this payment, may become its provider object: anything else
@@ -1186,6 +1262,7 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
             if source != SOURCE_CREATE and snapshot.payment_id != str(payment.id):
                 return "rejected"
             payment.provider_ref = snapshot.provider_ref
+            tied = True
         # Measured through the desk: the payment's own evidence ends here.
         payment.desk_changed_at = None
         now = timezone.now()
@@ -1215,12 +1292,17 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
 
             payment.provider_expires_at = parse_datetime(snapshot.expires_at) or payment.provider_expires_at
         outcome, events = _decide(payment, snapshot, source)
+        if payment.poll_gave_up_at is not None and (tied or snapshot.status not in _OPEN):
+            # What billing stopped measuring is measured now: a final object,
+            # or the object a rejected re-submit left unknown.
+            payment.poll_gave_up_at = None
         if payment.status in _OPEN or (_late_row(payment) and snapshot.status in _OPEN):
             # A late row is polled until its provider object is final, or
-            # the give-up horizon counted from when it turned up.
-            _schedule_next_check(payment, now)
+            # the end of the tail counted from when it turned up.
+            events += _poll_stop_events(payment, _schedule_next_check(payment, now), source)
         else:
             payment.next_check_at = None
+        cleared += _clear_stop_review(payment, source)
         payment.save()
         _emit_facts(payment, cleared + events)
     if outcome == "capture":
@@ -1248,16 +1330,64 @@ def _clear_desk_unreachable(payment, source: str) -> tuple:
     then applies by the usual rules. Returns the ``payment.review_cleared``
     fact to emit."""
     _record_change(payment, payment.status, payment.status, False, DESK_MEASURED, source, "")
-    earlier = set(_episode_changes(payment).filter(
+    _fall_back(payment)
+    return _cleared_event(REVIEW_DESK_UNREACHABLE, CLEARED_BY_MEASUREMENT)
+
+
+def _fall_back(payment) -> None:
+    """A reason left the slot: show the highest reason the row still holds
+    in this episode — a stop still owed by some object (``poll_gave_up``,
+    ``resubmit_rejected``), else a late reason — or end the review."""
+    held = set(_episode_changes(payment).filter(
         reason__in=(REVIEW_LATE_SUCCESS, REVIEW_LATE_SUBMIT)).values_list("reason", flat=True))
-    event = _cleared_event(REVIEW_DESK_UNREACHABLE, CLEARED_BY_MEASUREMENT)
-    for reason in (REVIEW_LATE_SUCCESS, REVIEW_LATE_SUBMIT):
-        if reason in earlier:
+    if _stop_owners_remain(payment):
+        rows = _episode_changes(payment).filter(reason__in=_STOP_REASONS)
+        measured = (payment.status_changes.filter(reason=POLL_MEASURED)
+                    .order_by("-id").values_list("id", flat=True).first())
+        if measured is not None:
+            rows = rows.filter(id__gt=measured)
+        held |= set(rows.values_list("reason", flat=True))
+    for reason in REVIEW_PRECEDENCE:
+        if reason in held:
+            payment.needs_review = True
             payment.review_reason = reason
-            return event
+            return
     payment.needs_review = False
     payment.review_reason = ""
-    return event
+
+
+def _stop_owners_remain(payment, *, besides=None) -> bool:
+    """Something still owes the payment's ``poll_gave_up`` /
+    ``resubmit_rejected``: the payment carries ``poll_gave_up_at``, or a
+    pending refund (other than *besides*) stopped after the payment's review
+    was last resolved by a person."""
+    from .models import PaymentRefund, RefundStatus
+
+    if payment.poll_gave_up_at is not None:
+        return True
+    refunds = (PaymentRefund.objects.filter(payment_id=payment.pk, status=RefundStatus.PENDING,
+                                            poll_gave_up_at__isnull=False).exclude(pk=besides))
+    resolved = (payment.status_changes.filter(reason=OPERATOR_RESOLVED).order_by("-id")
+                .values_list("created_at", flat=True).first())
+    if resolved is not None:
+        refunds = refunds.filter(poll_gave_up_at__gt=resolved)
+    return refunds.exists()
+
+
+def _clear_stop_review(payment, source: str, *, besides=None) -> list:
+    """The slot shows a stop reason and no object owes it any more (the
+    measurement that just ran found what billing had stopped measuring):
+    clear it (history ``poll_measured``). Returns the facts to emit."""
+    if not (payment.needs_review and payment.review_reason in _STOP_REASONS):
+        return []
+    if _stop_owners_remain(payment, besides=besides):
+        return []
+    reason = payment.review_reason
+    _record_change(payment, payment.status, payment.status, False, POLL_MEASURED, source, "")
+    payment.needs_review = False
+    payment.review_reason = ""
+    _fall_back(payment)
+    return [_cleared_event(reason, CLEARED_BY_MEASUREMENT)]
 
 
 def _decide(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]:
@@ -1409,43 +1539,90 @@ def _late_since(payment):
     return first.created_at if first else None
 
 
-def _schedule_next_check(payment, now) -> bool:
-    """Back off the next poll; stop ``PAYMENT_POLL_GIVE_UP_SECONDS`` after
-    creation, for a late row after its object turned up, for a final row's
-    re-measurement after the callback that scheduled it. An intent is never
-    stopped here (it expires at its bound). True when this call stopped the
-    polling."""
+def _tail_settings() -> tuple[int, int]:
+    """``(interval, length)`` of the polling tail, in seconds."""
+    from .conf import billing_settings
+
+    interval = max(_poll_first(), int(billing_settings.PAYMENT_POLL_TAIL_INTERVAL_SECONDS or 0))
+    return interval, max(0, int(billing_settings.PAYMENT_POLL_TAIL_SECONDS or 0))
+
+
+def _schedule_next_check(payment, now) -> str:
+    """Back off the next poll. ``PAYMENT_POLL_GIVE_UP_SECONDS`` after
+    creation (for a late row after its object turned up, for a final row's
+    re-measurement after the callback that scheduled it) the row enters the
+    tail: asked every ``PAYMENT_POLL_TAIL_INTERVAL_SECONDS`` for
+    ``PAYMENT_POLL_TAIL_SECONDS``, then no more (``poll_gave_up_at``). An
+    intent is never stopped here (it expires at its bound). Returns
+    ``"tail"`` when this call moved the row into the tail, ``"gave_up"``
+    when it ended the tail, ``""`` otherwise; the caller raises the review
+    (:func:`_poll_stop_events`)."""
     from .conf import billing_settings
 
     first = _poll_first()
     ceiling = max(first, int(billing_settings.PAYMENT_POLL_MAX_INTERVAL_SECONDS or 1800))
     give_up = int(billing_settings.PAYMENT_POLL_GIVE_UP_SECONDS or 0)
     if _is_intent(payment):
+        if payment.poll_gave_up_at is not None:
+            # A rejected re-submit: nothing billing can ask; a person decides.
+            payment.next_check_at = None
+            return ""
         # No give-up for an intent: it ends by the expiry, so its next check
         # is never later than its bound.
         payment.check_attempts += 1
         interval = min(ceiling, first * (2 ** min(payment.check_attempts, 20)))
         bound = payment.created_at + _intent_bound()
         payment.next_check_at = min(now + timedelta(seconds=interval), max(bound, now))
-        return False
+        return ""
     remeasure = _remeasure(payment)
     origin = _late_since(payment) or (payment.desk_changed_at if remeasure else None) \
         or payment.created_at
-    if give_up and origin and now - origin > timedelta(seconds=give_up):
-        was_polled = payment.next_check_at is not None
-        if was_polled:
+    past_horizon = bool(give_up and origin and now - origin > timedelta(seconds=give_up))
+    if payment.poll_tail_at is None and not past_horizon:
+        payment.check_attempts += 1
+        interval = min(ceiling, first * (2 ** min(payment.check_attempts, 20)))
+        payment.next_check_at = now + timedelta(seconds=interval)
+        return ""
+    tail_interval, tail_length = _tail_settings()
+    if payment.poll_tail_at is None:
+        payment.poll_tail_at = now
+        entered = True
+    else:
+        entered = False
+    if now - payment.poll_tail_at < timedelta(seconds=tail_length):
+        if entered:
             logger.error(
-                "billing: payment %s still %s after %ss; polling stops — "
-                "check it at the provider", payment.id, payment.status, give_up,
+                "billing: payment %s still %s after %ss; asked every %ss for %ss more, "
+                "then it goes to review", payment.id, payment.status, give_up, tail_interval,
+                tail_length,
             )
-        payment.next_check_at = None
-        if _late_row(payment) or remeasure:
-            payment.last_error = POLL_STOPPED
-        return was_polled
-    payment.check_attempts += 1
-    interval = min(ceiling, first * (2 ** min(payment.check_attempts, 20)))
-    payment.next_check_at = now + timedelta(seconds=interval)
-    return False
+        payment.next_check_at = now + timedelta(seconds=tail_interval)
+        return _ENTERED_TAIL if entered else ""
+    was_polled = payment.next_check_at is not None
+    payment.next_check_at = None
+    if not was_polled:
+        return ""
+    logger.error(
+        "billing: payment %s still %s without a final answer at the end of its polling "
+        "tail; polling stops (needs_review: %s) — check it at the provider",
+        payment.id, payment.status, REVIEW_POLL_GAVE_UP,
+    )
+    payment.poll_gave_up_at = payment.poll_gave_up_at or now
+    return _GAVE_UP
+
+
+def _poll_stop_events(payment, stop: str, source: str) -> list:
+    """Raise what a slowed or ended poll owes: ``desk_unreachable`` when the
+    row carries desk evidence (at the horizon, as before the tail existed),
+    ``poll_gave_up`` at the end of the tail. Returns the facts to emit."""
+    events = []
+    if stop and payment.desk_changed_at is not None:
+        if _flag_review(payment, REVIEW_DESK_UNREACHABLE, source, "", payment.status):
+            events.append(_review_event(REVIEW_DESK_UNREACHABLE))
+    if stop == _GAVE_UP:
+        if _flag_review(payment, REVIEW_POLL_GAVE_UP, source, "", payment.status):
+            events.append(_review_event(REVIEW_POLL_GAVE_UP))
+    return events
 
 
 # ─── Facts ────────────────────────────────────────────────────────────
@@ -1689,11 +1866,16 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
     ask nobody and do not use the batch; a row whose desk matches again is
     released into the due set. Then up to ``PAYMENT_POLL_BATCH`` rows that
     reach the provider, released rows last (asked in this run only if the
-    batch has room, otherwise in the next). ``PAYMENT_POLL_BUDGET_SECONDS``
-    bounds the run; the report says ``truncated`` when a bound stopped it,
-    so a run that is busy and one that is hung are told apart in the log
-    line. Refuses once, up front, inside a caller's transaction
-    (:class:`ProviderCallInTransaction`).
+    batch has room, otherwise in the next). Then pending refunds, the same
+    way. Last, the third population: rows past their give-up horizon (the
+    tail, ``Payment.poll_tail_at``; refunds by age), up to
+    ``PAYMENT_POLL_TAIL_BATCH`` per run, payments first; an open payment
+    with a provider object that an older release stopped polling (no
+    schedule, no tail, no stop evidence) is taken into the tail.
+    ``PAYMENT_POLL_BUDGET_SECONDS`` bounds the run; the report says
+    ``truncated`` when a bound stopped it, so a run that is busy and one
+    that is hung are told apart in the log line. Refuses once, up front,
+    inside a caller's transaction (:class:`ProviderCallInTransaction`).
     """
     from .conf import billing_settings
     from .models import Payment
@@ -1701,26 +1883,37 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
     _refuse_inside_transaction("poll_payments")
     batch = int(batch or billing_settings.PAYMENT_POLL_BATCH or 100)
     budget = float(budget_seconds or billing_settings.PAYMENT_POLL_BUDGET_SECONDS or 50)
+    tail_batch = max(0, int(billing_settings.PAYMENT_POLL_TAIL_BATCH or 0))
     started = time.monotonic()
     now = timezone.now()
     from django.db.models import Q
 
     scan = batch * DESK_SCAN_FACTOR
-    # An intent past its bound is due whatever its schedule: it expires.
+    # An intent past its bound is due whatever its schedule: it expires
+    # (unless the provider rejected its re-submit: a person decides).
     due_rows = Payment.objects.filter(
         Q(next_check_at__lte=now)
         | Q(next_check_at__isnull=True, status="created", provider_ref="",
-            created_at__lt=now - _intent_bound())).order_by("next_check_at")
+            poll_gave_up_at__isnull=True, created_at__lt=now - _intent_bound())
+    ).order_by("next_check_at")
     waiting = list(due_rows.filter(last_error=REVIEW_DESK_CHANGED)[: scan + 1])
-    live = list(due_rows.exclude(last_error=REVIEW_DESK_CHANGED).filter(
+    measured = due_rows.exclude(last_error=REVIEW_DESK_CHANGED).filter(
         Q(status__in=_OPEN) | Q(status="expired", status_reason=REASON_PROVIDER_UNCONFIRMED)
-        | Q(desk_changed_at__isnull=False))[: scan + 1])
+        | Q(desk_changed_at__isnull=False))
+    live = list(measured.filter(poll_tail_at__isnull=True)[: scan + 1])
+    tail = list(measured.filter(poll_tail_at__isnull=False)[: tail_batch + 1])
+    if len(tail) <= tail_batch:
+        tail += list(Payment.objects.filter(
+            next_check_at__isnull=True, status__in=_OPEN, poll_tail_at__isnull=True,
+            poll_gave_up_at__isnull=True).exclude(provider_ref="")
+            .order_by("created_at")[: tail_batch + 1 - len(tail)])
     truncated = len(waiting) > scan or len(live) > scan
     waiting, live = waiting[:scan], live[:scan]
     report = {"due": len(waiting) + len(live), "checked": 0, "changed": 0, "unavailable": 0,
-              "desk_changed": 0, "errors": 0, "truncated": truncated, "budget_seconds": budget}
+              "desk_changed": 0, "errors": 0, "truncated": truncated, "budget_seconds": budget,
+              "tail_due": len(tail), "tail_checked": 0}
     logger.info("billing.poll_payments: handling %s due payment(s), %s waiting for their "
-                "desk, budget %ss", len(live), len(waiting), budget)
+                "desk, %s in the tail, budget %ss", len(live), len(waiting), len(tail), budget)
 
     def over_budget():
         return time.monotonic() - started > budget
@@ -1746,9 +1939,28 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
             report["errors"] += 1
             logger.exception("billing.poll_payments: payment %s failed", payment.id)
             _reschedule(payment)
+    tail += [p for p in released if p.poll_tail_at is not None]
+    released = [p for p in released if p.poll_tail_at is None]
+    _ask_payments(live + released, batch, report, over_budget)
+    live_refunds, tail_refunds = _due_refunds(report, batch=batch, tail_batch=tail_batch)
+    _ask_refunds(live_refunds, report, over_budget)
+    # The tail: after every live row, within its own budget.
+    asked = _ask_payments(tail, tail_batch, report, over_budget, tail=True)
+    _ask_refunds(tail_refunds[: max(0, tail_batch - asked)], report, over_budget, tail=True)
+    if len(tail) + len(tail_refunds) > tail_batch:
+        report["truncated"] = True
+    _log_desk_waits()
+    report["elapsed_seconds"] = round(time.monotonic() - started, 3)
+    logger.info("billing.poll_payments: %s", report)
+    return report
+
+
+def _ask_payments(rows, limit: int, report: dict, over_budget, *, tail: bool = False) -> int:
+    """Measure *rows* at the provider, at most *limit* asked. Returns how
+    many were asked (a desk comparison asks nobody and is not counted)."""
     asked = 0
-    for payment in live + released:
-        if over_budget() or asked >= batch:
+    for payment in rows:
+        if over_budget() or asked >= limit:
             report["truncated"] = True
             break
         try:
@@ -1769,11 +1981,9 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
             report["errors"] += 1
             logger.exception("billing.poll_payments: payment %s failed", payment.id)
             _reschedule(payment)
-    _poll_refunds(report, batch=batch, budget=budget, started=started)
-    _log_desk_waits()
-    report["elapsed_seconds"] = round(time.monotonic() - started, 3)
-    logger.info("billing.poll_payments: %s", report)
-    return report
+    if tail:
+        report["tail_checked"] += asked
+    return asked
 
 
 def _log_desk_waits() -> None:
@@ -1798,15 +2008,14 @@ def _reschedule(payment) -> None:
     with transaction.atomic():
         row = Payment.objects.select_for_update().get(pk=payment.pk)
         if row.status in _OPEN or _late_row(row) or _remeasure(row):
-            new = False
-            if _schedule_next_check(row, timezone.now()) and row.desk_changed_at is not None:
-                # Polling stops on a row that saw a mismatch and was never
-                # measured through its desk since.
-                new = _flag_review(row, REVIEW_DESK_UNREACHABLE, SOURCE_POLL, "", row.status)
+            # Unmeasured: the row slows into the tail at its horizon and
+            # stops at the tail's end, never closed by the lack of an answer.
+            events = _poll_stop_events(row, _schedule_next_check(row, timezone.now()),
+                                       SOURCE_POLL)
             row.save(update_fields=["next_check_at", "check_attempts", "last_error",
-                                    "needs_review", "review_reason", "updated_at"])
-            if new:
-                _emit_facts(row, [_review_event(REVIEW_DESK_UNREACHABLE)])
+                                    "needs_review", "review_reason", "poll_tail_at",
+                                    "poll_gave_up_at", "updated_at"])
+            _emit_facts(row, events)
 
 
 # ─── Refunds ──────────────────────────────────────────────────────────
@@ -1903,7 +2112,13 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
         PaymentRefund.objects.filter(pk=refund.pk).update(last_error=str(exc)[:255])
         raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
     except ProviderRejected as exc:
-        _apply_refund(refund.pk, None, source=SOURCE_CREATE, rejected=exc.code)
+        if existing is not None and not refund.provider_ref:
+            # A replay re-sends a refund whose first answer never arrived: the
+            # rejection says nothing about the refund that send may have made.
+            _give_up_refund(refund, f"the provider rejected its re-send ({exc.code})",
+                            SOURCE_CREATE, REVIEW_RESUBMIT_REJECTED)
+        else:
+            _apply_refund(refund.pk, None, source=SOURCE_CREATE, rejected=exc.code)
     else:
         _apply_refund(refund.pk, result, source=SOURCE_CREATE)
     return PaymentRefund.objects.get(pk=refund.pk)
@@ -1968,6 +2183,10 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
                 return "pending"
         refund.status = target
         refund.save()
+        stop_cleared = _clear_stop_review(payment, source, besides=refund.pk)
+        if stop_cleared:
+            payment.save(update_fields=["needs_review", "review_reason", "updated_at"])
+            _emit_facts(payment, stop_cleared)
         if target == RefundStatus.SUCCEEDED:
             measured = result.amount_minor if result is not None else None
             amount = refund.amount_minor if measured is None else int(measured)
@@ -2006,9 +2225,11 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
 
     A refund whose create never answered is re-sent with its key inside the
     provider's idempotence window (the same refund, never a second one);
-    past it the refund is left to a person (``unsubmitted``; also
-    ``desk_unreachable`` on the payment when the refund carries desk
-    evidence: a mismatch seen and no answer for it since). Raises
+    past it the refund is left to a person (``unsubmitted``: its payment is
+    flagged ``poll_gave_up``, and ``desk_unreachable`` when the refund
+    carries desk evidence: a mismatch seen and no answer for it since). A
+    re-send the provider rejects leaves the refund pending and flags the
+    payment ``resubmit_rejected`` (answered ``resubmit_rejected``). Raises
     ``ProviderUnavailable`` when the provider cannot be asked, and
     :class:`ProviderCallInTransaction` inside a caller's transaction. While
     the desk differs (as in ``refund_payment``) nothing is asked and the
@@ -2030,10 +2251,8 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
     provider = get_reference_provider(payment.provider)
     if not refund.provider_ref:
         if timezone.now() - refund.created_at > RESUBMIT_WINDOW:
-            _stop_refund_polling(refund, "its create never answered and the provider's "
-                                         "idempotence window has passed")
-            if _refund_has_evidence(refund):
-                _flag_desk_unreachable(payment.pk, source)
+            _give_up_refund(refund, "its create never answered and the provider's "
+                                    "idempotence window has passed", source)
             return "unsubmitted"
         try:
             result = provider.refund_payment(
@@ -2044,7 +2263,9 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
         except ProviderRejected as exc:
             _journal(payment.provider, payment, "", "refund", source, None, True,
                      "rejected", exc.code)
-            return _apply_refund(refund.pk, None, source=source, rejected=exc.code)
+            _give_up_refund(refund, f"the provider rejected its re-send ({exc.code})", source,
+                            REVIEW_RESUBMIT_REJECTED)
+            return REVIEW_RESUBMIT_REJECTED
         except (ProviderNotConfiguredError, ReferencePaymentsUnsupported) as exc:
             raise ProviderUnavailable(str(exc)) from exc
         _journal(payment.provider, payment, result.provider_ref, "refund", source, None, True,
@@ -2099,87 +2320,140 @@ def _refund_has_evidence(refund) -> bool:
     return PaymentRefund.objects.filter(pk=refund.pk, desk_changed_at__isnull=False).exists()
 
 
-def _stop_refund_polling(refund, why: str) -> None:
-    from .models import PaymentRefund
+def _give_up_refund(refund, why: str, source: str, reason: str = REVIEW_POLL_GAVE_UP) -> None:
+    """Stop measuring a pending refund without a final answer: it stays
+    pending, records ``poll_gave_up_at`` and flags its payment *reason*
+    (and ``desk_unreachable`` when the refund carries desk evidence)."""
+    from .models import PaymentRefund, RefundStatus
 
+    now = timezone.now()
+    stopped = PaymentRefund.objects.filter(
+        pk=refund.pk, status=RefundStatus.PENDING, poll_gave_up_at__isnull=True,
+    ).update(next_check_at=None, poll_gave_up_at=now, updated_at=now)
+    if not stopped:
+        return
     logger.error(
-        "billing: refund %s of payment %s is still pending: %s; polling stops — "
-        "check it at the provider", refund.id, refund.payment_id, why,
+        "billing: refund %s of payment %s is still pending: %s; polling stops "
+        "(needs_review: %s) — check it at the provider", refund.id, refund.payment_id, why,
+        reason,
     )
-    PaymentRefund.objects.filter(pk=refund.pk).update(
-        last_error=REFUND_POLL_STOPPED, updated_at=timezone.now())
+    if _refund_has_evidence(refund):
+        _flag_payment_review(refund.payment_id, REVIEW_DESK_UNREACHABLE, source)
+    _flag_payment_review(refund.payment_id, reason, source)
 
 
-def _refund_due(refund, now) -> bool:
-    """Backoff without a schedule column: wait at least half the refund's
-    age since the last look, between the first interval and the ceiling."""
+def _refund_wait(refund, now) -> float:
+    """Seconds between two looks at a live refund: half its age, between the
+    first interval and the ceiling."""
     from .conf import billing_settings
 
     first = _poll_first()
     ceiling = max(first, int(billing_settings.PAYMENT_POLL_MAX_INTERVAL_SECONDS or 1800))
     age = (now - refund.created_at).total_seconds()
-    wait = min(ceiling, max(first, age / 2))
-    return (now - refund.updated_at).total_seconds() >= wait
+    return min(ceiling, max(first, age / 2))
 
 
-def _poll_refunds(report: dict, *, batch: int, budget: float, started: float) -> None:
-    """Re-measure pending refunds (the provider's refund callback may be
-    lost, and a refund that ends cancelled may send none at all)."""
+def _refund_due(refund, now) -> bool:
+    """A refund written before ``next_check_at`` existed: due when the last
+    look is :func:`_refund_wait` old."""
+    return (now - refund.updated_at).total_seconds() >= _refund_wait(refund, now)
+
+
+def _reschedule_refund(refund, source: str = SOURCE_POLL) -> None:
+    """After a look that left the refund pending: the next look. Past the
+    give-up horizon (from its creation) the refund is in the tail, asked
+    every ``PAYMENT_POLL_TAIL_INTERVAL_SECONDS``; entering it with desk
+    evidence flags the payment ``desk_unreachable``; past the tail's end it
+    is given up (:func:`_give_up_refund`)."""
+    from .conf import billing_settings
+    from .models import PaymentRefund, RefundStatus
+
+    now = timezone.now()
+    row = PaymentRefund.objects.filter(pk=refund.pk, status=RefundStatus.PENDING,
+                                       poll_gave_up_at__isnull=True).first()
+    if row is None:
+        return
+    give_up = int(billing_settings.PAYMENT_POLL_GIVE_UP_SECONDS or 0)
+    age = now - row.created_at
+    if not give_up or age <= timedelta(seconds=give_up):
+        PaymentRefund.objects.filter(pk=row.pk).update(
+            next_check_at=now + timedelta(seconds=_refund_wait(row, now)), updated_at=now)
+        return
+    tail_interval, tail_length = _tail_settings()
+    if age > timedelta(seconds=give_up + tail_length):
+        _give_up_refund(row, f"no final answer {give_up + tail_length}s after it was asked",
+                        source)
+        return
+    PaymentRefund.objects.filter(pk=row.pk).update(
+        next_check_at=now + timedelta(seconds=tail_interval), updated_at=now)
+    if age <= timedelta(seconds=give_up + tail_interval):
+        logger.error(
+            "billing: refund %s of payment %s still pending after %ss; asked every %ss for "
+            "%ss more, then its payment goes to review", row.id, row.payment_id, give_up,
+            tail_interval, tail_length,
+        )
+    if row.desk_changed_at is not None:
+        # Past the horizon with desk evidence: the payment owes
+        # desk_unreachable (raised once; a later look finds it raised).
+        _flag_payment_review(row.payment_id, REVIEW_DESK_UNREACHABLE, source)
+
+
+def _due_refunds(report: dict, *, batch: int, tail_batch: int) -> tuple[list, list]:
+    """Pending refunds due for a look (the provider's refund callback may be
+    lost, and a refund that ends cancelled may send none at all): ``(live,
+    tail)``, oldest due first. A refund by ``next_check_at``; one written
+    before that column existed by its age (:func:`_refund_due`). Not polled:
+    a refund given up (``poll_gave_up_at``) or stopped by an older release
+    (``last_error = "poll_stopped"``)."""
+    from django.db.models import Q
+
     from .conf import billing_settings
     from .models import PaymentRefund, RefundStatus
 
     now = timezone.now()
     give_up = int(billing_settings.PAYMENT_POLL_GIVE_UP_SECONDS or 0)
-    candidates = (
-        PaymentRefund.objects.select_related("payment")
-        .filter(status=RefundStatus.PENDING,
-                updated_at__lte=now - timedelta(seconds=_poll_first()))
-        .exclude(last_error=REFUND_POLL_STOPPED)
-        .order_by("updated_at")[: batch * 4]
-    )
-    due = [r for r in candidates if _refund_due(r, now)]
-    report.update({"refunds_due": min(len(due), batch), "refunds_checked": 0,
+    pending = (PaymentRefund.objects.select_related("payment")
+               .filter(status=RefundStatus.PENDING, poll_gave_up_at__isnull=True)
+               .exclude(last_error=REFUND_POLL_STOPPED))
+    young = Q(created_at__gte=now - timedelta(seconds=give_up)) if give_up else Q()
+
+    def due(rows, limit):
+        scheduled = list(rows.filter(next_check_at__lte=now).order_by("next_check_at")[:limit])
+        legacy = rows.filter(next_check_at__isnull=True,
+                             updated_at__lte=now - timedelta(seconds=_poll_first()))
+        return scheduled + [r for r in legacy.order_by("updated_at")[: limit * 4]
+                            if _refund_due(r, now)][: max(0, limit - len(scheduled))]
+
+    live = due(pending.filter(young), batch + 1)
+    tail = due(pending.exclude(young), tail_batch + 1) if give_up else []
+    report.update({"refunds_due": min(len(live), batch), "refunds_checked": 0,
                    "refunds_changed": 0, "refunds_unavailable": 0})
-    if len(due) > batch:
+    if len(live) > batch:
         report["truncated"] = True
-    for refund in due[:batch]:
-        if time.monotonic() - started > budget:
+    return live[:batch], tail
+
+
+def _ask_refunds(rows, report: dict, over_budget, *, tail: bool = False) -> None:
+    for refund in rows:
+        if over_budget():
             report["truncated"] = True
             break
-        if give_up and (now - refund.created_at).total_seconds() > give_up:
-            _give_up_refund(refund, give_up, report)
-            continue
         try:
             outcome = refresh_refund(refund, source=SOURCE_POLL)
             report["refunds_checked"] += 1
             if outcome == "applied":
                 report["refunds_changed"] += 1
-            elif outcome == "pending":
-                PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=timezone.now())
+            elif outcome not in ("duplicate", "unsubmitted", REVIEW_RESUBMIT_REJECTED):
+                _reschedule_refund(refund)
         except ProviderUnavailable:
             report["refunds_unavailable"] += 1
-            PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=timezone.now())
+            _reschedule_refund(refund)
         except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
             report["errors"] += 1
             logger.exception("billing.poll_payments: refund %s failed", refund.id)
-            PaymentRefund.objects.filter(pk=refund.pk).update(updated_at=timezone.now())
-
-
-def _give_up_refund(refund, give_up: int, report: dict) -> None:
-    """Stop polling a refund past the horizon. Its last look is a desk
-    comparison (a mismatch met now is evidence); the payment is flagged
-    ``desk_unreachable`` when the refund carries evidence. A resolver that
-    raises is transient: logged and counted, nothing stamped, the run goes
-    on."""
-    try:
-        if _desk_changed(refund.payment, resolve_merchant(refund.payment.scope_key)):
-            _refund_desk_mismatch(refund)
-    except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
-        report["errors"] += 1
-        logger.exception("billing.poll_payments: refund %s: desk check failed", refund.id)
-    _stop_refund_polling(refund, f"no final answer after {give_up}s")
-    if _refund_has_evidence(refund):
-        _flag_desk_unreachable(refund.payment_id, SOURCE_POLL)
+            _reschedule_refund(refund)
+        if tail:
+            report["tail_checked"] += 1
 
 
 def _handle_refund_callback(provider_name: str, provider, verdict, source_ip) -> tuple[int, str]:
@@ -2270,8 +2544,10 @@ def resolve_review(payment, *, actor: str, note: str = ""):
     """A person ends the payment's review. Returns the payment.
 
     Clears ``needs_review`` / ``review_reason`` and the evidence every object
-    owes the review by (``Payment.desk_changed_at`` and that of its pending
-    refunds; a final row's callback-scheduled re-measurement is dropped),
+    owes the review by (``Payment.desk_changed_at`` and ``poll_gave_up_at``,
+    the desk evidence of its pending refunds; a refund billing stopped
+    measuring stays stopped and owes nothing to this episode any more; a
+    final row's callback-scheduled re-measurement is dropped),
     writes a history row (``review_resolved``, source ``operator``, *actor*,
     *note*) and emits ``payment.review_cleared`` (``cleared_by: operator``).
     Moves no money and changes no status: a refund or a settlement is its
@@ -2299,12 +2575,13 @@ def resolve_review(payment, *, actor: str, note: str = ""):
             if row.last_error == REVIEW_DESK_CHANGED:
                 row.last_error = ""
         row.desk_changed_at = None
+        row.poll_gave_up_at = None
         row.needs_review = False
         row.review_reason = ""
         _record_change(row, row.status, row.status, False, OPERATOR_RESOLVED, SOURCE_OPERATOR, "",
                        actor=actor, note=note)
         row.save(update_fields=["needs_review", "review_reason", "desk_changed_at",
-                                "next_check_at", "last_error", "updated_at"])
+                                "poll_gave_up_at", "next_check_at", "last_error", "updated_at"])
         _emit_facts(row, [_cleared_event(reason, CLEARED_BY_OPERATOR, actor=actor[:64],
                                          note=note[:255])])
     return row

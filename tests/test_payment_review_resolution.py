@@ -228,7 +228,8 @@ def test_a_desk_unreachable_flag_cleared_by_a_measurement_is_a_fact(setup, event
         created_at=timezone.now() - timedelta(days=4), next_check_at=timezone.now())
     payments.poll_payments()
     payment.refresh_from_db()
-    assert (payment.review_reason, payment.next_check_at) == ("desk_unreachable", None)
+    assert payment.review_reason == "desk_unreachable"
+    assert payment.poll_tail_at is not None and payment.next_check_at is not None
     [(_, raised)] = _facts(events, "payment.needs_review")
     assert raised["resolution"] == "manual"
     events.clear()

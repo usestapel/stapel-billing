@@ -1141,6 +1141,17 @@ class Payment(models.Model):
     desk_changed_at = models.DateTimeField(null=True, blank=True)
     #: When the last ``desk_changed`` review fact went out (rate limit).
     desk_notified_at = models.DateTimeField(null=True, blank=True)
+    #: When the payment passed its give-up horizon and its polling slowed to
+    #: the tail (``PAYMENT_POLL_TAIL_INTERVAL_SECONDS``); the tail ends
+    #: ``PAYMENT_POLL_TAIL_SECONDS`` later. NULL = polled at the normal pace.
+    poll_tail_at = models.DateTimeField(null=True, blank=True)
+    #: Evidence: billing stopped measuring the payment without a final answer
+    #: (the tail ended, or the provider rejected a re-submit of a lost
+    #: create). While set, the payment owes its ``poll_gave_up`` /
+    #: ``resubmit_rejected`` review and an intent does not expire. Cleared by
+    #: a measurement that finds the object final (or ties the provider object
+    #: to an intent) and by ``payments.resolve_review``.
+    poll_gave_up_at = models.DateTimeField(null=True, blank=True)
 
     objects = PaymentQuerySet.as_manager()
 
@@ -1291,6 +1302,15 @@ class PaymentRefund(models.Model):
     #: since. A pending refund carrying it holds the payment's
     #: ``desk_unreachable`` flag. NULL = no such evidence.
     desk_changed_at = models.DateTimeField(null=True, blank=True)
+    #: When the polling job asks about this pending refund next. NULL on a
+    #: refund written before the column existed: polled by its age instead.
+    next_check_at = models.DateTimeField(null=True, blank=True)
+    #: Billing stopped measuring this pending refund without a final answer
+    #: (its tail ended, its create stayed unanswered past the provider's
+    #: idempotence window, or the provider rejected its re-send). The
+    #: payment's ``poll_gave_up`` / ``resubmit_rejected`` review is owed by it
+    #: until the refund is final or a person resolves that review.
+    poll_gave_up_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = "billing_payment_refund"

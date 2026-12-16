@@ -65,6 +65,60 @@
 - `PaymentStatusChange.actor` / `.note` (migration `0013`, expand-only,
   database default `''`).
 
+### Fixed — polling never stops silently
+
+A payment or refund that billing stops measuring no longer stays as it was
+last read without anyone being told. It closes only on a final measured "not
+paid"; without one it keeps its state and goes to review.
+
+- At the give-up horizon (`PAYMENT_POLL_GIVE_UP_SECONDS`) a payment with a
+  provider object (open, a late row, a final row's callback-scheduled
+  re-measurement) enters a slow tail instead of leaving the poll set:
+  asked every `PAYMENT_POLL_TAIL_INTERVAL_SECONDS` (default 21600) for
+  `PAYMENT_POLL_TAIL_SECONDS` (default 2592000) after it entered
+  (`Payment.poll_tail_at`). Tail rows are a third population of every poll
+  run, asked after every live payment and live refund, at most
+  `PAYMENT_POLL_TAIL_BATCH` (default 20) per run. A final unpaid answer in
+  the tail fails the payment as usual (`payment.failed`); a success applies
+  by the usual rules (`payment.completed`, or `late_success` on a late row).
+  `desk_unreachable` is still raised at the horizon; a measurement through
+  the restored desk in the tail clears it and applies its result.
+- No final answer by the end of the tail (the provider kept answering
+  non-final, or could not be asked: provider down, resolver raising, desk
+  away): the row keeps its state, records `Payment.poll_gave_up_at` and is
+  flagged with the new review reason `poll_gave_up` (`resolution: manual`,
+  one `payment.needs_review` per episode). It clears on a measurement that
+  finds the object final (`payment.review_cleared`, `cleared_by:
+  measurement`, history `poll_measured`) or by `resolve_review`.
+- An open payment with a provider object that an older release stopped
+  polling (no schedule, no tail, no stop evidence) is taken into the tail.
+- Refunds: `PaymentRefund.next_check_at` schedules every look after the
+  first (a refund with none, such as one written by 0.28.0, is polled by its
+  age as before). Past the horizon a pending refund enters the same tail
+  (flagging `desk_unreachable` on its payment when it carries desk evidence,
+  as before); at its end, or when its create stayed unanswered past the
+  provider's idempotence window, it stays pending, records
+  `PaymentRefund.poll_gave_up_at` and flags its payment `poll_gave_up`,
+  owed by that refund until it is measured final. `last_error =
+  "poll_stopped"` is no longer written; a refund that carries it from an
+  older release is still not polled.
+- A re-submit of a lost create that the provider rejects (a payment intent
+  whose earlier submit went unanswered; a pending refund re-sent by the
+  polling job or a replay) no longer marks the row failed: the provider may
+  hold the object the first submit made and nothing billing holds can fetch
+  it by its key. The row stays open and is not re-sent or expired, records
+  `poll_gave_up_at` and is flagged `resubmit_rejected` (`resolution:
+  manual`); a payment's clears when its provider object turns up (a
+  callback naming the payment id), a refund's by `resolve_review`. The first
+  submit's rejection still fails the row.
+- `REVIEW_PRECEDENCE`: `… status_after_success, desk_unreachable,
+  poll_gave_up, resubmit_rejected, late_success, late_submit, desk_changed`.
+- Migration `0014_poll_tail`: four nullable columns, expand-only. During a
+  rolling deploy a 0.28.0 worker still stops a row at its horizon (the next
+  0.29 run takes an open one into the tail) and expires an intent whose
+  re-submit was rejected.
+- The poll report gains `tail_due` and `tail_checked`.
+
 ### Changed
 
 - `W108` (reference types without a scheduled poll) is retired: `E110` and

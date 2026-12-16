@@ -183,10 +183,16 @@ DEFAULTS = {
     # the redirect origin allowlist — the app deep link ("acme://payments/").
     "PAYMENT_RETURN_URL_PREFIXES": [],
     # Polling for lost callbacks: first check this many seconds after
-    # creation, then doubling up to the ceiling; stop after GIVE_UP.
+    # creation, then doubling up to the ceiling; past GIVE_UP a payment or
+    # refund with a provider object is asked every TAIL_INTERVAL for TAIL
+    # more seconds, at most TAIL_BATCH of them per run after every live row;
+    # no final answer by then flags the payment needs_review / poll_gave_up.
     "PAYMENT_POLL_FIRST_SECONDS": 60,
     "PAYMENT_POLL_MAX_INTERVAL_SECONDS": 1800,
     "PAYMENT_POLL_GIVE_UP_SECONDS": 3 * 24 * 3600,
+    "PAYMENT_POLL_TAIL_INTERVAL_SECONDS": 6 * 3600,
+    "PAYMENT_POLL_TAIL_SECONDS": 30 * 24 * 3600,
+    "PAYMENT_POLL_TAIL_BATCH": 20,
     # A payment whose desk differs from the scope's live merchant is not sent
     # to the provider; past this many seconds of mismatch it is also flagged
     # needs_review / desk_changed (information; it resumes on a match).
