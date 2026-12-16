@@ -350,7 +350,7 @@ def _with_lock_retry(what: str, fn):
                                what, exc_info=True)
                 raise PaymentBusy(f"{what}: lost a lock wait twice "
                                   f"({type(exc.__cause__).__name__})") from exc
-            logger.info("billing: %s lost a lock wait; trying once more", what)
+            logger.warning("billing: %s lost a lock wait; trying once more", what)
 
 
 def _lock_retried(fn):
