@@ -480,7 +480,26 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
   reference_key}`: `reason` is `payment_in_progress` while the holder is
   `created` / `pending`, `paid` while it is `succeeded` and not refunded in
   full. Nothing is written and the provider is not asked. A replay with the
-  same `(payer, idempotency_key)` still answers with the same payment.
+  same `(payer, idempotency_key)` still answers with the same payment. The
+  same `409` with `params.items` (and no `reason`) is the host's quote
+  refusing an item: a client tells the two shapes apart.
+- **Paid, claim or not.** "Refunded in full" means the sum the provider
+  took (`provider_amount_minor` when it measured one, else `amount_minor`):
+  an overpayment keeps the reference until it is back too. A reference
+  with any `succeeded` payment not refunded in full is refused as `paid`
+  before a claim is even tried, and also when an ended payment holds a
+  stale claim: a payment paid before the upgrade has no claim.
+- **Late success.** A payment that ended unpaid and then turned out paid
+  (`late_success`) takes its claim back under its row lock, each INSERT in
+  a savepoint; it collects a claim whose holder ended, and leaves one a
+  live or paid payment took meanwhile (that payment is flagged
+  `repeat_reference_payment` when it succeeds).
+- **Backfill.** `manage.py billing_backfill_reference_claims [--dry-run]`,
+  run after deploying the release that adds the claim (and once more when
+  the last 0.28.x pod is gone), claims the references of open payments
+  written before it, oldest first, under each payment's row lock. A
+  reference another payment claims is reported as `contested` and left.
+  Paid and ended payments are not claimed. A rerun changes nothing.
 - **Decision.** The INSERT runs in a savepoint; on a conflict the holder's
   row is locked (`select_for_update`) and read in the same transaction.
   A holder that ended unpaid or was refunded in full loses its claim right
@@ -490,7 +509,8 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
 - **Release.** The claim is deleted when its payment moves to `failed`,
   `cancelled` or `expired` (any path: provider answer, first submit
   refused, intent past its bound, `close_stuck_payment`) and when a refund
-  brings `refunded_minor` to the amount. A partial refund keeps it. A
+  brings `refunded_minor` to the sum taken (`provider_amount_minor`, else
+  `amount_minor`). A partial refund keeps it. A
   release deletes only the payment's own claim and is idempotent.
 - **Older pods.** Migration 0016 only creates the table. A 0.28.x pod
   writes payments without claims and never releases one; a claim it leaves

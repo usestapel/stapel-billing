@@ -289,7 +289,7 @@ def test_the_claim_is_retried_exactly_once(setup, monkeypatch):
         raise IntegrityError("taken again")
 
     monkeypatch.setattr(payments, "_insert_claim", always_taken)
-    monkeypatch.setattr(payments, "_claim_holder_verdict", lambda ref_type, ref_key: "")
+    monkeypatch.setattr(payments, "_claim_holder_verdict", lambda ref_type, ref_key, **kw: "")
     assert _refused(payer="u-2", key="k-b") == "payment_in_progress"
     assert len(attempts) == 2
     assert Payment.objects.count() == 0

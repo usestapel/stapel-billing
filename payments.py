@@ -684,13 +684,19 @@ def _claim_references(payment, pairs) -> None:
     for ref_type, ref_key in sorted(pairs):
         if allows_repeat_payments(ref_type):
             continue
+        if _paid_elsewhere(ref_type, ref_key, besides=payment.pk):
+            raise PaymentError(
+                409, "error.409.reference_not_payable", f"{ref_type}:{ref_key}",
+                data={"reason": CLAIM_PAID, "reference_type": ref_type,
+                      "reference_key": ref_key},
+            )
         for attempt in range(2):
             try:
                 with transaction.atomic():
                     _insert_claim(payment, ref_type, ref_key)
                 break
             except IntegrityError:
-                reason = _claim_holder_verdict(ref_type, ref_key)
+                reason = _claim_holder_verdict(ref_type, ref_key, claimant=payment.pk)
                 if reason or attempt:
                     raise PaymentError(
                         409, "error.409.reference_not_payable", f"{ref_type}:{ref_key}",
@@ -706,15 +712,17 @@ def _insert_claim(payment, ref_type: str, ref_key: str) -> None:
                                          payment=payment)
 
 
-def _claim_holder_verdict(ref_type: str, ref_key: str) -> str:
+def _claim_holder_verdict(ref_type: str, ref_key: str, *, claimant=None) -> str:
     """Why the reference cannot be claimed now, or ``""`` to try again.
 
     The holder's row is locked first (the order every status change takes:
     payment row, then its claim), then read as committed: ``created`` /
     ``pending`` is ``payment_in_progress``; ``succeeded`` and not refunded in
-    full is ``paid``. Anything else ended without releasing its claim (a
-    release older than the claim): the claim is deleted here, in the caller's
-    transaction. A claim already gone answers ``""`` as well.
+    full (:func:`_captured_minor`) is ``paid``. A holder that ended does not
+    free the reference while any other payment for it (besides *claimant*)
+    is paid: ``paid`` too. Otherwise the holder ended without releasing its
+    claim (a release older than the claim): the claim is deleted here, in
+    the caller's transaction. A claim already gone answers ``""`` as well.
     """
     from .models import Payment, PaymentReferenceClaim
 
@@ -728,10 +736,70 @@ def _claim_holder_verdict(ref_type: str, ref_key: str) -> str:
     if holder is not None:
         if holder.status in _OPEN:
             return CLAIM_IN_PROGRESS
-        if holder.status == "succeeded" and holder.refunded_minor < holder.amount_minor:
+        if holder.status == "succeeded" and holder.refunded_minor < _captured_minor(holder):
             return CLAIM_PAID
+    if _paid_elsewhere(ref_type, ref_key, besides=claimant):
+        return CLAIM_PAID
     PaymentReferenceClaim.objects.filter(pk=claim_pk, payment_id=holder_pk).delete()
     return ""
+
+
+def _captured_minor(payment) -> int:
+    """What the payment actually took: the provider's measured amount when
+    it said one (an overpayment counts), else the asked amount."""
+    if payment.provider_amount_minor is not None:
+        return payment.provider_amount_minor
+    return payment.amount_minor
+
+
+def _paid_elsewhere(ref_type: str, ref_key: str, *, besides=None) -> bool:
+    """A payment for the reference (other than *besides*) succeeded and is
+    not refunded in full — whether or not it holds the claim (paid before
+    the claim existed, or a claim taken by another payment meanwhile)."""
+    from django.db.models import F
+    from django.db.models.functions import Coalesce
+
+    from .models import Payment, PaymentItem
+
+    ids = PaymentItem.objects.filter(reference_type=ref_type, reference_key=ref_key
+                                     ).values_list("payment_id", flat=True)
+    paid = Payment.objects.filter(pk__in=ids, status="succeeded").exclude(pk=besides)
+    return paid.filter(refunded_minor__lt=Coalesce(F("provider_amount_minor"),
+                                                    F("amount_minor"))).exists()
+
+
+def _reclaim(payment) -> None:
+    """A payment that ended unpaid turned out paid (a late success): take its
+    references back, under its row lock (held by the caller), each INSERT
+    in its own savepoint. A claim whose holder ended is collected once; a
+    reference another live or paid payment holds stays with it — the late
+    success is flagged for a person, and that payment as a repeat when it
+    succeeds."""
+    pairs = sorted(set(payment.items.values_list("reference_type", "reference_key")))
+    for ref_type, ref_key in pairs:
+        if allows_repeat_payments(ref_type):
+            continue
+        for _attempt in range(2):
+            try:
+                with transaction.atomic():
+                    _insert_claim(payment, ref_type, ref_key)
+                break
+            except IntegrityError:
+                if _holds_claim(payment, ref_type, ref_key):
+                    break
+                if _claim_holder_verdict(ref_type, ref_key, claimant=payment.pk):
+                    logger.error(
+                        "billing: payment %s succeeded late; reference %s:%s is held by "
+                        "another payment — left with it, a person reconciles the pair",
+                        payment.pk, ref_type, ref_key)
+                    break
+
+
+def _holds_claim(payment, ref_type: str, ref_key: str) -> bool:
+    from .models import PaymentReferenceClaim
+
+    return PaymentReferenceClaim.objects.filter(
+        reference_type=ref_type, reference_key=ref_key, payment_id=payment.pk).exists()
 
 
 def _release_claims(payment) -> None:
@@ -1608,6 +1676,7 @@ def _decide(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]
         payment.status = "succeeded"
         payment.succeeded_at = timezone.now()
         payment.next_check_at = None
+        _reclaim(payment)
         _take_review(payment, REVIEW_LATE_SUCCESS)
         mismatch = _mismatch(payment, snapshot)
         if mismatch and _flag_review(payment, mismatch, source, pstatus, target):
@@ -2266,7 +2335,7 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
         else:
             if payment.status != "succeeded":
                 raise PaymentError(409, "error.409.payment_not_refundable")
-            taken = payment.provider_amount_minor if payment.provider_amount_minor is not None else payment.amount_minor
+            taken = _captured_minor(payment)
             open_refunds = sum(
                 PaymentRefund.objects.filter(payment=payment)
                 .exclude(status=RefundStatus.FAILED)
@@ -2416,7 +2485,7 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
             measured = result.amount_minor if result is not None else None
             amount = refund.amount_minor if measured is None else int(measured)
             payment.refunded_minor += amount
-            if payment.refunded_minor >= payment.amount_minor:
+            if payment.refunded_minor >= _captured_minor(payment):
                 _release_claims(payment)
             fields = ["refunded_minor", "updated_at"]
             events = [EVENT_REFUNDED]

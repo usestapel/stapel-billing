@@ -47,6 +47,27 @@
   send. Keep the window short, and look at payments flagged
   `resubmit_rejected` that ended `expired` in it: a provider object that
   turns up later still raises `late_submit` / `late_success`.
+- After `migrate` applies `0016_payment_reference_claim` and the new code
+  serves, run `manage.py billing_backfill_reference_claims` (dry-run
+  first; it can run again at any time). Payments that were open before
+  the upgrade hold no claim until it runs, so a second payer could still
+  start a payment for their references. Payments a 0.28.x pod writes
+  during a rolling deploy hold none either: run it once more after the
+  last old pod is gone.
+- `409 reference_not_payable` now comes in two shapes of `params`: the
+  host's quote refused an item (`params.items`, as before), or another
+  payment holds the reference (`params.reason` `payment_in_progress` or
+  `paid`, `params.reference_type`, `params.reference_key`). A client must
+  understand both and tell `payment_in_progress` (wait, or go back to the
+  open payment) from `paid` (nothing to pay).
+- `record_refund_outcome`, `record_payment_outcome` and
+  `attach_provider_object` act on a person's word: billing measures
+  nothing for the first two and only the object named by the person for
+  the third. Give them to the people who check the provider, and keep
+  the `actor` / `note` they write: those rows are the only record of why
+  money was taken as not paid. `close_stuck_payment` and
+  `close_stuck_refund` measure first and close only on the provider's own
+  answer.
 
 ### Added — route off-switch axes
 
@@ -278,10 +299,27 @@ paid"; without one it keeps its state and goes to review.
   both payments were created and the second success only raised
   `repeat_reference_payment` after the money moved.
 - The claim is released when its payment ends `failed` / `cancelled` /
-  `expired` or is refunded in full (a partial refund keeps it). A claim whose
-  holder ended without releasing it is collected under the holder's row lock
-  by the next payment that needs the reference, which then retries its
-  INSERT once.
+  `expired` or is refunded in full — in full meaning the sum the provider
+  actually took (`provider_amount_minor` when it measured one, so an
+  overpayment keeps the reference until it is back too; a partial refund
+  keeps it). A claim whose holder ended without releasing it is collected
+  under the holder's row lock by the next payment that needs the
+  reference, which then retries its INSERT once.
+- A paid reference stays paid whoever holds the claim: a reference with
+  any succeeded payment not refunded in full is refused as `paid`, also
+  when no claim exists (a payment from before the upgrade) or an ended
+  payment holds a stale one.
+- A late success (a payment that ended unpaid and then turned out paid)
+  takes its reference back under its row lock. Before, it left the
+  reference free and a second payer could pay it again. A reference
+  another live or paid payment took meanwhile stays with that payment; the
+  late success is flagged `late_success` and the other payment
+  `repeat_reference_payment` when it succeeds.
+- `manage.py billing_backfill_reference_claims [--dry-run]` claims the
+  references of open payments written before the upgrade, oldest first;
+  a reference already claimed by another payment is reported
+  (`contested`) and left. Paid and ended payments are not claimed (see
+  above). Idempotent.
 - The same payer's replay with the same idempotency key still answers with
   the same payment. Types with `allow_repeat_payments: true` are not claimed.
 - Migration `0016_payment_reference_claim`: one new table, nothing else
