@@ -188,6 +188,21 @@ def test_a_create_whose_answer_cannot_be_tied_now_stays_an_intent(setup, monkeyp
     assert len(STATE.objects) == 1
 
 
+def test_a_rejected_resend_of_an_unapplied_create_keeps_the_intent(setup, monkeypatch):
+    """The provider made the object but its answer was not applied; the
+    re-send is rejected. That rejection says nothing about the object the
+    first send made: the intent stays (resubmit_rejected), never failed —
+    a failed payment whose object is then paid would be paid and hidden."""
+    _losing(monkeypatch, "_apply_snapshot_once", 2)
+    p, _ = _create()
+    monkeypatch.undo()
+    STATE.fail_next = ["reject"]
+    again, _ = _create()
+    again = Payment.objects.get(pk=p.pk)
+    assert (again.status, again.provider_ref, again.review_reason) == (
+        "created", "", "resubmit_rejected")
+
+
 # ─── Refunds and a person's records ──────────────────────────────────
 
 
