@@ -91,7 +91,13 @@ paid"; without one it keeps its state and goes to review.
   finds the object final (`payment.review_cleared`, `cleared_by:
   measurement`, history `poll_measured`) or by `resolve_review`.
 - An open payment with a provider object that an older release stopped
-  polling (no schedule, no tail, no stop evidence) is taken into the tail.
+  polling (no schedule, no stop evidence) is taken into the tail, also one
+  that had already entered it (a 0.28.0 worker clears the schedule of a
+  tail row during a rolling deploy or after a rollback, and leaves
+  `poll_tail_at`). Past the end of its tail such a row is given up at once
+  when the answer is still not final (`poll_gave_up`), instead of staying
+  unpolled and unflagged. A payment whose `poll_gave_up` a person resolved
+  stays out of the poll.
 - Refunds: `PaymentRefund.next_check_at` schedules every look after the
   first (a refund with none, such as one written by 0.28.0, is polled by its
   age as before). Past the horizon a pending refund enters the same tail
@@ -100,8 +106,9 @@ paid"; without one it keeps its state and goes to review.
   provider's idempotence window, it stays pending, records
   `PaymentRefund.poll_gave_up_at` and flags its payment `poll_gave_up`,
   owed by that refund until it is measured final. `last_error =
-  "poll_stopped"` is no longer written; a refund that carries it from an
-  older release is still not polled.
+  "poll_stopped"` is no longer written. A pending refund that carries it
+  from an older release is still not polled; the poll records its stop
+  (`poll_gave_up_at`) and flags its payment `poll_gave_up`.
 - A re-submit of a lost create that the provider rejects (a payment intent
   whose earlier submit went unanswered; a pending refund re-sent by the
   polling job or a replay) no longer marks the row failed: the provider may

@@ -1628,9 +1628,11 @@ def _schedule_next_check(payment, now) -> str:
             )
         payment.next_check_at = now + timedelta(seconds=tail_interval)
         return _ENTERED_TAIL if entered else ""
-    was_polled = payment.next_check_at is not None
+    stopped = payment.next_check_at is None
     payment.next_check_at = None
-    if not was_polled:
+    if stopped and (payment.poll_gave_up_at is not None or _resolved_in_tail(payment)):
+        # Recorded already, or a person ended that review: it stays stopped.
+        # A row an older release stopped without a record is given up now.
         return ""
     logger.error(
         "billing: payment %s still %s without a final answer at the end of its polling "
@@ -1639,6 +1641,12 @@ def _schedule_next_check(payment, now) -> str:
     )
     payment.poll_gave_up_at = payment.poll_gave_up_at or now
     return _GAVE_UP
+
+
+def _resolved_in_tail(payment) -> bool:
+    """A person resolved the payment's review after it entered its tail."""
+    return bool(payment.poll_tail_at is not None and payment.status_changes.filter(
+        reason=OPERATOR_RESOLVED, created_at__gte=payment.poll_tail_at).exists())
 
 
 def _poll_stop_events(payment, stop: str, source: str) -> list:
@@ -1910,7 +1918,10 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
     tail, ``Payment.poll_tail_at``; refunds by age), up to
     ``PAYMENT_POLL_TAIL_BATCH`` per run, payments first; an open payment
     with a provider object that an older release stopped polling (no
-    schedule, no tail, no stop evidence) is taken into the tail.
+    schedule, no stop evidence, with or without a tail) is taken into the
+    tail, and given up at once when its tail has ended. A pending refund an
+    older release stopped (``poll_stopped``) gets its stop recorded and its
+    payment flagged ``poll_gave_up``.
     ``PAYMENT_POLL_BUDGET_SECONDS`` bounds the run; the report says
     ``truncated`` when a bound stopped it, so a run that is busy and one
     that is hung are told apart in the log line. Refuses once, up front,
@@ -1942,10 +1953,9 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
     live = list(measured.filter(poll_tail_at__isnull=True)[: scan + 1])
     tail = list(measured.filter(poll_tail_at__isnull=False)[: tail_batch + 1])
     if len(tail) <= tail_batch:
-        tail += list(Payment.objects.filter(
-            next_check_at__isnull=True, status__in=_OPEN, poll_tail_at__isnull=True,
-            poll_gave_up_at__isnull=True).exclude(provider_ref="")
-            .order_by("created_at")[: tail_batch + 1 - len(tail)])
+        tail += list(_stopped_without_record()
+                     .order_by("created_at")[: tail_batch + 1 - len(tail)])
+    _adopt_stopped_refunds(scan)
     truncated = len(waiting) > scan or len(live) > scan
     waiting, live = waiting[:scan], live[:scan]
     report = {"due": len(waiting) + len(live), "checked": 0, "changed": 0, "unavailable": 0,
@@ -1992,6 +2002,36 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)
     logger.info("billing.poll_payments: %s", report)
     return report
+
+
+def _stopped_without_record():
+    """Open payments with a provider object that nothing polls and nothing
+    records as stopped: an older release cleared the schedule (at its
+    horizon, or of a row already in the tail). A payment whose review a
+    person resolved inside its tail stays stopped."""
+    from django.db.models import Exists, OuterRef
+
+    from .models import Payment, PaymentStatusChange
+
+    resolved = PaymentStatusChange.objects.filter(
+        payment_id=OuterRef("pk"), reason=OPERATOR_RESOLVED,
+        created_at__gte=OuterRef("poll_tail_at"))
+    return (Payment.objects.filter(next_check_at__isnull=True, status__in=_OPEN,
+                                   poll_gave_up_at__isnull=True)
+            .exclude(provider_ref="").exclude(Exists(resolved)))
+
+
+def _adopt_stopped_refunds(limit: int) -> None:
+    """Pending refunds an older release stopped (``last_error =
+    "poll_stopped"``) without recording the stop: record it now
+    (``poll_gave_up_at``) and flag their payments ``poll_gave_up``. They are
+    not polled again; a person measures them (``close_stuck_refund``)."""
+    from .models import PaymentRefund, RefundStatus
+
+    for refund in PaymentRefund.objects.filter(
+            status=RefundStatus.PENDING, last_error=REFUND_POLL_STOPPED,
+            poll_gave_up_at__isnull=True).order_by("created_at")[:limit]:
+        _give_up_refund(refund, "an older release stopped polling it", SOURCE_POLL)
 
 
 def _ask_payments(rows, limit: int, report: dict, over_budget, *, tail: bool = False) -> int:

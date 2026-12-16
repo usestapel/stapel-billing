@@ -298,6 +298,79 @@ def test_an_open_payment_an_older_release_stopped_is_taken_into_the_tail(setup, 
     assert [n for n, _ in _facts(events)] == ["payment.completed"]
 
 
+def _stopped_in_the_tail_by_an_older_release(clock):
+    """A 0.28.0 worker met a row already in the tail and cleared its
+    schedule (it does not know ``poll_tail_at``, so the column stays)."""
+    p, _ = _create()
+    _run(clock, GIVE_UP + 1800)
+    assert Payment.objects.get(pk=p.pk).poll_tail_at is not None
+    Payment.objects.filter(pk=p.pk).update(next_check_at=None)
+    clock.advance(TAIL + 3 * TAIL_INTERVAL)
+    return p
+
+
+def test_a_tail_row_an_older_release_stopped_is_still_measured(setup, clock, events):
+    p = _stopped_in_the_tail_by_an_older_release(clock)
+    STATE.set_status(p.provider_ref, "succeeded")
+    payments.poll_payments()
+    row = Payment.objects.get(pk=p.pk)
+    assert (row.status, row.needs_review) == ("succeeded", False)
+    assert [n for n, _ in _facts(events)] == ["payment.completed"]
+
+
+def test_a_tail_row_an_older_release_stopped_past_its_end_is_given_up(setup, clock, events):
+    p = _stopped_in_the_tail_by_an_older_release(clock)
+    payments.poll_payments()
+    row = Payment.objects.get(pk=p.pk)
+    assert (row.status, row.needs_review, row.review_reason) == ("pending", True, "poll_gave_up")
+    assert row.poll_gave_up_at is not None and row.next_check_at is None
+    assert len(_facts(events, "payment.needs_review")) == 1
+    _run(clock, 3 * TAIL_INTERVAL)
+    payments.refresh_payment(Payment.objects.get(pk=p.pk))      # still pending
+    assert len(_facts(events, "payment.needs_review")) == 1
+    stops = PaymentStatusChange.objects.filter(payment_id=p.pk, reason="poll_gave_up")
+    assert stops.count() == 1                         # recorded once, not per look
+
+
+def test_a_tail_row_an_older_release_stopped_inside_the_tail_is_polled_again(setup, clock):
+    p, _ = _create()
+    _run(clock, GIVE_UP + 1800)
+    Payment.objects.filter(pk=p.pk).update(next_check_at=None)
+    clock.advance(TAIL_INTERVAL)
+    payments.poll_payments()
+    row = Payment.objects.get(pk=p.pk)
+    assert row.next_check_at is not None and not row.needs_review
+
+
+def test_a_resolved_poll_gave_up_is_not_raised_again_by_the_poll(setup, clock, events):
+    p, _ = _create()
+    _run(clock, GIVE_UP + TAIL + 2 * TAIL_INTERVAL)
+    payments.resolve_review(p, actor="ops-1", note="checked at the provider")
+    STATE.calls.clear()
+    _run(clock, 3 * TAIL_INTERVAL)
+    assert not [c for c in STATE.calls if c["op"] == "fetch"]     # a person stopped it
+    payments.refresh_payment(Payment.objects.get(pk=p.pk))       # still pending
+    row = Payment.objects.get(pk=p.pk)
+    assert (row.needs_review, row.poll_gave_up_at) == (False, None)
+    assert len(_facts(events, "payment.needs_review")) == 1
+
+
+def test_a_refund_an_older_release_stopped_flags_its_payment(setup, clock, events):
+    p = _paid(clock)
+    refund = _refund(p)
+    PaymentRefund.objects.filter(pk=refund.pk).update(next_check_at=None,
+                                                      last_error=payments.REFUND_POLL_STOPPED)
+    STATE.calls.clear()
+    payments.poll_payments()
+    refund.refresh_from_db()
+    assert refund.poll_gave_up_at is not None and refund.status == "pending"
+    row = Payment.objects.get(pk=p.pk)
+    assert (row.needs_review, row.review_reason) == (True, "poll_gave_up")
+    assert not [c for c in STATE.calls if c["op"] == "fetch_refund"]
+    _run(clock, 2 * H)
+    assert len(_facts(events, "payment.needs_review")) == 1
+
+
 def test_tail_refunds_share_the_tail_budget(setup, clock):
     first = _paid(clock)
     _refund(first)

@@ -749,8 +749,11 @@ unmeasured counts against the customer.
   the live refunds — at most `PAYMENT_POLL_TAIL_BATCH` (20) of them,
   payments first, so a tail backlog never delays a live row and live rows
   never take the tail's slots. An open payment with a provider object that
-  an older release stopped polling (no schedule, no tail, no stop
-  evidence) is taken into the tail.
+  an older release stopped polling (no schedule, no stop evidence) is taken
+  into the tail, whether or not it had entered one: one whose tail has
+  already ended is given up at once if the answer is still not final
+  (`poll_gave_up`). A payment whose `poll_gave_up` a person resolved stays
+  out of the poll.
 - **Inside the tail** the usual rules apply to every answer: a final unpaid
   answer fails the payment (`payment.failed`) or the refund
   (`payment.refund_failed`); a success completes it (`payment.completed`,
@@ -786,15 +789,18 @@ unmeasured counts against the customer.
   provider's refund carries our refund id as its idempotence key). The
   first submit's rejection still fails the row.
 - **Durable evidence, never `last_error`.** `last_error = "poll_stopped"`
-  is no longer written; a refund that carries it from an older release is
-  still not polled.
+  is no longer written. A pending refund that carries it from an older
+  release is not polled again: the poll records its stop
+  (`PaymentRefund.poll_gave_up_at`) and flags its payment `poll_gave_up`.
 
 Known limits: during a rolling deploy a 0.28.0 worker stops a row at its
-horizon (an open one is taken into the tail by the next 0.29 run; a late
-row or re-measurement it stopped stays stopped) and expires an intent whose
-re-submit was rejected. A payment intent with no provider answer still ends
-by expiry at its bound (`provider_unconfirmed`): it has no provider object
-to measure.
+horizon, also one already in the tail (an open one is taken back into the
+tail by the next 0.29 run, or given up there when its tail has ended; a
+late row or re-measurement it stopped stays stopped), stops a pending
+refund as `poll_stopped` (the next 0.29 run flags its payment), and expires
+an intent whose re-submit was rejected. A payment
+intent with no provider answer still ends by expiry at its bound
+(`provider_unconfirmed`): it has no provider object to measure.
 
 ### Provider interface additions (`providers/base.py`)
 
