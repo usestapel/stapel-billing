@@ -217,7 +217,21 @@ paid"; without one it keeps its state and goes to review.
   payment ends with `payment.failed` (`status_reason`
   `recorded_by_operator`) and releases its claim, so the next payer goes
   through.
-- Both clear the review the object owed with `cleared_by: operator` (actor
+- Such an intent whose provider does hold an object (the first submit's
+  answer was lost) kept its reference until a callback named it.
+  `payments.attach_provider_object(payment, *, provider_ref, actor,
+  note="")` measures the object the person found (`fetch_payment` through
+  the payment's desk) and ties it only when it names the payment and holds
+  its amount and currency; it is applied as `refresh_payment` applies a
+  measurement (an unpaid final frees the reference, `succeeded` completes
+  the payment, an open one is polled), the `resubmit_rejected` /
+  `poll_gave_up` clears with `cleared_by: operator`, and a history row
+  `operator_attached` plus a journal row `operator_attach` (with the
+  `provider_ref`) record it. Refused (`PaymentNotClosable`) as `not_open`,
+  `has_provider_object`, `unmeasured`, `foreign_object` or
+  `amount_mismatch`. `attach_provider_object` and `OPERATOR_ATTACHED` join
+  `payments.__all__`; `apply_snapshot` takes an `operator` keyword for it.
+- Both records clear the review the object owed with `cleared_by: operator` (actor
   and note) and write a history row (`refund_operator_recorded` /
   `operator_recorded`, source `operator`, `actor`, `note`). Both refuse
   (`RefundNotClosable` / `PaymentNotClosable`) as `not_open`,

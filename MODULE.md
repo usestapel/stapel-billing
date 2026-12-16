@@ -817,10 +817,11 @@ unmeasured counts against the customer.
   expired; a refund stays `pending` and is not re-sent), records
   `poll_gave_up_at` and the payment is flagged `resubmit_rejected`
   (`resolution: manual`). A payment's clears when its provider object turns
-  up (a callback naming the payment id ties it, cleared by `measurement`),
-  or when a person who found none at the provider records the intent
-  unpaid with `record_payment_outcome` (below), which also releases its
-  reference claim; a refund's when a person checked the provider (the
+  up (a callback naming the payment id ties it, cleared by `measurement`;
+  or a person attaches it with `attach_provider_object`, below, cleared by
+  `operator`), or when a person who found none at the provider records the
+  intent unpaid with `record_payment_outcome` (below), which also releases
+  its reference claim; a refund's when a person checked the provider (the
   provider's refund carries our refund id as its idempotence key) and
   recorded it failed with `record_refund_outcome` (below), which also frees
   its amount; `resolve_review` ends the review only. The
@@ -1014,6 +1015,34 @@ payment id ties it. Refused with `PaymentNotClosable` `reason` `not_open`,
 `has_provider_object` (measure it with `close_stuck_payment`) or
 `not_stopped` (billing still submits it or expires it at its bound);
 `ValueError` without an actor or for another outcome.
+
+When the provider does hold an object for such a payment (its first
+submit created one and the answer was lost), recording it unpaid is wrong
+— the provider may be taking the money. A person who found the object at
+the provider attaches it:
+`payments.attach_provider_object(payment, *, provider_ref, actor, note="")`.
+Billing measures it first (`fetch_payment` through the payment's desk,
+source `operator`) and ties it only when the object names this payment
+(`metadata.payment_id`, which is also the idempotence key every submit
+sends) and holds the payment's amount and currency. The measurement is
+then applied as `refresh_payment` applies one, under the payment row lock
+that the claim release follows (payment, then claim): final "not paid"
+ends the payment and frees its reference, `succeeded` completes it, an
+open object is polled on the usual path. The `resubmit_rejected` /
+`poll_gave_up` the payment owed clears either way (`cleared_by:
+operator`, with `actor` and `note`): the object is known now. A history
+row `operator_attached` (source `operator`, `actor`, `note`,
+`provider_status`) and a journal row (`PaymentProviderEvent`, event
+`operator_attach`, the `provider_ref`, the actor in `reason`) record who
+attached what; a refused attach is journalled too. Refused with
+`PaymentNotClosable` `reason` `not_open`, `has_provider_object` (measure
+it with `close_stuck_payment`), `unmeasured` (the provider, the merchant
+resolver or the desk could not answer), `foreign_object` (the object names
+another payment or none, or another account) or `amount_mismatch` (another
+amount or currency); `ValueError` without an actor or a `provider_ref`.
+Billing does not look for such an object by itself: the provider
+interface fetches by the provider's id only, and a re-submit the provider
+rejected is not repeated.
 
 `payment.needs_review` carries `resolution` (`payments.REVIEW_RESOLUTION`):
 `automatic` for `desk_changed` (clears by itself), `manual` for every other

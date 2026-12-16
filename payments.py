@@ -50,7 +50,7 @@ import hashlib
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Iterable, Mapping, Optional
@@ -194,6 +194,9 @@ REFUND_OPERATOR_RECORDED = "refund_operator_recorded"
 #: unpaid (``record_payment_outcome``); the ``status_reason`` it ends with.
 OPERATOR_RECORDED = "operator_recorded"
 RECORDED_BY_OPERATOR = "recorded_by_operator"
+#: History reason of a person attaching the provider object of a payment
+#: that lost its create answer (``attach_provider_object``).
+OPERATOR_ATTACHED = "operator_attached"
 #: History reason of a ``poll_gave_up`` / ``resubmit_rejected`` cleared by a
 #: measurement that left no object owing it.
 POLL_MEASURED = "poll_measured"
@@ -1368,7 +1371,7 @@ def _lock_reference_peers(payment_id) -> None:
 
 
 def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
-                   merchant: Optional[Merchant] = None) -> str:
+                   merchant: Optional[Merchant] = None, operator: Optional[tuple] = None) -> str:
     """Apply one MEASURED provider object to the payment. Returns the outcome.
 
     Outcomes: ``applied`` (status moved), ``duplicate`` (same status),
@@ -1376,7 +1379,12 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
     (a contradiction raised the review flag), ``conflict`` (a second
     failure-kind terminal; recorded, not applied), ``capture`` (the
     provider holds the money and the policy asks to capture), ``rejected``
-    (the object is not this payment's).
+    (the object is not this payment's). With *operator* (``(actor, note)``,
+    from :func:`attach_provider_object`) the payment must still be open and
+    without a provider object under the lock (else ``not_open`` /
+    ``has_provider_object``, nothing applied), a review the object settles
+    clears as ``operator``, and an ``operator_attached`` history row is
+    written in the same transaction.
     """
     from .models import Payment
 
@@ -1384,6 +1392,12 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
         if snapshot.status == "succeeded":
             _lock_reference_peers(payment_id)
         payment = Payment.objects.select_for_update().get(pk=payment_id)
+        if operator is not None:
+            if payment.status not in _OPEN:
+                return "not_open"
+            if payment.provider_ref:
+                return "has_provider_object"
+        before = payment.status
         if snapshot.payment_id and snapshot.payment_id != str(payment.id):
             return "rejected"
         if payment.provider_ref and snapshot.provider_ref and payment.provider_ref != snapshot.provider_ref:
@@ -1436,7 +1450,10 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
             events += _poll_stop_events(payment, _schedule_next_check(payment, now), source)
         else:
             payment.next_check_at = None
-        cleared += _clear_stop_review(payment, source)
+        cleared += _clear_stop_review(payment, source, by=operator)
+        if operator is not None:
+            _record_change(payment, before, payment.status, False, OPERATOR_ATTACHED, source,
+                           snapshot.provider_status, actor=operator[0], note=operator[1])
         payment.save()
         _emit_facts(payment, cleared + events)
     if outcome == "capture":
@@ -2819,7 +2836,9 @@ class PaymentNotClosable(Exception):
     still answers open), ``paid`` (the provider took the money: the answer
     is applied as such). From ``record_payment_outcome`` also
     ``has_provider_object`` (there is one to measure: ``close_stuck_payment``)
-    and ``not_stopped`` (billing still submits or expires it)."""
+    and ``not_stopped`` (billing still submits or expires it); from
+    ``attach_provider_object`` also ``foreign_object`` (the object is not
+    this payment's) and ``amount_mismatch`` (it holds another sum)."""
 
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(f"{reason}: {detail}" if detail else reason)
@@ -3079,6 +3098,99 @@ def record_payment_outcome(payment, *, actor: str, note: str = "", outcome: str)
     return row
 
 
+def attach_provider_object(payment, *, provider_ref: str, actor: str, note: str = ""):
+    """A person attaches the provider object of an open payment that lost
+    its create answer. Returns the payment.
+
+    For a payment without a provider object whose provider holds one: the
+    first submit created it and its answer never came (an intent whose
+    re-submit was rejected keeps its reference claimed until then). The
+    person found *provider_ref* at the provider; billing measures it
+    (``fetch_payment`` through the payment's desk, source ``operator``) and
+    attaches nothing it has not measured. The object is tied only when it
+    names this payment (``metadata.payment_id`` — also the idempotence key
+    every submit sends) and holds the payment's amount and currency. It is
+    then applied as ``refresh_payment`` applies a measurement, under the
+    payment row lock that a claim release follows (payment, then claim):
+    final "not paid" ends the payment and frees its reference, ``succeeded``
+    completes it, an open object is polled on the usual path. The
+    ``resubmit_rejected`` / ``poll_gave_up`` the payment owed clears
+    (``cleared_by: operator``, *actor*, *note*) — the object is known now.
+    A history row ``operator_attached`` (source ``operator``, *actor*,
+    *note*, ``provider_status``) and a journal row (``operator_attach``,
+    the *provider_ref*) record who attached what.
+
+    Raises :class:`PaymentNotClosable` with ``not_open`` (final already),
+    ``has_provider_object`` (measure it: :func:`close_stuck_payment`),
+    ``unmeasured`` (the provider, the merchant or the desk could not
+    answer for it), ``foreign_object`` (it names another payment, none, or
+    another account) or ``amount_mismatch`` (another amount or currency);
+    ``ValueError`` without an *actor* or a *provider_ref*;
+    :class:`ProviderCallInTransaction` inside a caller's transaction.
+    """
+    from .models import Payment
+
+    actor = str(actor or "").strip()
+    if not actor:
+        raise ValueError("attach_provider_object needs the actor who found the object")
+    provider_ref = str(provider_ref or "").strip()
+    if not provider_ref:
+        raise ValueError("attach_provider_object needs the provider object's id")
+    note = str(note or "").strip()
+    _refuse_inside_transaction("attach_provider_object")
+    row = Payment.objects.get(pk=getattr(payment, "pk", payment))
+    if row.status not in _OPEN:
+        raise PaymentNotClosable("not_open", f"payment {row.pk} is {row.status}")
+    if row.provider_ref:
+        raise PaymentNotClosable(
+            "has_provider_object",
+            f"payment {row.pk} has provider object {row.provider_ref}: measure it with "
+            "close_stuck_payment")
+
+    def refuse(reason: str, detail: str, status: str = ""):
+        _journal(row.provider, row, provider_ref, "operator_attach", SOURCE_OPERATOR, None,
+                 False, "refused", f"{reason}: {detail} (by {actor})", status)
+        raise PaymentNotClosable(reason, detail)
+
+    try:
+        merchant = _caller_merchant(row.scope_key)
+    except MerchantResolverFailed:
+        refuse("unmeasured", "the merchant resolver failed")
+    if _desk_changed(row, merchant):
+        _desk_mismatch(row.id, SOURCE_OPERATOR)
+        refuse("unmeasured", "the merchant's desk differs")
+    if merchant is None:
+        refuse("unmeasured", "no merchant for the payment's scope")
+    _desk_matches(row, SOURCE_OPERATOR)
+    try:
+        snapshot = get_reference_provider(row.provider).fetch_payment(
+            merchant=merchant, provider_ref=provider_ref)
+    except (ProviderUnavailable, ProviderNotConfiguredError) as exc:
+        refuse("unmeasured", str(exc))
+    status = snapshot.provider_status
+    if snapshot.provider_ref and snapshot.provider_ref != provider_ref:
+        refuse("foreign_object", f"the provider answers for {snapshot.provider_ref}", status)
+    if snapshot.payment_id != str(row.pk):
+        refuse("foreign_object", f"object {provider_ref} names payment "
+                                 f"{snapshot.payment_id or 'none'}", status)
+    if snapshot.account_id and str(snapshot.account_id) != str(merchant.account_id):
+        refuse("foreign_object", f"object {provider_ref} is another account's", status)
+    if snapshot.amount_minor is None or snapshot.amount_minor != row.amount_minor:
+        refuse("amount_mismatch", f"object {provider_ref} holds {snapshot.amount_minor}", status)
+    if (snapshot.currency or "").upper() != row.currency:
+        refuse("amount_mismatch", f"object {provider_ref} is in {snapshot.currency}", status)
+    outcome = apply_snapshot(row.pk, replace(snapshot, provider_ref=provider_ref),
+                             source=SOURCE_OPERATOR, merchant=merchant, operator=(actor, note))
+    if outcome in ("not_open", "has_provider_object", "rejected"):
+        refuse("foreign_object" if outcome == "rejected" else outcome,
+               f"payment {row.pk} changed while it was measured", status)
+    _journal(row.provider, row, provider_ref, "operator_attach", SOURCE_OPERATOR, None, True,
+             outcome[:16], f"by {actor}"[:255], status)
+    logger.warning("billing: provider object %s attached to payment %s by %s (%s)",
+                   provider_ref, row.pk, actor, outcome)
+    return Payment.objects.get(pk=row.pk)
+
+
 # ─── Listing ──────────────────────────────────────────────────────────
 
 ORDERINGS = {
@@ -3227,6 +3339,7 @@ __all__ = [
     "MOCK_OUTCOMES",
     "MOCK_REFUND_OUTCOMES",
     "MerchantResolverFailed",
+    "OPERATOR_ATTACHED",
     "OPERATOR_CLOSED",
     "OPERATOR_RECORDED",
     "PAYMENT_RECORDED_OUTCOMES",
@@ -3261,6 +3374,7 @@ __all__ = [
     "minor_to_decimal",
     "poll_payments",
     "quote_items",
+    "attach_provider_object",
     "record_payment_outcome",
     "record_refund_outcome",
     "record_settlement",

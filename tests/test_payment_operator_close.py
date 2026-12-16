@@ -843,7 +843,7 @@ def test_an_attached_open_object_is_polled_and_owes_no_review(setup, events):
     with pytest.raises(payments.PaymentError):                      # still in progress
         _second_payer()
     STATE.set_status(ref, "failed")
-    payments.refresh_payment(p.pk)
+    payments.refresh_payment(Payment.objects.get(pk=p.pk))
     assert Payment.objects.get(pk=p.pk).status == "failed"
     second, created = _second_payer()
     assert created
