@@ -875,8 +875,11 @@ def test_a_late_success_never_dies_in_a_deadlock_with_a_create(settings, monkeyp
     assert (a.status, a.review_reason) == ("succeeded", "late_success"), a.status
     assert isinstance(errors[1], payments.PaymentError), (results, errors)
     assert errors[1].data["reason"] == "payment_in_progress"     # inv-2 is H's
-    assert any("lock" in r.getMessage() and str(a.pk) in r.getMessage()
-               for r in caplog.records), "the timeout left no trace"
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("lock wait timed out" in m and str(a.pk) in m for m in messages), \
+        "the timeout left no trace"
+    assert not any("lost a lock wait" in m for m in messages), \
+        "A died in the deadlock and was retried: the INSERT's wait was not bounded"
     assert _held_by(h, "inv-2")
     assert _refused(payer="u-4", key="k-d") == "paid"           # inv-1, claim or not
 

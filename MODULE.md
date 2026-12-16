@@ -493,13 +493,28 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
   (`late_success`) takes its claim back under its row lock, each INSERT in
   a savepoint; it collects a claim whose holder ended, and leaves one a
   live or paid payment took meanwhile (that payment is flagged
-  `repeat_reference_payment` when it succeeds).
+  `repeat_reference_payment` when it succeeds). It holds the row locks of
+  every payment on its references, so a create that claimed one of them
+  (uncommitted) and now waits for one of those rows would close a cycle:
+  each INSERT waits at most `PAYMENT_CLAIM_LOCK_TIMEOUT_MS` (Postgres
+  `lock_timeout` for that savepoint), then leaves the reference to the
+  create, logs an error, and the payment is still booked `succeeded`.
+- **Lost lock waits.** A deadlock victim or a lock timeout (SQLSTATE
+  `40P01` / `55P03`) rolls its transaction back whole; billing runs it once
+  more, and a second loss is `PaymentBusy` (nothing written). Callbacks
+  answer it 503, the poll counts it `unavailable` and reschedules, a create
+  refuses the claim step that lost twice as `payment_in_progress`, an
+  unapplied create answer leaves the intent for the next resume, an
+  unapplied refund answer leaves the refund pending. The operator calls
+  raise `PaymentBusy`: call again.
 - **Backfill.** `manage.py billing_backfill_reference_claims [--dry-run]`,
   run after deploying the release that adds the claim (and once more when
   the last 0.28.x pod is gone), claims the references of open payments
   written before it, oldest first, under each payment's row lock. A
-  reference another payment claims is reported as `contested` and left.
-  Paid and ended payments are not claimed. A rerun changes nothing.
+  reference another payment claims is reported as `contested` and left;
+  the contested lines are kept nowhere else, so save the output. A payment
+  whose claim waits past the lock timeout is reported `busy` and left (run
+  again). Paid and ended payments are not claimed. A rerun changes nothing.
 - **Decision.** The INSERT runs in a savepoint; on a conflict the holder's
   row is locked (`select_for_update`) and read in the same transaction.
   A holder that ended unpaid or was refunded in full loses its claim right

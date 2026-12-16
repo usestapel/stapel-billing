@@ -13,6 +13,10 @@ does not allow repeat payments, oldest payment first, under its row lock.
 A reference another payment already claims is reported (``contested``) and
 left with that payment; a person looks at the pair.
 
+Contested pairs are printed one per line and not kept anywhere else: save
+the output. A payment whose claim waits too long on another transaction
+(``busy``) is left as it was; run the command again.
+
 Paid payments are not claimed: a reference with a succeeded payment that
 is not refunded in full is refused as ``paid`` from the payment itself,
 claim or not. Ended payments must not hold their references.
@@ -34,42 +38,57 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         dry_run = bool(options.get("dry_run"))
-        claimed = contested = 0
+        claimed = contested = busy = 0
         open_ids = (Payment.objects.filter(status__in=payments._OPEN)
                     .order_by("created_at", "pk").values_list("pk", flat=True))
         for pk in list(open_ids):
-            with transaction.atomic():
-                payment = Payment.objects.select_for_update().filter(pk=pk).first()
-                if payment is None or payment.status not in payments._OPEN:
-                    continue
-                pairs = sorted(set(payment.items.values_list("reference_type",
-                                                             "reference_key")))
-                for ref_type, ref_key in pairs:
-                    if payments.allows_repeat_payments(ref_type):
-                        continue
-                    holder = (PaymentReferenceClaim.objects
-                              .filter(reference_type=ref_type, reference_key=ref_key)
-                              .values_list("payment_id", flat=True).first())
-                    if holder == payment.pk:
-                        continue
-                    if holder is not None:
-                        contested += 1
-                        self.stdout.write(
-                            f"contested {ref_type}:{ref_key}: payment {payment.pk} is open, "
-                            f"payment {holder} holds the claim")
-                        continue
-                    if dry_run:
-                        claimed += 1
-                        continue
-                    try:
-                        with transaction.atomic():
-                            payments._insert_claim(payment, ref_type, ref_key)
-                    except IntegrityError:
-                        contested += 1
-                        self.stdout.write(
-                            f"contested {ref_type}:{ref_key}: payment {payment.pk} is open, "
-                            "another payment claimed it meanwhile")
-                        continue
-                    claimed += 1
+            try:
+                with transaction.atomic():
+                    took, lines = self._claim(pk, dry_run)
+            except Exception as exc:
+                if not payments._lock_conflict(exc):
+                    raise
+                busy += 1
+                self.stdout.write(f"busy: payment {pk} lost a lock wait; nothing written, "
+                                  "run the command again")
+                continue
+            for line in lines:
+                self.stdout.write(line)
+            claimed += took
+            contested += len(lines)
         prefix = "dry run: " if dry_run else ""
-        self.stdout.write(f"{prefix}claimed {claimed}, contested {contested}")
+        self.stdout.write(f"{prefix}claimed {claimed}, contested {contested}, busy {busy}")
+
+    def _claim(self, pk, dry_run):
+        """Claim open payment *pk*'s references under its row lock: (claimed,
+        contested lines). A live create's claim not committed yet is waited
+        for at most ``PAYMENT_CLAIM_LOCK_TIMEOUT_MS``."""
+        took, lines = 0, []
+        payment = Payment.objects.select_for_update().filter(pk=pk).first()
+        if payment is None or payment.status not in payments._OPEN:
+            return took, lines
+        pairs = sorted(set(payment.items.values_list("reference_type", "reference_key")))
+        for ref_type, ref_key in pairs:
+            if payments.allows_repeat_payments(ref_type):
+                continue
+            holder = (PaymentReferenceClaim.objects
+                      .filter(reference_type=ref_type, reference_key=ref_key)
+                      .values_list("payment_id", flat=True).first())
+            if holder == payment.pk:
+                continue
+            if holder is not None:
+                lines.append(f"contested {ref_type}:{ref_key}: payment {payment.pk} is open, "
+                             f"payment {holder} holds the claim")
+                continue
+            if dry_run:
+                took += 1
+                continue
+            try:
+                with transaction.atomic(), payments._short_lock_wait():
+                    payments._insert_claim(payment, ref_type, ref_key)
+            except IntegrityError:
+                lines.append(f"contested {ref_type}:{ref_key}: payment {payment.pk} is open, "
+                             "another payment claimed it meanwhile")
+                continue
+            took += 1
+        return took, lines

@@ -53,7 +53,10 @@
   the upgrade hold no claim until it runs, so a second payer could still
   start a payment for their references. Payments a 0.28.x pod writes
   during a rolling deploy hold none either: run it once more after the
-  last old pod is gone.
+  last old pod is gone. It prints contested pairs (an open payment whose
+  reference another payment holds) one per line and keeps them nowhere
+  else: save the output, a person reconciles each pair. A payment it
+  reports `busy` was left as it was; run the command again.
 - `409 reference_not_payable` now comes in two shapes of `params`: the
   host's quote refused an item (`params.items`, as before), or another
   payment holds the reference (`params.reason` `payment_in_progress` or
@@ -315,11 +318,33 @@ paid"; without one it keeps its state and goes to review.
   another live or paid payment took meanwhile stays with that payment; the
   late success is flagged `late_success` and the other payment
   `repeat_reference_payment` when it succeeds.
+- A late success and a create claiming the same references no longer
+  deadlock into a 500. The late success holds the row locks of every
+  payment on its references; a create that already claimed one of them
+  (not committed yet) can wait for one of those rows while the late
+  success waits for its claim. The late success now waits at most
+  `PAYMENT_CLAIM_LOCK_TIMEOUT_MS` (Postgres `lock_timeout`, 200 ms by
+  default) per reference, then leaves the reference to the create (logged
+  as an error) and is booked `succeeded` and flagged `late_success` anyway;
+  the create is flagged `repeat_reference_payment` if it succeeds. A
+  create Postgres picks as the deadlock victim retries that claim once,
+  then answers `409 reference_not_payable` `payment_in_progress`.
+- A transaction that loses a lock wait (a deadlock victim, or past a lock
+  timeout) rolls back whole and runs once more; a second loss is
+  `payments.PaymentBusy`, nothing written. A provider callback answers it
+  with 503 (the provider redelivers), the poll counts the row
+  `unavailable` and asks again later, a create whose provider answer
+  cannot be tied returns the intent as it stands (the next resume ties the
+  same object), a refund whose answer cannot be applied stays pending and
+  is measured again. `record_payment_outcome` / `record_refund_outcome`
+  retry the same way and raise `PaymentBusy` on a second loss; the other
+  operator calls raise it from the measured answer they apply.
 - `manage.py billing_backfill_reference_claims [--dry-run]` claims the
   references of open payments written before the upgrade, oldest first;
   a reference already claimed by another payment is reported
   (`contested`) and left. Paid and ended payments are not claimed (see
-  above). Idempotent.
+  above). A payment whose claim waits past the lock timeout is reported
+  `busy` and left. Idempotent.
 - The same payer's replay with the same idempotency key still answers with
   the same payment. Types with `allow_repeat_payments: true` are not claimed.
 - Migration `0016_payment_reference_claim`: one new table, nothing else

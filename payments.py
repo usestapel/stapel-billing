@@ -308,6 +308,63 @@ class ProviderCallInTransaction(RuntimeError):
     """
 
 
+class PaymentBusy(RuntimeError):
+    """The payment's rows stayed busy: Postgres picked this transaction as a
+    deadlock victim, or its lock wait timed out — twice in a row. Nothing
+    was written (the transaction rolled back whole); ask again. A provider
+    callback answers it with 503 (the provider redelivers), the poll counts
+    it ``unavailable`` and reschedules the row."""
+
+
+#: SQLSTATEs of a lost lock wait: deadlock_detected, lock_not_available.
+_LOCK_CONFLICT_STATES = ("40P01", "55P03")
+
+
+def _lock_conflict(exc: BaseException) -> bool:
+    """*exc* is a deadlock or a lock timeout (Postgres), nothing else."""
+    from django.db import OperationalError
+
+    if not isinstance(exc, OperationalError):
+        return False
+    cause = exc.__cause__
+    state = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
+    return state in _LOCK_CONFLICT_STATES
+
+
+def _with_lock_retry(what: str, fn):
+    """Run *fn* (one whole transaction) once more when it lost a lock wait;
+    a second loss is :class:`PaymentBusy`. Inside an enclosing transaction
+    nothing can be retried here: the loss propagates to the outermost one."""
+    from django.db import OperationalError, connection
+
+    for attempt in range(2):
+        try:
+            return fn()
+        except OperationalError as exc:
+            enclosed = any(not getattr(b, "_from_testcase", False)
+                           for b in connection.atomic_blocks)
+            if not _lock_conflict(exc) or enclosed:
+                raise
+            if attempt:
+                logger.warning("billing: %s lost a lock wait twice; nothing written",
+                               what, exc_info=True)
+                raise PaymentBusy(f"{what}: lost a lock wait twice "
+                                  f"({type(exc.__cause__).__name__})") from exc
+            logger.info("billing: %s lost a lock wait; trying once more", what)
+
+
+def _lock_retried(fn):
+    """:func:`_with_lock_retry` around a call that is one transaction and
+    asks no provider (a person's record): re-run whole, it reads again."""
+    import functools
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        return _with_lock_retry(fn.__name__, lambda: fn(*args, **kwargs))
+
+    return run
+
+
 def _refuse_inside_transaction(what: str) -> None:
     from django.db import connections, router
 
@@ -679,7 +736,10 @@ def _claim_references(payment, pairs) -> None:
     unpaid or was refunded in full loses its claim and the INSERT is tried
     exactly once more. A second conflict refuses. References are claimed in
     sorted order, so two payments sharing several never wait on each other
-    crosswise.
+    crosswise. A step Postgres picks as a deadlock victim (a late success
+    holding the holder's row waits on this payment's earlier claim) rolls
+    back to its savepoint, its locks with it, and counts as a conflict:
+    tried once more, then ``payment_in_progress``.
     """
     for ref_type, ref_key in sorted(pairs):
         if allows_repeat_payments(ref_type):
@@ -691,18 +751,39 @@ def _claim_references(payment, pairs) -> None:
                       "reference_key": ref_key},
             )
         for attempt in range(2):
+            reason = _claim_step(payment, ref_type, ref_key)
+            if reason == "":
+                break
+            if reason != _CLAIM_AGAIN or attempt:
+                raise PaymentError(
+                    409, "error.409.reference_not_payable", f"{ref_type}:{ref_key}",
+                    data={"reason": CLAIM_IN_PROGRESS if reason == _CLAIM_AGAIN else reason,
+                          "reference_type": ref_type, "reference_key": ref_key},
+                )
+
+
+#: :func:`_claim_step`: the reference may be free on a second try.
+_CLAIM_AGAIN = "again"
+
+
+def _claim_step(payment, ref_type: str, ref_key: str) -> str:
+    """One try at the claim, in a savepoint: ``""`` claimed; the holder's
+    verdict (``payment_in_progress`` / ``paid``); or :data:`_CLAIM_AGAIN`
+    — a stale claim was collected, or the step lost a lock wait."""
+    try:
+        with transaction.atomic():
             try:
                 with transaction.atomic():
                     _insert_claim(payment, ref_type, ref_key)
-                break
+                return ""
             except IntegrityError:
-                reason = _claim_holder_verdict(ref_type, ref_key)
-                if reason or attempt:
-                    raise PaymentError(
-                        409, "error.409.reference_not_payable", f"{ref_type}:{ref_key}",
-                        data={"reason": reason or CLAIM_IN_PROGRESS,
-                              "reference_type": ref_type, "reference_key": ref_key},
-                    )
+                return _claim_holder_verdict(ref_type, ref_key) or _CLAIM_AGAIN
+    except Exception as exc:
+        if not _lock_conflict(exc):
+            raise
+        logger.warning("billing: payment %s lost a lock wait claiming %s:%s",
+                       payment.pk, ref_type, ref_key)
+        return _CLAIM_AGAIN
 
 
 def _insert_claim(payment, ref_type: str, ref_key: str) -> None:
@@ -775,23 +856,74 @@ def _reclaim(payment) -> None:
     again: the payment is not paid yet as committed); a reference another
     live or paid payment holds stays with it — the late
     success is flagged for a person, and that payment as a repeat when it
-    succeeds."""
+    succeeds.
+
+    The caller holds the row locks of every payment sharing a reference, so
+    a create claiming the same references (its claim not committed yet) can
+    be waiting for one of them while this INSERT waits for its claim. Each
+    try waits at most ``PAYMENT_CLAIM_LOCK_TIMEOUT_MS`` (Postgres
+    ``lock_timeout``, set for the try's savepoint only); past it the
+    reference is left to that create, as above. The payment is booked paid
+    either way."""
     pairs = sorted(set(payment.items.values_list("reference_type", "reference_key")))
     for ref_type, ref_key in pairs:
         if allows_repeat_payments(ref_type):
             continue
         for _attempt in range(2):
             try:
-                with transaction.atomic():
-                    _insert_claim(payment, ref_type, ref_key)
+                with transaction.atomic(), _short_lock_wait():
+                    try:
+                        with transaction.atomic():
+                            _insert_claim(payment, ref_type, ref_key)
+                        claimed, held = True, False
+                    except IntegrityError:
+                        claimed, held = False, bool(_claim_holder_verdict(ref_type, ref_key))
+            except Exception as exc:
+                if not _lock_conflict(exc):
+                    raise
+                logger.error(
+                    "billing: payment %s succeeded late; reference %s:%s is being claimed "
+                    "by another payment (lock wait timed out) — left with it, a person "
+                    "reconciles the pair", payment.pk, ref_type, ref_key)
                 break
-            except IntegrityError:
-                if _claim_holder_verdict(ref_type, ref_key):
-                    logger.error(
-                        "billing: payment %s succeeded late; reference %s:%s is held by "
-                        "another payment — left with it, a person reconciles the pair",
-                        payment.pk, ref_type, ref_key)
-                    break
+            if claimed:
+                break
+            if held:
+                logger.error(
+                    "billing: payment %s succeeded late; reference %s:%s is held by "
+                    "another payment — left with it, a person reconciles the pair",
+                    payment.pk, ref_type, ref_key)
+                break
+
+
+class _short_lock_wait:
+    """Inside a savepoint: Postgres waits at most ``PAYMENT_CLAIM_LOCK_TIMEOUT_MS``
+    for a lock, then raises (``lock_not_available``). The previous value is
+    put back on the way out; a rolled-back savepoint undoes it by itself.
+    No-op elsewhere."""
+
+    def __enter__(self):
+        from django.db import connection
+
+        from .conf import billing_settings
+
+        self.previous = None
+        if connection.vendor != "postgresql":
+            return self
+        ms = max(1, int(billing_settings.PAYMENT_CLAIM_LOCK_TIMEOUT_MS or 0))
+        with connection.cursor() as cur:
+            cur.execute("SELECT current_setting('lock_timeout'), "
+                        "set_config('lock_timeout', %s, true)", [f"{ms}ms"])
+            self.previous = cur.fetchone()[0]
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.previous is not None and exc_type is None:
+            from django.db import connection
+
+            with connection.cursor() as cur:
+                cur.execute("SELECT set_config('lock_timeout', %s, true)", [self.previous])
+        return False
 
 
 def _release_claims(payment) -> None:
@@ -1172,7 +1304,13 @@ def _submit(payment, merchant: Merchant) -> None:
         raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
     _journal(payment.provider, payment, snapshot.provider_ref, "create", SOURCE_CREATE,
              None, True, "accepted", "", snapshot.provider_status)
-    apply_snapshot(payment.id, snapshot, source=SOURCE_CREATE, merchant=merchant)
+    try:
+        apply_snapshot(payment.id, snapshot, source=SOURCE_CREATE, merchant=merchant)
+    except PaymentBusy as exc:
+        # The answer is not tied yet; the intent stays as it is, its lease let
+        # go: the next resume or poll re-sends with the same key and the
+        # provider answers with this same object.
+        _release_submit(payment, str(exc))
 
 
 def _was_submitted(payment) -> bool:
@@ -1445,7 +1583,21 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
     ``has_provider_object``, nothing applied), a review the object settles
     clears as ``operator``, and an ``operator_attached`` history row is
     written in the same transaction.
+
+    A transaction Postgres picks as a deadlock victim (or whose lock wait
+    times out) is rolled back whole and run once more; a second loss is
+    :class:`PaymentBusy`, nothing written.
     """
+    outcome = _with_lock_retry(
+        f"applying the provider's answer to payment {payment_id}",
+        lambda: _apply_snapshot_once(payment_id, snapshot, source, operator))
+    if outcome == "capture":
+        return _capture(payment_id, snapshot, merchant)
+    return outcome
+
+
+def _apply_snapshot_once(payment_id, snapshot: ProviderPayment, source: str,
+                         operator: Optional[tuple]) -> str:
     from .models import Payment
 
     with transaction.atomic():
@@ -1516,8 +1668,6 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
                            snapshot.provider_status, actor=operator[0], note=operator[1])
         payment.save()
         _emit_facts(payment, cleared + events)
-    if outcome == "capture":
-        return _capture(payment_id, snapshot, merchant)
     return outcome
 
 
@@ -2081,7 +2231,13 @@ def handle_callback(provider_name: str, *, body: bytes, headers: Mapping[str, st
         _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
                  SOURCE_CALLBACK, source_ip, True, "rejected", "metadata mismatch")
         return 200, "rejected"
-    outcome = apply_snapshot(payment.id, snapshot, source=SOURCE_CALLBACK, merchant=merchant)
+    try:
+        outcome = apply_snapshot(payment.id, snapshot, source=SOURCE_CALLBACK, merchant=merchant)
+    except PaymentBusy as exc:
+        # Nothing was written: asked again later (503), the provider redelivers.
+        _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "error", str(exc), snapshot.provider_status)
+        return 503, "error"
     _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
              SOURCE_CALLBACK, source_ip, True, outcome[:16], "", snapshot.provider_status)
     return 200, outcome
@@ -2164,7 +2320,7 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
                 report["desk_changed"] += 1
             elif outcome == "applied":
                 report["changed"] += 1
-        except ProviderUnavailable:
+        except (ProviderUnavailable, PaymentBusy):
             report["unavailable"] += 1
             _reschedule(payment)
         except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
@@ -2236,7 +2392,7 @@ def _ask_payments(rows, limit: int, report: dict, over_budget, *, tail: bool = F
                 asked += 1
             if outcome in ("applied", "review", "submitted"):
                 report["changed"] += 1
-        except ProviderUnavailable:
+        except (ProviderUnavailable, PaymentBusy):
             asked += 1
             report["unavailable"] += 1
             _reschedule(payment)
@@ -2389,10 +2545,15 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
             # rejection says nothing about the refund that send may have made.
             _give_up_refund(refund, f"the provider rejected its re-send ({exc.code})",
                             SOURCE_CREATE, REVIEW_RESUBMIT_REJECTED)
-        else:
-            _apply_refund(refund.pk, None, source=SOURCE_CREATE, rejected=exc.code)
+            return PaymentRefund.objects.get(pk=refund.pk)
+        answer, rejected = None, exc.code
     else:
-        _apply_refund(refund.pk, result, source=SOURCE_CREATE)
+        answer, rejected = result, ""
+    try:
+        _apply_refund(refund.pk, answer, source=SOURCE_CREATE, rejected=rejected)
+    except PaymentBusy as exc:
+        # Nothing written: the refund stays pending and is measured again.
+        PaymentRefund.objects.filter(pk=refund.pk).update(last_error=str(exc)[:255])
     return PaymentRefund.objects.get(pk=refund.pk)
 
 
@@ -2429,7 +2590,17 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
     ``desk_unreachable`` clears when no owner remains. *by* (``(actor,
     note)``) marks *result* as the outcome a person recorded: a review it
     clears is cleared by ``operator``.
+
+    A lost lock wait rolls the transaction back and runs it once more; a
+    second loss is :class:`PaymentBusy`, nothing written.
     """
+    return _with_lock_retry(
+        f"applying the provider's answer to refund {refund_pk}",
+        lambda: _apply_refund_once(refund_pk, result, source, rejected, by))
+
+
+def _apply_refund_once(refund_pk, result: Optional[ProviderRefund], source: str,
+                       rejected: str, by: Optional[tuple]) -> str:
     from .models import Payment, PaymentRefund, RefundStatus
 
     with transaction.atomic():
@@ -2747,7 +2918,7 @@ def _ask_refunds(rows, report: dict, over_budget, *, tail: bool = False) -> None
                 report["refunds_changed"] += 1
             elif outcome not in ("duplicate", "unsubmitted", REVIEW_RESUBMIT_REJECTED):
                 _reschedule_refund(refund)
-        except ProviderUnavailable:
+        except (ProviderUnavailable, PaymentBusy):
             report["refunds_unavailable"] += 1
             _reschedule_refund(refund)
         except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
@@ -2808,7 +2979,12 @@ def _handle_refund_callback(provider_name: str, provider, verdict, source_ip) ->
         _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
                  SOURCE_CALLBACK, source_ip, True, "error", str(exc))
         return 503, "error"
-    outcome = _apply_refund(refund.pk, result, source=SOURCE_CALLBACK)
+    try:
+        outcome = _apply_refund(refund.pk, result, source=SOURCE_CALLBACK)
+    except PaymentBusy as exc:
+        _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "error", str(exc), result.provider_status)
+        return 503, "error"
     _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
              SOURCE_CALLBACK, source_ip, True, outcome[:16], "", result.provider_status)
     return 200, outcome
@@ -3008,16 +3184,23 @@ def close_stuck_refund(refund, *, actor: str, note: str = ""):
         _journal(payment.provider, payment, row.provider_ref, "refund.fetch", SOURCE_OPERATOR,
                  None, False, "error", str(exc))
         raise RefundNotClosable("unmeasured", str(exc)) from exc
-    with transaction.atomic():
-        outcome = _apply_refund(row.pk, result, source=SOURCE_OPERATOR)
-        _journal(payment.provider, payment, row.provider_ref, "refund.fetch", SOURCE_OPERATOR,
-                 None, True, outcome[:16], "", result.provider_status)
-        row = PaymentRefund.objects.get(pk=row.pk)
-        if outcome == "applied" and row.status == RefundStatus.FAILED:
-            locked = Payment.objects.select_for_update().get(pk=payment.pk)
-            _record_change(locked, locked.status, locked.status, False, REFUND_OPERATOR_CLOSED,
-                           SOURCE_OPERATOR, result.provider_status, actor=actor, note=note)
-            return row
+    def apply():
+        with transaction.atomic():
+            outcome = _apply_refund(row.pk, result, source=SOURCE_OPERATOR)
+            _journal(payment.provider, payment, row.provider_ref, "refund.fetch",
+                     SOURCE_OPERATOR, None, True, outcome[:16], "", result.provider_status)
+            applied = PaymentRefund.objects.get(pk=row.pk)
+            closed = outcome == "applied" and applied.status == RefundStatus.FAILED
+            if closed:
+                locked = Payment.objects.select_for_update().get(pk=payment.pk)
+                _record_change(locked, locked.status, locked.status, False,
+                               REFUND_OPERATOR_CLOSED, SOURCE_OPERATOR, result.provider_status,
+                               actor=actor, note=note)
+            return outcome, applied, closed
+
+    outcome, row, closed = _with_lock_retry(f"closing refund {row.pk}", apply)
+    if closed:
+        return row
     if outcome == "rejected":
         raise RefundNotClosable("unmeasured", "the provider object is not this refund's")
     if row.status == RefundStatus.SUCCEEDED:
@@ -3043,6 +3226,7 @@ def _recorded_outcome(outcome: str, allowed: tuple, measured_by: str) -> None:
     raise ValueError(f"outcome must be one of {allowed}, not {outcome!r}")
 
 
+@_lock_retried
 def record_refund_outcome(refund, *, actor: str, note: str = "", outcome: str):
     """A person records that a refund billing cannot measure paid nothing
     out. Returns the refund.
@@ -3064,7 +3248,9 @@ def record_refund_outcome(refund, *, actor: str, note: str = "", outcome: str):
     Raises :class:`RefundNotClosable` with ``not_open`` (final already),
     ``has_provider_object`` (measure it: :func:`close_stuck_refund`) or
     ``not_stopped`` (billing still measures or sends it); ``ValueError``
-    without an *actor* or for another *outcome* (``succeeded`` included).
+    without an *actor* or for another *outcome* (``succeeded`` included);
+    :class:`PaymentBusy` when its transaction lost a lock wait twice
+    (nothing written; call again).
     """
     from .models import Payment, PaymentRefund, RefundStatus
 
@@ -3103,6 +3289,7 @@ def record_refund_outcome(refund, *, actor: str, note: str = "", outcome: str):
 PAYMENT_RECORDED_OUTCOMES = ("failed", "cancelled")
 
 
+@_lock_retried
 def record_payment_outcome(payment, *, actor: str, note: str = "", outcome: str):
     """A person records that an intent billing cannot measure was not paid.
     Returns the payment.
@@ -3128,7 +3315,8 @@ def record_payment_outcome(payment, *, actor: str, note: str = "", outcome: str)
     ``has_provider_object`` (measure it: :func:`close_stuck_payment`) or
     ``not_stopped`` (billing still submits it, or expires it at its bound);
     ``ValueError`` without an *actor* or for another *outcome*
-    (``succeeded`` included).
+    (``succeeded`` included); :class:`PaymentBusy` when its transaction lost
+    a lock wait twice (nothing written; call again).
     """
     from .models import Payment
 
@@ -3404,6 +3592,7 @@ __all__ = [
     "OPERATOR_CLOSED",
     "OPERATOR_RECORDED",
     "PAYMENT_RECORDED_OUTCOMES",
+    "PaymentBusy",
     "PaymentError",
     "PaymentNotClosable",
     "PaymentScopeProvider",
