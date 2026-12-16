@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-12-17
+
 ### Breaking — reference payments are off by default
 
 - `BILLING_REFERENCE_PAYMENTS` defaults to `False`: every `payments/...`
