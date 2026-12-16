@@ -1251,6 +1251,11 @@ class PaymentStatusChange(models.Model):
     reason = models.CharField(max_length=64, blank=True, default="")
     source = models.CharField(max_length=16)
     provider_status = ProviderStringField(blank=True, default="")
+    #: Who acted, for a row written by a person (``payments.resolve_review``);
+    #: blank for the provider's and billing's own rows.
+    actor = models.CharField(max_length=64, blank=True, default="", db_default="")
+    #: Why the person acted, in their words.
+    note = models.CharField(max_length=255, blank=True, default="", db_default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

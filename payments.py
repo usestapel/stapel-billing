@@ -85,6 +85,7 @@ EVENT_FAILED = "payment.failed"
 EVENT_NEEDS_REVIEW = "payment.needs_review"
 EVENT_REFUNDED = "payment.refunded"
 EVENT_REFUND_FAILED = "payment.refund_failed"
+EVENT_REVIEW_CLEARED = "payment.review_cleared"
 
 #: How many references one payment may carry.
 MAX_ITEMS = 50
@@ -140,12 +141,31 @@ REVIEW_PRECEDENCE = (
     REVIEW_DESK_CHANGED,
 )
 
+#: ``resolution`` of a ``payment.needs_review`` fact: ``automatic`` — the
+#: reason clears by itself (a ``payment.review_cleared`` follows);
+#: ``manual`` — only a person ends it (``resolve_review``, or restoring
+#: what a measurement needs and measuring again).
+RESOLUTION_AUTOMATIC = "automatic"
+RESOLUTION_MANUAL = "manual"
+REVIEW_RESOLUTION = {
+    reason: RESOLUTION_AUTOMATIC if reason == REVIEW_DESK_CHANGED else RESOLUTION_MANUAL
+    for reason in REVIEW_PRECEDENCE
+}
+
 #: History reason of a ``desk_changed`` flag cleared because the desk
 #: matched again.
 DESK_MATCHED = "desk_matched"
 #: History reason of a ``desk_unreachable`` cleared by a measurement through
 #: the payment's desk.
 DESK_MEASURED = "desk_measured"
+#: History reason of a review a person ended (``resolve_review``). Episodes
+#: restart after it: a reason recorded before it raises its fact again.
+OPERATOR_RESOLVED = "review_resolved"
+
+#: ``cleared_by`` of a ``payment.review_cleared`` fact.
+CLEARED_BY_MEASUREMENT = "measurement"
+CLEARED_BY_DESK_MATCHED = "desk_matched"
+CLEARED_BY_OPERATOR = "operator"
 
 #: Each poll run also compares up to this many times ``PAYMENT_POLL_BATCH``
 #: rows waiting for their desk; those checks ask nobody and do not use the
@@ -172,6 +192,7 @@ SOURCE_POLL = "poll"
 SOURCE_REFRESH = "refresh"
 SOURCE_MOCK = "mock"
 SOURCE_CAPTURE = "capture"
+SOURCE_OPERATOR = "operator"
 
 #: Currencies whose minor unit is the major unit (ISO 4217 exponent 0).
 _ZERO_DECIMAL = {"JPY", "KRW", "VND", "CLP", "ISK", "UGX", "XAF", "XOF", "PYG", "RWF"}
@@ -797,12 +818,15 @@ def _desk_matches(payment, source: str) -> None:
             row.last_error = ""
             if row.next_check_at is not None:
                 row.next_check_at = min(row.next_check_at, now)
+        events = []
         if row.needs_review and row.review_reason == REVIEW_DESK_CHANGED:
             row.needs_review = False
             row.review_reason = ""
             _record_change(row, row.status, row.status, False, DESK_MATCHED, source, "")
+            events.append(_cleared_event(REVIEW_DESK_CHANGED, CLEARED_BY_DESK_MATCHED))
         row.save(update_fields=["last_error", "next_check_at", "needs_review",
                                 "review_reason", "updated_at"])
+        _emit_facts(row, events)
 
 
 def _check_desk(payment) -> str:
@@ -979,7 +1003,8 @@ ALLOWED_TRANSITIONS = {
 }
 
 
-def _record_change(payment, from_status, to_status, applied, reason, source, provider_status):
+def _record_change(payment, from_status, to_status, applied, reason, source, provider_status,
+                   *, actor: str = "", note: str = ""):
     from .models import PaymentStatusChange
 
     PaymentStatusChange.objects.create(
@@ -990,7 +1015,18 @@ def _record_change(payment, from_status, to_status, applied, reason, source, pro
         reason=reason[:64],
         source=source,
         provider_status=provider_status or "",
+        actor=actor[:64],
+        note=note[:255],
     )
+
+
+def _episode_changes(payment):
+    """The payment's history since a person last resolved its review: a
+    reason recorded before that resolution starts a new episode."""
+    rows = payment.status_changes.all()
+    resolved = (rows.filter(reason=OPERATOR_RESOLVED).order_by("-id")
+                .values_list("id", flat=True).first())
+    return rows if resolved is None else rows.filter(id__gt=resolved)
 
 
 def _transition(payment, target: str, source: str, provider_status: str, reason: str = "") -> None:
@@ -1008,10 +1044,11 @@ def _transition(payment, target: str, source: str, provider_status: str, reason:
 def _flag_review(payment, reason: str, source: str, provider_status: str, target: str) -> bool:
     """Record *reason* and raise the review flag (:func:`_take_review`).
 
-    True when the payment never had *reason* before: each distinct reason
-    emits its fact once.
+    True when the payment never had *reason* before (since a person last
+    resolved its review): each distinct reason emits its fact once per
+    episode.
     """
-    earlier = payment.status_changes.filter(reason=reason)
+    earlier = _episode_changes(payment).filter(reason=reason)
     if reason == REVIEW_DESK_UNREACHABLE:
         # One fact per episode: an episode ends with a measurement.
         measured = (payment.status_changes.filter(reason=DESK_MEASURED)
@@ -1045,10 +1082,21 @@ def _review_event(reason: str) -> tuple:
     return (EVENT_NEEDS_REVIEW, reason)
 
 
+def _cleared_event(reason: str, cleared_by: str, *, actor: str = "", note: str = "") -> tuple:
+    """A ``payment.review_cleared`` fact: *reason* left the row's review slot."""
+    extra = {"cleared_reason": reason, "cleared_by": cleared_by}
+    if cleared_by == CLEARED_BY_OPERATOR:
+        extra.update({"actor": actor, "note": note})
+    return (EVENT_REVIEW_CLEARED, None, extra)
+
+
 def _emit_facts(payment, events) -> None:
     for event in events:
-        name, reason = event if isinstance(event, tuple) else (event, None)
-        emit(name, _payload(payment, review_reason=reason), key=str(payment.id))
+        name, reason, extra = (tuple(event) + (None, None))[:3] if isinstance(event, tuple) \
+            else (event, None, None)
+        body = _payload(payment, review_reason=reason)
+        body.update(extra or {})
+        emit(name, body, key=str(payment.id))
 
 
 def _mismatch(payment, snapshot: ProviderPayment) -> str:
@@ -1141,13 +1189,15 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
         # Measured through the desk: the payment's own evidence ends here.
         payment.desk_changed_at = None
         now = timezone.now()
+        cleared = []
         if payment.needs_review and payment.review_reason == REVIEW_DESK_UNREACHABLE \
                 and not _desk_owners_remain(payment):
-            _clear_desk_unreachable(payment, source)
+            cleared.append(_clear_desk_unreachable(payment, source))
         if payment.needs_review and payment.review_reason == REVIEW_DESK_CHANGED:
             payment.needs_review = False
             payment.review_reason = ""
             _record_change(payment, payment.status, payment.status, False, DESK_MATCHED, source, "")
+            cleared.append(_cleared_event(REVIEW_DESK_CHANGED, CLEARED_BY_MEASUREMENT))
         payment.provider_status = snapshot.provider_status or payment.provider_status
         payment.provider_amount_minor = snapshot.amount_minor
         payment.provider_currency = (snapshot.currency or "").upper()[:3]
@@ -1172,7 +1222,7 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
         else:
             payment.next_check_at = None
         payment.save()
-        _emit_facts(payment, events)
+        _emit_facts(payment, cleared + events)
     if outcome == "capture":
         return _capture(payment_id, snapshot, merchant)
     return outcome
@@ -1191,20 +1241,23 @@ def _desk_owners_remain(payment, *, besides=None) -> bool:
         .exclude(pk=besides).exists())
 
 
-def _clear_desk_unreachable(payment, source: str) -> None:
+def _clear_desk_unreachable(payment, source: str) -> tuple:
     """The payment is measured through its desk: what ``desk_unreachable``
     could not see is seen now. The slot falls back to a late reason the row
-    recorded before, otherwise the review ends; the measured result then
-    applies by the usual rules."""
+    recorded in this episode, otherwise the review ends; the measured result
+    then applies by the usual rules. Returns the ``payment.review_cleared``
+    fact to emit."""
     _record_change(payment, payment.status, payment.status, False, DESK_MEASURED, source, "")
-    earlier = set(payment.status_changes.filter(
+    earlier = set(_episode_changes(payment).filter(
         reason__in=(REVIEW_LATE_SUCCESS, REVIEW_LATE_SUBMIT)).values_list("reason", flat=True))
+    event = _cleared_event(REVIEW_DESK_UNREACHABLE, CLEARED_BY_MEASUREMENT)
     for reason in (REVIEW_LATE_SUCCESS, REVIEW_LATE_SUBMIT):
         if reason in earlier:
             payment.review_reason = reason
-            return
+            return event
     payment.needs_review = False
     payment.review_reason = ""
+    return event
 
 
 def _decide(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]:
@@ -1398,6 +1451,19 @@ def _schedule_next_check(payment, now) -> bool:
 # ─── Facts ────────────────────────────────────────────────────────────
 
 
+def funds_captured(payment) -> bool:
+    """The provider was measured holding this payment's money as taken.
+
+    Read from the recorded state, never guessed: ``status`` becomes
+    ``succeeded`` only on a fetched provider success (a late one included),
+    and it stays so when a later answer contradicts it
+    (``status_after_success``) — that contradiction is for a person. Money
+    held for a capture is not captured. Refunds are counted separately
+    (``refunded_minor``).
+    """
+    return payment.status == "succeeded"
+
+
 def _payload(payment, *, review_reason: Optional[str] = None) -> dict:
     items = []
     for item in payment.items.all().prefetch_related("facets"):
@@ -1428,9 +1494,12 @@ def _payload(payment, *, review_reason: Optional[str] = None) -> dict:
         "simulated": payment.simulated,
         "recipient_name": payment.recipient_name,
         "desk_ref": payment.desk_ref,
+        "funds_captured": funds_captured(payment),
     }
     if payment.status_reason:
         payload["reason"] = payment.status_reason
+    if review_reason:
+        payload["resolution"] = REVIEW_RESOLUTION.get(review_reason, RESOLUTION_MANUAL)
     if payment.needs_review or review_reason:
         payload["needs_review"] = True
         payload["review_reason"] = review_reason or payment.review_reason
@@ -1878,8 +1947,9 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
         refund.desk_changed_at = None
         if (payment.needs_review and payment.review_reason == REVIEW_DESK_UNREACHABLE
                 and not _desk_owners_remain(payment, besides=refund.pk)):
-            _clear_desk_unreachable(payment, source)
+            cleared = _clear_desk_unreachable(payment, source)
             payment.save(update_fields=["needs_review", "review_reason", "updated_at"])
+            _emit_facts(payment, [cleared])
         if result is None:
             target = RefundStatus.FAILED
             refund.reason = (refund.reason or f"provider_rejected:{rejected}")[:255]
@@ -2189,6 +2259,57 @@ def record_settlement(payment_id, status: str, reason: str = ""):
     return payment
 
 
+# ─── A person ends a review ──────────────────────────────────────────
+
+
+class ReviewNotOpen(Exception):
+    """``resolve_review`` was asked about a payment with no open review."""
+
+
+def resolve_review(payment, *, actor: str, note: str = ""):
+    """A person ends the payment's review. Returns the payment.
+
+    Clears ``needs_review`` / ``review_reason`` and the evidence every object
+    owes the review by (``Payment.desk_changed_at`` and that of its pending
+    refunds; a final row's callback-scheduled re-measurement is dropped),
+    writes a history row (``review_resolved``, source ``operator``, *actor*,
+    *note*) and emits ``payment.review_cleared`` (``cleared_by: operator``).
+    Moves no money and changes no status: a refund or a settlement is its
+    own call. A later measurement that contradicts the record opens a new
+    episode and raises its fact again. Raises :class:`ReviewNotOpen` when
+    the payment is not in review, ``ValueError`` without an *actor*.
+    """
+    from .models import Payment, PaymentRefund, RefundStatus
+
+    actor = str(actor or "").strip()
+    if not actor:
+        raise ValueError("resolve_review needs the actor who resolved the review")
+    note = str(note or "").strip()
+    with transaction.atomic():
+        row = Payment.objects.select_for_update().get(pk=getattr(payment, "pk", payment))
+        if not row.needs_review:
+            raise ReviewNotOpen(f"payment {row.pk} is not in review")
+        reason = row.review_reason
+        now = timezone.now()
+        PaymentRefund.objects.filter(
+            payment_id=row.pk, status=RefundStatus.PENDING, desk_changed_at__isnull=False,
+        ).update(desk_changed_at=None, updated_at=now)
+        if _remeasure(row):
+            row.next_check_at = None
+            if row.last_error == REVIEW_DESK_CHANGED:
+                row.last_error = ""
+        row.desk_changed_at = None
+        row.needs_review = False
+        row.review_reason = ""
+        _record_change(row, row.status, row.status, False, OPERATOR_RESOLVED, SOURCE_OPERATOR, "",
+                       actor=actor, note=note)
+        row.save(update_fields=["needs_review", "review_reason", "desk_changed_at",
+                                "next_check_at", "last_error", "updated_at"])
+        _emit_facts(row, [_cleared_event(reason, CLEARED_BY_OPERATOR, actor=actor[:64],
+                                         note=note[:255])])
+    return row
+
+
 # ─── Listing ──────────────────────────────────────────────────────────
 
 ORDERINGS = {
@@ -2331,6 +2452,7 @@ __all__ = [
     "EVENT_NEEDS_REVIEW",
     "EVENT_REFUNDED",
     "EVENT_REFUND_FAILED",
+    "EVENT_REVIEW_CLEARED",
     "MOCK_OUTCOMES",
     "MOCK_REFUND_OUTCOMES",
     "PaymentError",
@@ -2338,6 +2460,9 @@ __all__ = [
     "ProviderCallInTransaction",
     "QuoteSet",
     "REASON_PROVIDER_UNCONFIRMED",
+    "REVIEW_PRECEDENCE",
+    "REVIEW_RESOLUTION",
+    "ReviewNotOpen",
     "StaffPaymentScopeProvider",
     "apply_snapshot",
     "can_view_payment",
@@ -2346,6 +2471,7 @@ __all__ = [
     "drive_mock",
     "drive_mock_refund",
     "filter_payments",
+    "funds_captured",
     "get_reference_provider",
     "handle_callback",
     "merchant_unavailable_reason",
@@ -2357,4 +2483,5 @@ __all__ = [
     "refresh_refund",
     "refund_payment",
     "resolve_return_url",
+    "resolve_review",
 ]

@@ -202,6 +202,10 @@
       "type": "string",
       "maxLength": 64,
       "description": "Reference payment (from the refunded payment): the host's opaque id of the cash desk the payment was created through, frozen at creation. Empty = not recorded."
+    },
+    "funds_captured": {
+      "type": "boolean",
+      "description": "Reference payment (from the refunded payment): the provider was measured taking the money; refunds are counted in refunded_minor."
     }
   },
   "allOf": [

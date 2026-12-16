@@ -1,0 +1,168 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "payment.review_cleared",
+  "description": "A review reason left a reference payment's review slot, on every path that clears one, so a host never polls the flag. cleared_by: measurement (a provider answer fetched through the payment's desk ended desk_unreachable or desk_changed), desk_matched (the scope's merchant is the payment's desk again; desk_changed), operator (a person called payments.resolve_review; actor and note say who and why; no money moved, no status changed). needs_review / review_reason describe the row after the clear: a desk_unreachable cleared by a measurement may fall back to a late_success / late_submit recorded in the same episode. The measured result that cleared it may follow as its own fact (payment.completed, payment.needs_review, ...).",
+  "type": "object",
+  "required": [
+    "payment_id",
+    "user_id",
+    "scope_key",
+    "status",
+    "amount_minor",
+    "amount_cents",
+    "currency",
+    "items",
+    "created_at",
+    "cleared_reason",
+    "cleared_by",
+    "funds_captured"
+  ],
+  "properties": {
+    "payment_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Reference payment (stapel_billing.models.Payment)."
+    },
+    "user_id": {
+      "type": "string"
+    },
+    "scope_key": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "created",
+        "pending",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "expired"
+      ]
+    },
+    "amount_minor": {
+      "type": "integer"
+    },
+    "amount_cents": {
+      "type": "integer"
+    },
+    "amount": {
+      "type": "string"
+    },
+    "currency": {
+      "type": "string"
+    },
+    "method": {
+      "type": "string"
+    },
+    "provider": {
+      "type": "string"
+    },
+    "provider_ref": {
+      "type": "string"
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "reference_type",
+          "reference_key",
+          "amount_minor"
+        ],
+        "properties": {
+          "reference_type": {
+            "type": "string"
+          },
+          "reference_key": {
+            "type": "string"
+          },
+          "amount_minor": {
+            "type": "integer"
+          },
+          "amount": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "facets": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "reference_type": {
+      "type": "string"
+    },
+    "reference_key": {
+      "type": "string"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "test": {
+      "type": "boolean"
+    },
+    "simulated": {
+      "type": "boolean"
+    },
+    "reason": {
+      "type": "string",
+      "description": "The payment's status_reason, when it has one (not the cleared review reason)."
+    },
+    "needs_review": {
+      "type": "boolean",
+      "description": "Present (true) when the row is still in review after the clear."
+    },
+    "review_reason": {
+      "type": "string",
+      "description": "The reason the row shows after the clear, when still in review."
+    },
+    "provider_amount_minor": {
+      "type": "integer"
+    },
+    "provider_currency": {
+      "type": "string"
+    },
+    "recipient_name": {
+      "type": "string"
+    },
+    "desk_ref": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "funds_captured": {
+      "type": "boolean",
+      "description": "The provider was measured taking the money (status succeeded)."
+    },
+    "cleared_reason": {
+      "type": "string",
+      "description": "The review reason that left the slot (a REVIEW_PRECEDENCE value, or a host's own reason for an operator clear)."
+    },
+    "cleared_by": {
+      "type": "string",
+      "enum": [
+        "measurement",
+        "desk_matched",
+        "operator"
+      ]
+    },
+    "actor": {
+      "type": "string",
+      "maxLength": 64,
+      "description": "cleared_by operator: who resolved the review."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 255,
+      "description": "cleared_by operator: why, in their words."
+    }
+  },
+  "additionalProperties": true
+}

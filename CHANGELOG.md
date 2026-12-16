@@ -42,6 +42,29 @@
   (database check: open reference payments or pending refunds with the axis
   off).
 
+### Added — a review ends with a fact; a person can end it
+
+- `payment.review_cleared` on every path that clears a payment's review
+  slot: `cleared_reason`, `cleared_by` (`measurement` — a fetch through the
+  desk ended `desk_unreachable` or `desk_changed`; `desk_matched`;
+  `operator`), and `actor` / `note` for the operator path.
+- `payments.resolve_review(payment, *, actor, note="")`: clears the flag and
+  the evidence markers the payment and its pending refunds owe it by, writes
+  a `review_resolved` history row (source `operator`) with who and why,
+  emits the fact; moves no money, changes no status;
+  `payments.ReviewNotOpen` when nothing is in review. Episodes restart at
+  the resolution: a later contradicting measurement raises its reason and
+  `payment.needs_review` again.
+- `funds_captured` (boolean, `payments.funds_captured`) on the payment
+  resource and on every reference-payment fact: the provider was measured
+  taking the money (`status` `succeeded`), also while in review — the
+  reference is occupied by money. Documented per review reason in
+  MODULE.md and the `payment.needs_review` schema.
+- `resolution` on `payment.needs_review` (`payments.REVIEW_RESOLUTION`):
+  `automatic` (`desk_changed`) or `manual` (every other reason).
+- `PaymentStatusChange.actor` / `.note` (migration `0013`, expand-only,
+  database default `''`).
+
 ### Changed
 
 - `W108` (reference types without a scheduled poll) is retired: `E110` and

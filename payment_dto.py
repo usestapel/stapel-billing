@@ -124,6 +124,7 @@ class PaymentResponse:
         simulated: Mock provider; no money moved.
         recipient_name: Who was paid, frozen at creation (payments/options and quotes show the live name). Empty = not recorded.
         desk_ref: The recipient's cash desk the payment went through, frozen at creation; the host's opaque id. Empty = not recorded.
+        funds_captured: The provider was measured taking the money (also while in review: the reference is occupied by money). Held for capture is not captured; refunds are in refunded_minor.
         created_at: ISO 8601.
         updated_at: ISO 8601.
         succeeded_at: ISO 8601 when the provider confirmed the money.
@@ -150,6 +151,7 @@ class PaymentResponse:
     simulated: bool
     recipient_name: str
     desk_ref: str
+    funds_captured: bool
     created_at: str
     updated_at: str
     succeeded_at: Optional[str] = None

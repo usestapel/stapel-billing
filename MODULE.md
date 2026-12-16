@@ -667,9 +667,8 @@ desk; when the last owner is measured through the desk, the flag clears
 `payment.refund_failed`). A refund whose create answer was lost and whose
 idempotence window passed has no provider id: `refresh_refund` answers
 `unsubmitted`, nothing billing holds can find it, and the payment stays
-flagged until the host clears the review itself (no library call resolves
-it yet) — the provider's refund carries our refund id as its idempotence
-key.
+flagged until a person checks the provider (the provider's refund carries
+our refund id as its idempotence key) and calls `payments.resolve_review`.
 
 No usable merchant (the resolver answers `None`, or a merchant that
 breaks a rule) is the same condition as another desk for a payment that
@@ -785,6 +784,42 @@ clears itself when the desk matches and nothing higher holds the slot;
 `desk_unreachable` when a measurement through the desk leaves no object
 carrying desk evidence; the others stay until a person acts.
 
+**Ending a review.** Every clear of the row's review slot emits
+`payment.review_cleared` (`cleared_reason`, `cleared_by`: `measurement` —
+a fetch through the desk ended `desk_unreachable` or `desk_changed`;
+`desk_matched` — the desk matched again; `operator`), so a host never polls
+the flag. A person ends a review with
+`payments.resolve_review(payment, *, actor, note="")`: it clears
+`needs_review` / `review_reason` and the evidence every object owes it by
+(`Payment.desk_changed_at`, that of its pending refunds; a final row's
+callback-scheduled re-measurement is dropped), writes a history row
+(`review_resolved`, source `operator`, `PaymentStatusChange.actor` /
+`.note`) and emits the fact with `actor` and `note`. It moves no money and
+changes no status (a refund or a settlement is its own call); it raises
+`payments.ReviewNotOpen` when the payment is not in review and `ValueError`
+without an actor. Episodes restart at the resolution: a later measurement
+that contradicts the record — the same contradiction measured again
+included — raises the reason and its `payment.needs_review` anew.
+
+`payment.needs_review` carries `resolution` (`payments.REVIEW_RESOLUTION`):
+`automatic` for `desk_changed` (clears by itself), `manual` for every other
+reason (`desk_unreachable` also clears when a measurement through the desk
+arrives, but nothing schedules one after polling stopped).
+
+`funds_captured` (`payments.funds_captured`; on the payment resource and on
+every reference-payment fact) is true when the provider was measured taking
+the money: `status` is `succeeded`, which is set only from a fetched
+provider success (a late one included) and is kept when a later answer
+contradicts it. Per review reason: true for `late_success`,
+`amount_mismatch`, `currency_mismatch`, `recipient_mismatch`,
+`repeat_reference_payment`, `status_after_success` (the reference is
+occupied by money while a person decides); false for
+`held_amount_mismatch` (held, not captured) and `late_submit` (the late
+object is not a success); `refund_amount_mismatch` is raised on a succeeded
+payment (true; refunds are in `refunded_minor`); `desk_changed` /
+`desk_unreachable` read the recorded status — billing could not measure, so
+false there means "not known to be captured", not "known absent".
+
 | Reported | On | Result |
 |---|---|---|
 | succeeded, measured amount/currency/merchant differ (or amount not measured) | open | `succeeded` + `amount_mismatch` / `currency_mismatch` / `recipient_mismatch` |
@@ -801,16 +836,19 @@ carrying desk evidence; the others stay until a person acts.
 All carry `payment_id, user_id (payer), scope_key, status, amount_minor,
 amount_cents, amount (decimal string), currency, method, provider,
 provider_ref, items[{reference_type, reference_key, amount_minor, amount,
-description, facets}], created_at, test, simulated, recipient_name, desk_ref`
-(+ `reference_type` / `reference_key` when there is exactly one item). The
-last two (Unreleased) come from the payment row's snapshot; refund facts
-take them from the refunded payment.
+description, facets}], created_at, test, simulated, recipient_name, desk_ref,
+funds_captured`
+(+ `reference_type` / `reference_key` when there is exactly one item).
+`recipient_name` and `desk_ref` come from the payment row's snapshot, and
+`funds_captured` from its recorded status; refund facts take all three
+from the refunded payment.
 
 | Event | When | Extra |
 |---|---|---|
 | `payment.completed` | → `succeeded` with everything matching | — |
 | `payment.failed` | → `failed` / `cancelled` / `expired` | `reason` (provider's word) |
-| `payment.needs_review` | a review reason the payment did not have before (`desk_changed`: per episode, at most once per 24 h) | `review_reason` (the reason raising it), `provider_amount_minor`, `provider_currency` |
+| `payment.needs_review` | a review reason the payment did not have before in this episode (`desk_changed`: per episode, at most once per 24 h) | `review_reason` (the reason raising it), `resolution` (`automatic` / `manual`), `provider_amount_minor`, `provider_currency` |
+| `payment.review_cleared` (Unreleased) | a reason left the review slot, on every path | `cleared_reason`, `cleared_by` (`measurement` / `desk_matched` / `operator`), `actor` + `note` for `operator`; `needs_review` / `review_reason` describe the row after the clear |
 | `payment.refunded` | a refund succeeded at the provider — once per refund, whichever measurement saw it first (create answer, re-fetch after the refund callback, polling) | `refund_id`, `refund_amount_minor` (measured), `refunded_minor` |
 | `payment.refund_failed` (since 0.26.1) | a refund ended without money going back: refused at create, or measured `canceled`/`failed` later | `refund_id`, `refund_amount_minor` (asked), `refunded_minor`, `refund_status`, `refund_reason` |
 

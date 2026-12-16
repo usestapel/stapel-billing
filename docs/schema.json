@@ -2047,6 +2047,10 @@
             "type": "string",
             "description": "The recipient's cash desk the payment went through, frozen at creation; the host's opaque id. Empty = not recorded"
           },
+          "funds_captured": {
+            "type": "boolean",
+            "description": "The provider was measured taking the money (also while in review: the reference is occupied by money). Held for capture is not captured; refunds are in refunded_minor"
+          },
           "created_at": {
             "type": "string",
             "description": "ISO 8601"
@@ -2072,6 +2076,7 @@
           "created_at",
           "currency",
           "desk_ref",
+          "funds_captured",
           "id",
           "items",
           "method",

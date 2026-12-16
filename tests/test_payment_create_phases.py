@@ -900,8 +900,9 @@ def wire_shapes(client, payer_id):
     return norm(created.json()), norm(detail.json()), refs, norm
 
 
-#: Keys added since 0.27.1, and only these: the recipient snapshot.
-ADDED_SINCE_0271 = {"recipient_name": "Recipient B", "desk_ref": ""}
+#: Keys added since 0.27.1, and only these: the recipient snapshot and
+#: ``funds_captured`` (true on every shape here but the pending create answer).
+ADDED_SINCE_0271 = {"recipient_name": "Recipient B", "desk_ref": "", "funds_captured": True}
 
 
 @pytest.mark.django_db
@@ -911,8 +912,8 @@ def test_the_happy_path_answers_and_facts_are_unchanged(setup, events):
     created, detail, _, norm = wire_shapes(client, str(user.pk))
     facts = {n: norm(p) for n, p in _ref_events(events)}
     assert sorted(facts) == ["payment.completed", "payment.refunded"]
-    for got, golden in ((created, GOLDEN_CREATE), (detail, GOLDEN_DETAIL),
-                        (facts["payment.completed"], GOLDEN_COMPLETED),
-                        (facts["payment.refunded"], GOLDEN_REFUNDED)):
+    for got, golden, captured in ((created, GOLDEN_CREATE, False), (detail, GOLDEN_DETAIL, True),
+                                  (facts["payment.completed"], GOLDEN_COMPLETED, True),
+                                  (facts["payment.refunded"], GOLDEN_REFUNDED, True)):
         assert set(got) - set(golden) == set(ADDED_SINCE_0271)
-        assert got == {**golden, **ADDED_SINCE_0271}
+        assert got == {**golden, **ADDED_SINCE_0271, "funds_captured": captured}
