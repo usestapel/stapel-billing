@@ -501,7 +501,8 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
   create, logs an error, and the payment is still booked `succeeded`.
 - **Lost lock waits.** A deadlock victim or a lock timeout (SQLSTATE
   `40P01` / `55P03`) rolls its transaction back whole; billing runs it once
-  more, and a second loss is `PaymentBusy` (nothing written). Callbacks
+  more, and a second loss is `PaymentBusy` (nothing written). Callbacks and
+  the prototype mock routes (`payments/{id}/mock` answers `outcome: "busy"`)
   answer it 503, the poll counts it `unavailable` and reschedules, a create
   refuses the claim step that lost twice as `payment_in_progress`, an
   unapplied create answer leaves the intent for the next resume, an

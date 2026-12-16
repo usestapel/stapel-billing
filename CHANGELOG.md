@@ -332,7 +332,9 @@ paid"; without one it keeps its state and goes to review.
 - A transaction that loses a lock wait (a deadlock victim, or past a lock
   timeout) rolls back whole and runs once more; a second loss is
   `payments.PaymentBusy`, nothing written. A provider callback answers it
-  with 503 (the provider redelivers), the poll counts the row
+  with 503 (the provider redelivers), so do the prototype mock routes
+  (`payments/{id}/mock` with `outcome: "busy"`, and the mock checkout
+  page), the poll counts the row
   `unavailable` and asks again later, a create whose provider answer
   cannot be tied returns the intent as it stands (the next resume ties the
   same object), a refund whose answer cannot be applied stays pending and
