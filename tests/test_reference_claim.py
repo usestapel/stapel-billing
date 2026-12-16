@@ -18,6 +18,7 @@ neither the race nor a missing savepoint.
 
 import os
 import threading
+import time
 from datetime import timedelta
 
 import pytest
@@ -294,6 +295,187 @@ def test_the_claim_is_retried_exactly_once(setup, monkeypatch):
     assert Payment.objects.count() == 0
 
 
+# ─── A paid payment keeps its reference, whoever holds the claim ─────
+
+
+def _expired_with_object(payer="u-1", key="k-a"):
+    """The create's answer was lost and the intent expired at its bound
+    (``provider_unconfirmed``): its claim is released, its provider object
+    exists and names it."""
+    STATE.fail_next = ["lost"]
+    with pytest.raises(payments.PaymentError):
+        _create(payer=payer, key=key)
+    first = Payment.objects.get(idempotency_key=key)
+    Payment.objects.filter(pk=first.pk).update(
+        created_at=timezone.now() - timedelta(hours=25), next_check_at=None)
+    again, _ = _create(payer=payer, key=key)
+    assert (again.pk, again.status, again.provider_ref) == (first.pk, "expired", "")
+    assert not _held_by(first)
+    [ref] = [r for r, o in STATE.objects.items() if o["payment_id"] == str(first.pk)]
+    return first, ref
+
+
+def _late_success(payment, ref, **kw):
+    STATE.set_status(ref, "succeeded", **kw)
+    payments.handle_callback("fake", body=STATE.notification(ref, payment_id=str(payment.pk)),
+                             headers={SIGNATURE_HEADER: SIGNATURE_OK}, source_ip="192.0.2.10")
+    payment.refresh_from_db()
+    assert payment.status == "succeeded"
+
+
+def test_a_late_success_takes_its_reference_back(setup):
+    """The reviewer's case: A expired, its claim released, then A was paid
+    after all. The next payer must meet a paid reference, not a free one."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    a, ref = _expired_with_object()
+    _late_success(a, ref)
+    assert a.review_reason == "late_success"
+    assert _held_by(a)
+    assert _refused(payer="u-3", key="k-c") == "paid"
+    assert Payment.objects.count() == 1
+
+
+def test_a_late_success_leaves_a_reference_another_payment_took(setup):
+    """B took the reference while A stood expired; A's money turns up. B
+    keeps the claim, and A is flagged for a person."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    a, ref = _expired_with_object()
+    b, created = _create(payer="u-2", key="k-b")
+    assert created and _held_by(b)
+    _late_success(a, ref)
+    assert _held_by(b) and not _held_by(a)
+    assert (a.needs_review, a.review_reason) == (True, "late_success")
+    _settle(b, "succeeded")
+    b.refresh_from_db()
+    assert (b.needs_review, b.review_reason) == (True, "repeat_reference_payment")
+
+
+def test_a_late_success_collects_a_claim_its_holder_never_released(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    a, ref = _expired_with_object()
+    b, _ = _create(payer="u-2", key="k-b")
+    Payment.objects.filter(pk=b.pk).update(status="failed")             # an older pod
+    _late_success(a, ref)
+    assert _held_by(a) and not _held_by(b)
+
+
+@pytest.mark.parametrize("refunded,refused", [(0, "paid"), (1, "paid"), (450000, None)])
+def test_a_paid_payment_without_a_claim_still_refuses(setup, refunded, refused):
+    """Paid before the claim existed (or its claim was lost): a reference
+    with a succeeded payment not refunded in full is paid, claim or not."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    old, _ = _create(payer="u-1", key="k-a")
+    _settle(old, "succeeded")
+    Payment.objects.filter(pk=old.pk).update(refunded_minor=refunded)
+    _claims().all().delete()
+    if refused:
+        assert _refused(payer="u-2", key="k-b") == refused
+        assert not _claims().exists()
+    else:
+        second, created = _create(payer="u-2", key="k-b")
+        assert created and _held_by(second)
+
+
+def test_a_paid_payment_refuses_although_an_ended_one_holds_the_claim(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    paid, _ = _create(payer="u-1", key="k-a")
+    _settle(paid, "succeeded")
+    _claims().all().delete()
+    stale = Payment.objects.create(
+        payer_id="u-9", scope_key=host.SCOPE_B, provider="fake", method="sbp", currency="RUB",
+        amount_minor=450000, idempotency_key="k-z", request_fingerprint="x", status="failed")
+    _claims().create(reference_type=host.REFERENCE_TYPE, reference_key="inv-1", payment=stale)
+    assert _refused(payer="u-2", key="k-b") == "paid"
+
+
+def test_an_overpaid_payment_keeps_its_reference_until_the_captured_sum_is_back(setup):
+    """The provider took more than asked (amount_mismatch): refunding the
+    asked sum leaves money with the reference; only the captured sum
+    releases it."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    STATE.set_status(first.provider_ref, "succeeded", amount_minor=500000)
+    _callback(first.provider_ref)
+    first.refresh_from_db()
+    assert (first.status, first.provider_amount_minor) == ("succeeded", 500000)
+    payments.refund_payment(first.id, idempotency_key="r-1", amount_minor=450000)
+    first.refresh_from_db()
+    assert first.refunded_minor == 450000
+    assert _held_by(first)
+    assert _refused(payer="u-2", key="k-b") == "paid"
+    payments.refund_payment(first.id, idempotency_key="r-2", amount_minor=50000)
+    assert not _claims().exists()
+    second, created = _create(payer="u-2", key="k-c")
+    assert created
+
+
+# ─── Claims for payments written before the upgrade ──────────────────
+
+
+def _backfill(*args):
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    out = StringIO()
+    call_command("billing_backfill_reference_claims", *args, stdout=out)
+    return out.getvalue()
+
+
+def test_the_backfill_claims_open_payments_written_before_the_upgrade(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    host.add_invoice("inv-2", scope=host.SCOPE_B)
+    host.add_invoice("don-1", scope=host.SCOPE_B)
+    open_one, _ = _create(payer="u-1", keys=("inv-1", "inv-2"), key="k-a")
+    gone, _ = _create(payer="u-2", keys=("don-1",), key="k-d", ref_type=REPEATABLE)
+    _claims().all().delete()
+    out = _backfill()
+    assert set(_claims().values_list("reference_key", "payment_id")) == {
+        ("inv-1", open_one.pk), ("inv-2", open_one.pk)}
+    assert "claimed 2" in out
+    assert _refused(payer="u-3", key="k-c") == "payment_in_progress"
+    assert _backfill().count("claimed 0") == 1                         # a rerun changes nothing
+    assert _claims().count() == 2
+
+
+def test_the_backfill_leaves_paid_and_ended_payments_unclaimed(setup):
+    """A paid payment needs no claim (the reference is refused as paid
+    from the payment itself); an ended one must not hold its reference."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    host.add_invoice("inv-2", scope=host.SCOPE_B)
+    paid, _ = _create(payer="u-1", key="k-a")
+    _settle(paid, "succeeded")
+    ended, _ = _create(payer="u-2", keys=("inv-2",), key="k-b")
+    _settle(ended, "failed")
+    _claims().all().delete()
+    assert "claimed 0" in _backfill()
+    assert not _claims().exists()
+    assert _refused(payer="u-3", key="k-c") == "paid"
+
+
+def test_the_backfill_gives_a_contested_reference_to_the_oldest_open_payment(setup):
+    """Two open payments for one reference from before the upgrade: the
+    oldest gets the claim, the other is reported and left as it is."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    older, _ = _create(payer="u-1", key="k-a")
+    _claims().all().delete()
+    newer, _ = _create(payer="u-2", key="k-b")
+    _claims().all().delete()
+    Payment.objects.filter(pk=older.pk).update(created_at=timezone.now() - timedelta(hours=1))
+    out = _backfill()
+    assert _held_by(older) and not _held_by(newer)
+    assert str(newer.pk) in out and "contested 1" in out
+    assert "contested 1" in _backfill() and _claims().count() == 1
+
+
+def test_the_backfill_dry_run_writes_nothing(setup):
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    _create(payer="u-1", key="k-a")
+    _claims().all().delete()
+    assert "claimed 1" in _backfill("--dry-run")
+    assert not _claims().exists()
+
+
 # ─── The schema ──────────────────────────────────────────────────────
 
 
@@ -485,3 +667,45 @@ def test_the_same_payers_racing_replays_get_one_payment(settings):
     assert len({p.pk for p, _ in results}) == 1
     assert sorted(created for _, created in results) == [False, True]
     assert _claims().count() == 1
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+def test_a_late_success_and_the_next_payer_race_for_the_reference(settings, monkeypatch):
+    """A's money is applied (its row locked, its claim taken back, not yet
+    committed) while the next payer inserts its claim. The next payer's
+    INSERT waits on A's uncommitted claim, then meets A paid."""
+    assert connection.vendor == "postgresql"
+    _settings(settings)
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    a, ref = _expired_with_object()
+    STATE.set_status(ref, "succeeded")
+    reclaimed = threading.Event()
+    real = payments._insert_claim
+
+    def staged(payment, ref_type, ref_key):
+        out = real(payment, ref_type, ref_key)
+        if str(payment.pk) == str(a.pk):
+            reclaimed.set()
+            time.sleep(0.8)                          # the next payer is waiting by now
+        return out
+
+    monkeypatch.setattr(payments, "_insert_claim", staged)
+
+    def late():
+        payments.handle_callback("fake", body=STATE.notification(ref, payment_id=str(a.pk)),
+                                 headers={SIGNATURE_HEADER: SIGNATURE_OK},
+                                 source_ip="192.0.2.10")
+        return "applied"
+
+    def next_payer():
+        assert reclaimed.wait(timeout=10)
+        return _create(payer="u-3", key="k-c")
+
+    results, errors = _run_together([late, next_payer])
+    assert results[0] == "applied" and errors[0] is None, (results, errors)
+    assert isinstance(errors[1], payments.PaymentError), (results, errors)
+    assert errors[1].data["reason"] == "paid"
+    a.refresh_from_db()
+    assert a.status == "succeeded" and _held_by(a)
+    assert Payment.objects.count() == 1
