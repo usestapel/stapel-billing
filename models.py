@@ -1229,6 +1229,35 @@ class PaymentItem(models.Model):
         indexes = [models.Index(fields=["reference_type", "reference_key"])]
 
 
+class PaymentReferenceClaim(models.Model):
+    """The one payment that holds a reference right now.
+
+    Written in the transaction that inserts the payment, for every item whose
+    type does not allow repeat payments; unique per reference, so a second
+    payment for it fails to insert and is refused (``409
+    reference_not_payable``, reason ``payment_in_progress`` or ``paid``).
+    Deleted when the holder ends unpaid (``failed`` / ``cancelled`` /
+    ``expired``) or is refunded in full; a claim whose holder ended without
+    deleting it is collected by the next payment that needs the reference.
+    A partly refunded payment keeps its claim.
+    """
+
+    id = models.BigAutoField(primary_key=True)
+    reference_type = models.CharField(max_length=64)
+    reference_key = models.CharField(max_length=255)
+    payment = models.ForeignKey(Payment, on_delete=models.CASCADE, related_name="reference_claims")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "billing_payment_reference_claim"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["reference_type", "reference_key"],
+                name="billing_payment_reference_claim_unique",
+            ),
+        ]
+
+
 class PaymentItemFacet(models.Model):
     """A filterable label the quote attached to an item (``plot`` = ``12``).
 

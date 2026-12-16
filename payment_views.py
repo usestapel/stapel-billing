@@ -591,15 +591,19 @@ class PaymentMockView(ProviderCallViewMixin, SerializerSeamMixin, GuestDeniedMix
             return StapelErrorResponse(404, ERR_404_PAYMENT_NOT_FOUND)
         ser = self.get_request_serializer_class()(data=request.data)
         ser.is_valid(raise_exception=True)
+        status = 200
         try:
             outcome = payments.drive_mock(payment, ser.validated_data.outcome)
         except payments.PaymentError as exc:
             return _error(exc)
+        except payments.PaymentBusy:
+            # Nothing was written: ask again, as a provider callback would.
+            outcome, status = "busy", 503
         payment.refresh_from_db()
         response_cls = self.get_response_serializer_class()
         return StapelResponse(response_cls(PaymentMockResponse(
             outcome=outcome, payment=payment_to_dto(payment),
-        )))
+        )), status=status)
 
 
 _MOCK_PAGE = """<!doctype html>
@@ -669,6 +673,9 @@ class MockCheckoutPageView(ProviderCallViewMixin, View):
             payments.drive_mock(payment, request.POST.get("outcome", ""))
         except payments.PaymentError:
             return HttpResponse("Bad outcome", status=400, content_type="text/plain")
+        except payments.PaymentBusy:
+            return HttpResponse("Busy, nothing was recorded: try again", status=503,
+                                content_type="text/plain")
         if payment.return_url:
             # Set by hand: the URL was validated at creation and may be an
             # app deep link, a scheme HttpResponseRedirect refuses.

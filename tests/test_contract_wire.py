@@ -699,6 +699,13 @@ def payments_conf():
     payment_host.add_invoice("inv-2", amount=295000, facets={"unit": "14"})
     payment_host.add_invoice("inv-b", scope=payment_host.SCOPE_B, amount=100000)
     conf = payment_host.billing_settings({"PAYMENT_PROVIDER": PROVIDER_PATH})
+    # The canary drives every recipe in one database and the recipes reuse
+    # these invoices: repeat payments keep them from claiming each other's
+    # references (the claim itself is tests/test_reference_claim.py's).
+    conf["REFERENCE_TYPES"] = {
+        name: {**spec, "allow_repeat_payments": True}
+        for name, spec in conf["REFERENCE_TYPES"].items()
+    }
     with override_settings(STAPEL_POSTURE=payment_host.PROTOTYPE), billing_conf(**conf):
         yield payment_host
 

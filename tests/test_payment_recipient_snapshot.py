@@ -79,10 +79,12 @@ def setup(settings, db):
     return settings
 
 
-def _create(key="k-1", payer="u-1"):
+def _create(key="k-1", payer="u-1", ref="inv-b"):
+    if ref not in host.INVOICES:
+        host.add_invoice(ref, scope=host.SCOPE_B)
     return payments.create_payment(
         payer_id=payer, method="sbp", idempotency_key=key,
-        items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-b"}],
+        items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": ref}],
     )
 
 
@@ -403,10 +405,10 @@ def test_every_reference_fact_carries_the_snapshot_from_the_row(setup, events):
     _reconfigure(setup)                          # facts read the row, not the merchant
     _callback(completed.provider_ref)
     payments.refund_payment(completed.id, idempotency_key="r-1", amount_minor=1000)
-    failed, _ = _create(key="k-fail", payer="u-2")
+    failed, _ = _create(key="k-fail", payer="u-2", ref="inv-c")
     STATE.set_status(failed.provider_ref, "failed")
     _callback(failed.provider_ref)
-    review, _ = _create(key="k-rev", payer="u-3")
+    review, _ = _create(key="k-rev", payer="u-3", ref="inv-d")
     STATE.set_status(review.provider_ref, "succeeded", amount_minor=1)
     _callback(review.provider_ref)
 
@@ -515,7 +517,7 @@ def test_two_desks_in_one_scope_never_settle_each_others_payments(setup):
     desks["current"] = desk_a
     pay_a, _ = _create(key="k-a")
     desks["current"] = desk_b
-    pay_b, _ = _create(key="k-b", payer="u-2")
+    pay_b, _ = _create(key="k-b", payer="u-2", ref="inv-c")
     assert (Payment.objects.get(pk=pay_a.pk).desk_ref, Payment.objects.get(pk=pay_b.pk).desk_ref) == (DESK_1, DESK_2)
 
     # Desk B's object, claiming to be A's payment, settles B or nothing.
@@ -2376,7 +2378,7 @@ def test_a_capture_without_a_given_merchant_checks_the_desk(setup, events):
 
 def test_a_live_merchant_without_a_desk_is_another_desk_for_a_payment_that_recorded_one(setup):
     payment = _paid()
-    intent, _ = _create(key="k-nodesk-live")
+    intent, _ = _create(key="k-nodesk-live", ref="inv-c")
     _merchants(setup, desk_ref="")
     assert _refund_refused(payment, "r-nodesk") == (
         409, "error.409.payments_unavailable", {"reason": "desk_changed"})

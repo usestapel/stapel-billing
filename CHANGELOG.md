@@ -47,6 +47,30 @@
   send. Keep the window short, and look at payments flagged
   `resubmit_rejected` that ended `expired` in it: a provider object that
   turns up later still raises `late_submit` / `late_success`.
+- After `migrate` applies `0016_payment_reference_claim` and the new code
+  serves, run `manage.py billing_backfill_reference_claims` (dry-run
+  first; it can run again at any time). Payments that were open before
+  the upgrade hold no claim until it runs, so a second payer could still
+  start a payment for their references. Payments a 0.28.x pod writes
+  during a rolling deploy hold none either: run it once more after the
+  last old pod is gone. It prints contested pairs (an open payment whose
+  reference another payment holds) one per line and keeps them nowhere
+  else: save the output, a person reconciles each pair. A payment it
+  reports `busy` was left as it was; run the command again.
+- `409 reference_not_payable` now comes in two shapes of `params`: the
+  host's quote refused an item (`params.items`, as before), or another
+  payment holds the reference (`params.reason` `payment_in_progress` or
+  `paid`, `params.reference_type`, `params.reference_key`). A client must
+  understand both and tell `payment_in_progress` (wait, or go back to the
+  open payment) from `paid` (nothing to pay).
+- `record_refund_outcome`, `record_payment_outcome` and
+  `attach_provider_object` act on a person's word: billing measures
+  nothing for the first two and only the object named by the person for
+  the third. Give them to the people who check the provider, and keep
+  the `actor` / `note` they write: those rows are the only record of why
+  money was taken as not paid. `close_stuck_payment` and
+  `close_stuck_refund` measure first and close only on the provider's own
+  answer.
 
 ### Added — route off-switch axes
 
@@ -196,6 +220,56 @@ paid"; without one it keeps its state and goes to review.
   `reason`: `not_open`, `no_provider_object`, `unmeasured`, `not_final`,
   `refunded` — a paid-out answer is applied as such).
 
+### Added — a person records "not paid" where nothing can be measured
+
+- A pending refund without a provider object that billing stopped
+  measuring (a rejected re-send, the idempotence window passed, or
+  `poll_stopped` from an older release) had no close path:
+  `close_stuck_refund` refuses it (`no_provider_object`), and its amount
+  stayed reserved forever. `payments.record_refund_outcome(refund, *,
+  actor, note="", outcome)` records, asking nobody, that it paid nothing
+  out: `outcome` is `failed` only (`payment.refund_failed`, the amount
+  refundable again). A payout is never recorded without its provider
+  object (`ValueError`); only a measurement books it.
+- An intent whose re-submit was rejected (`created`, no provider object,
+  `resubmit_rejected`) is neither re-sent nor expired and
+  `close_stuck_payment` refuses it; with the reference claim it refused
+  every other payer of its reference until its provider object turned up.
+  `payments.record_payment_outcome(payment, *, actor, note="", outcome)`
+  records it unpaid (`failed` / `cancelled` only; `succeeded` is a
+  `ValueError` — money that moved has a provider object to measure): the
+  payment ends with `payment.failed` (`status_reason`
+  `recorded_by_operator`) and releases its claim, so the next payer goes
+  through.
+- Such an intent whose provider does hold an object (the first submit's
+  answer was lost) kept its reference until a callback named it.
+  `payments.attach_provider_object(payment, *, provider_ref, actor,
+  note="")` measures the object the person found (`fetch_payment` through
+  the payment's desk) and ties it only when it names the payment and holds
+  its amount and currency; it is applied as `refresh_payment` applies a
+  measurement (an unpaid final frees the reference, `succeeded` completes
+  the payment, an open one is polled), the `resubmit_rejected` /
+  `poll_gave_up` clears with `cleared_by: operator`, and a history row
+  `operator_attached` plus a journal row `operator_attach` (with the
+  `provider_ref`) record it. Refused (`PaymentNotClosable`) as `not_open`,
+  `has_provider_object`, `unmeasured`, `foreign_object` or
+  `amount_mismatch`. `attach_provider_object` and `OPERATOR_ATTACHED` join
+  `payments.__all__`; `apply_snapshot` takes an `operator` keyword for it.
+- Both records clear the review the object owed with `cleared_by: operator` (actor
+  and note) and write a history row (`refund_operator_recorded` /
+  `operator_recorded`, source `operator`, `actor`, `note`). Both refuse
+  (`RefundNotClosable` / `PaymentNotClosable`) as `not_open`,
+  `has_provider_object` (use `close_stuck_refund` / `close_stuck_payment`)
+  or `not_stopped`. `record_refund_outcome`, `record_payment_outcome`,
+  `REFUND_OPERATOR_RECORDED`, `OPERATOR_RECORDED`,
+  `REFUND_RECORDED_OUTCOMES` and `PAYMENT_RECORDED_OUTCOMES` join
+  `payments.__all__`.
+- `W111`'s hint names the call for each refund it counts:
+  `close_stuck_refund` for one with a provider object,
+  `record_refund_outcome(outcome='failed')` for one without that paid
+  nothing out (it named `close_stuck_refund` for both, which cannot close
+  the second).
+
 ### Fixed — a refund's first send is recorded
 
 - `PaymentRefund.submitted` (migration `0015_refund_submitted`, one
@@ -214,6 +288,69 @@ paid"; without one it keeps its state and goes to review.
 - A row written by 0.28.0 (`submitted` NULL) is taken as sent. During a
   rolling deploy a 0.28.0 worker that sends a row this release wrote does
   not record the send; if a later re-send is rejected, the refund fails.
+
+### Fixed — two payers can no longer pay one reference at once
+
+- A reference whose type does not allow repeat payments is claimed by the
+  payment that pays it: `PaymentReferenceClaim` (unique per
+  `(reference_type, reference_key)`), inserted in the transaction that
+  inserts the payment. A second payment for it — another payer, or the same
+  payer with a new key — is refused with `409 reference_not_payable`,
+  `params.reason` `payment_in_progress` (the holder is open) or `paid`
+  (succeeded, not refunded in full), plus `reference_type` /
+  `reference_key`; nothing is written and the provider is not asked. Before,
+  both payments were created and the second success only raised
+  `repeat_reference_payment` after the money moved.
+- The claim is released when its payment ends `failed` / `cancelled` /
+  `expired` or is refunded in full — in full meaning the sum the provider
+  actually took (`provider_amount_minor` when it measured one, so an
+  overpayment keeps the reference until it is back too; a partial refund
+  keeps it). A claim whose holder ended without releasing it is collected
+  under the holder's row lock by the next payment that needs the
+  reference, which then retries its INSERT once.
+- A paid reference stays paid whoever holds the claim: a reference with
+  any succeeded payment not refunded in full is refused as `paid`, also
+  when no claim exists (a payment from before the upgrade) or an ended
+  payment holds a stale one.
+- A late success (a payment that ended unpaid and then turned out paid)
+  takes its reference back under its row lock. Before, it left the
+  reference free and a second payer could pay it again. A reference
+  another live or paid payment took meanwhile stays with that payment; the
+  late success is flagged `late_success` and the other payment
+  `repeat_reference_payment` when it succeeds.
+- A late success and a create claiming the same references no longer
+  deadlock into a 500. The late success holds the row locks of every
+  payment on its references; a create that already claimed one of them
+  (not committed yet) can wait for one of those rows while the late
+  success waits for its claim. The late success now waits at most
+  `PAYMENT_CLAIM_LOCK_TIMEOUT_MS` (Postgres `lock_timeout`, 200 ms by
+  default) per reference, then leaves the reference to the create (logged
+  as an error) and is booked `succeeded` and flagged `late_success` anyway;
+  the create is flagged `repeat_reference_payment` if it succeeds. A
+  create Postgres picks as the deadlock victim retries that claim once,
+  then answers `409 reference_not_payable` `payment_in_progress`.
+- A transaction that loses a lock wait (a deadlock victim, or past a lock
+  timeout) rolls back whole and runs once more; a second loss is
+  `payments.PaymentBusy`, nothing written. A provider callback answers it
+  with 503 (the provider redelivers), so do the prototype mock routes
+  (`payments/{id}/mock` with `outcome: "busy"`, and the mock checkout
+  page), the poll counts the row
+  `unavailable` and asks again later, a create whose provider answer
+  cannot be tied returns the intent as it stands (the next resume ties the
+  same object), a refund whose answer cannot be applied stays pending and
+  is measured again. `record_payment_outcome` / `record_refund_outcome`
+  retry the same way and raise `PaymentBusy` on a second loss; the other
+  operator calls raise it from the measured answer they apply.
+- `manage.py billing_backfill_reference_claims [--dry-run]` claims the
+  references of open payments written before the upgrade, oldest first;
+  a reference already claimed by another payment is reported
+  (`contested`) and left. Paid and ended payments are not claimed (see
+  above). A payment whose claim waits past the lock timeout is reported
+  `busy` and left. Idempotent.
+- The same payer's replay with the same idempotency key still answers with
+  the same payment. Types with `allow_repeat_payments: true` are not claimed.
+- Migration `0016_payment_reference_claim`: one new table, nothing else
+  changes; a 0.28.x pod keeps inserting payments (without claims) after it.
 
 ### Changed
 

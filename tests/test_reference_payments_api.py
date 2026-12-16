@@ -164,7 +164,8 @@ def test_mock_page_and_driver(setup):
     assert done.status_code == 302 and done["Location"] == "acme://payments/done"
     assert Payment.objects.get(pk=data["id"]).status == "succeeded"
 
-    other = payer.post(BASE, _body("inv-1", key="idem-2"), format="json").json()
+    host.add_invoice("inv-2")
+    other = payer.post(BASE, _body("inv-2", key="idem-2"), format="json").json()
     drive = payer.post(f"{BASE}/{other['id']}/mock", {"outcome": "failed"}, format="json")
     assert drive.status_code == 200 and drive.json()["payment"]["status"] == "failed"
 
@@ -177,6 +178,47 @@ def test_mock_surfaces_are_404_outside_the_prototype(setup, settings):
     assert APIClient().get(data["confirmation"]["url"]).status_code == 404
     assert payer.post(f"{BASE}/{data['id']}/mock", {"outcome": "succeeded"},
                       format="json").status_code == 404
+
+
+def _lost_lock_waits(monkeypatch):
+    """Every apply of the provider's answer loses its lock wait (Postgres
+    picked it as a deadlock victim): billing answers PaymentBusy."""
+    from django.db import OperationalError
+
+    from stapel_billing import payments
+
+    def lost(*args, **kwargs):
+        exc = OperationalError("deadlock detected")
+        exc.__cause__ = type("PgError", (Exception,), {"sqlstate": "40P01"})("deadlock detected")
+        raise exc
+
+    monkeypatch.setattr(payments, "_apply_snapshot_once", lost)
+
+
+def test_the_mock_driver_answers_503_when_the_payment_is_busy(setup, monkeypatch):
+    """Like a provider callback: nothing was written, ask again (no 500)."""
+    host.add_invoice("inv-1")
+    payer, _ = _client("payer")
+    data = payer.post(BASE, _body("inv-1"), format="json").json()
+    _lost_lock_waits(monkeypatch)
+    drive = payer.post(f"{BASE}/{data['id']}/mock", {"outcome": "succeeded"}, format="json")
+    assert drive.status_code == 503, drive.content
+    assert drive.json()["outcome"] == "busy"
+    assert drive.json()["payment"]["status"] == "pending"
+    assert Payment.objects.get(pk=data["id"]).status == "pending"
+    monkeypatch.undo()
+    again = payer.post(f"{BASE}/{data['id']}/mock", {"outcome": "succeeded"}, format="json")
+    assert again.status_code == 200 and again.json()["payment"]["status"] == "succeeded"
+
+
+def test_the_mock_page_answers_503_when_the_payment_is_busy(setup, monkeypatch):
+    host.add_invoice("inv-1")
+    payer, _ = _client("payer")
+    data = payer.post(BASE, _body("inv-1", return_url="acme://payments/done"), format="json").json()
+    _lost_lock_waits(monkeypatch)
+    page = APIClient().post(data["confirmation"]["url"], {"outcome": "succeeded"})
+    assert page.status_code == 503, page.content
+    assert Payment.objects.get(pk=data["id"]).status == "pending"
 
 
 def test_guests_and_anonymous_are_refused(setup):

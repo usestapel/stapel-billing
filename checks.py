@@ -594,15 +594,29 @@ def check_refunds_stopped_by_an_older_release(app_configs, databases=None, **kwa
             if not stopped.exists():
                 continue
             count = _bounded_count(stopped)
+            measurable = stopped.exclude(provider_ref="")
+            blind = stopped.filter(provider_ref="")
+            hints = []
+            if measurable.exists():
+                hints.append(
+                    f"{_bounded_count(measurable)} with a provider object: close each "
+                    "with stapel_billing.payments.close_stuck_refund (measured first) or "
+                    "wait for its provider callback.")
+            if blind.exists():
+                hints.append(
+                    f"{_bounded_count(blind)} without a provider object (the create never "
+                    "answered): nothing can measure them; check each at the provider, and "
+                    "if it paid nothing out record that with "
+                    "stapel_billing.payments.record_refund_outcome(outcome='failed'). A "
+                    "payout is never recorded without its provider object: one the provider "
+                    "did pay out stays pending, its payment in review.")
         except DatabaseError:
             continue
         found.append(checks.Warning(
             f"Database '{alias}' has {count} pending refund(s) an older release "
             "stopped polling (last_error 'poll_stopped'): nothing measures them "
             "and their money may or may not have gone back.",
-            hint="Check each at the provider, then close it with "
-                 "stapel_billing.payments.close_stuck_refund (measured first) or "
-                 "wait for its provider callback.",
+            hint=" ".join(hints),
             id="stapel_billing.W111",
         ))
     return found

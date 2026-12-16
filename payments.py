@@ -10,7 +10,10 @@ The flow, and the rule each step keeps:
 2. **Checkpoint** (``create_payment``), three phases. Phase 1, one short
    transaction: the ``Payment`` row (an INTENT: ``created`` with no
    ``provider_ref``), its items and facets, unique per
-   ``(payer, idempotency_key)``; committed. Phase 2, no transaction and no
+   ``(payer, idempotency_key)``, and the claim of each reference whose type
+   does not allow repeat payments (``PaymentReferenceClaim``: one open or
+   paid payment per reference, a second one is refused with ``409
+   reference_not_payable``); committed. Phase 2, no transaction and no
    lock: the provider is asked, with the payment id as its idempotence key.
    Phase 3: the answer is applied under that payment's row lock only
    (``apply_snapshot``). One caller at a time may take an intent to the
@@ -47,7 +50,7 @@ import hashlib
 import json
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Iterable, Mapping, Optional
@@ -184,6 +187,16 @@ OPERATOR_CLOSED = "operator_closed"
 #: History reason (on the payment) of a person closing a stuck refund
 #: (``close_stuck_refund``).
 REFUND_OPERATOR_CLOSED = "refund_operator_closed"
+#: History reason (on the payment) of a person recording the outcome of a
+#: refund billing cannot measure (``record_refund_outcome``).
+REFUND_OPERATOR_RECORDED = "refund_operator_recorded"
+#: History reason of a person recording an intent billing cannot measure as
+#: unpaid (``record_payment_outcome``); the ``status_reason`` it ends with.
+OPERATOR_RECORDED = "operator_recorded"
+RECORDED_BY_OPERATOR = "recorded_by_operator"
+#: History reason of a person attaching the provider object of a payment
+#: that lost its create answer (``attach_provider_object``).
+OPERATOR_ATTACHED = "operator_attached"
 #: History reason of a ``poll_gave_up`` / ``resubmit_rejected`` cleared by a
 #: measurement that left no object owing it.
 POLL_MEASURED = "poll_measured"
@@ -204,6 +217,11 @@ DESK_NOTIFY_INTERVAL = timedelta(hours=24)
 #: ``status_reason`` of an intent the provider never confirmed within the
 #: bound (``RESUBMIT_WINDOW``, or the polling give-up horizon if shorter).
 REASON_PROVIDER_UNCONFIRMED = "provider_unconfirmed"
+
+#: ``data.reason`` of a ``409 reference_not_payable`` refused by the
+#: reference claim: another payment for the reference is open, or paid.
+CLAIM_IN_PROGRESS = "payment_in_progress"
+CLAIM_PAID = "paid"
 
 #: ``last_error`` an older release wrote on a pending refund (or a late row)
 #: whose polling it stopped. Still read: such a refund is not polled again.
@@ -288,6 +306,63 @@ class ProviderCallInTransaction(RuntimeError):
     as the payment views do), and code inside ``transaction.atomic()`` calls
     them from ``transaction.on_commit`` instead.
     """
+
+
+class PaymentBusy(RuntimeError):
+    """The payment's rows stayed busy: Postgres picked this transaction as a
+    deadlock victim, or its lock wait timed out — twice in a row. Nothing
+    was written (the transaction rolled back whole); ask again. A provider
+    callback answers it with 503 (the provider redelivers), the poll counts
+    it ``unavailable`` and reschedules the row."""
+
+
+#: SQLSTATEs of a lost lock wait: deadlock_detected, lock_not_available.
+_LOCK_CONFLICT_STATES = ("40P01", "55P03")
+
+
+def _lock_conflict(exc: BaseException) -> bool:
+    """*exc* is a deadlock or a lock timeout (Postgres), nothing else."""
+    from django.db import OperationalError
+
+    if not isinstance(exc, OperationalError):
+        return False
+    cause = exc.__cause__
+    state = getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None)
+    return state in _LOCK_CONFLICT_STATES
+
+
+def _with_lock_retry(what: str, fn):
+    """Run *fn* (one whole transaction) once more when it lost a lock wait;
+    a second loss is :class:`PaymentBusy`. Inside an enclosing transaction
+    nothing can be retried here: the loss propagates to the outermost one."""
+    from django.db import OperationalError, connection
+
+    for attempt in range(2):
+        try:
+            return fn()
+        except OperationalError as exc:
+            enclosed = any(not getattr(b, "_from_testcase", False)
+                           for b in connection.atomic_blocks)
+            if not _lock_conflict(exc) or enclosed:
+                raise
+            if attempt:
+                logger.warning("billing: %s lost a lock wait twice; nothing written",
+                               what, exc_info=True)
+                raise PaymentBusy(f"{what}: lost a lock wait twice "
+                                  f"({type(exc.__cause__).__name__})") from exc
+            logger.warning("billing: %s lost a lock wait; trying once more", what)
+
+
+def _lock_retried(fn):
+    """:func:`_with_lock_retry` around a call that is one transaction and
+    asks no provider (a person's record): re-run whole, it reads again."""
+    import functools
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        return _with_lock_retry(fn.__name__, lambda: fn(*args, **kwargs))
+
+    return run
 
 
 def _refuse_inside_transaction(what: str) -> None:
@@ -637,6 +712,7 @@ def create_payment(
                     PaymentItemFacet(item=item, payment=payment, key=k, value=v)
                     for k, v in q.facets.items()
                 ])
+            _claim_references(payment, pairs)
             _record_change(payment, "", PaymentStatus.CREATED, True, "", SOURCE_CREATE, "")
     except IntegrityError:
         existing = Payment.objects.filter(payer_id=payer_id, idempotency_key=key).first()
@@ -647,6 +723,217 @@ def create_payment(
     _submit(payment, merchant)
     payment.refresh_from_db()
     return payment, True
+
+
+def _claim_references(payment, pairs) -> None:
+    """Claim every reference of *payment* whose type does not allow repeat
+    payments, inside the transaction that inserts it.
+
+    Each INSERT runs in its own savepoint, so a conflict leaves the outer
+    transaction usable. On a conflict the holder decides
+    (:func:`_claim_holder_verdict`): an open holder refuses with
+    ``payment_in_progress``, a paid one with ``paid``; a holder that ended
+    unpaid or was refunded in full loses its claim and the INSERT is tried
+    exactly once more. A second conflict refuses. References are claimed in
+    sorted order, so two payments sharing several never wait on each other
+    crosswise. A step Postgres picks as a deadlock victim (a late success
+    holding the holder's row waits on this payment's earlier claim) rolls
+    back to its savepoint, its locks with it, and counts as a conflict:
+    tried once more, then ``payment_in_progress``.
+    """
+    for ref_type, ref_key in sorted(pairs):
+        if allows_repeat_payments(ref_type):
+            continue
+        if _paid_on(ref_type, ref_key):
+            raise PaymentError(
+                409, "error.409.reference_not_payable", f"{ref_type}:{ref_key}",
+                data={"reason": CLAIM_PAID, "reference_type": ref_type,
+                      "reference_key": ref_key},
+            )
+        for attempt in range(2):
+            reason = _claim_step(payment, ref_type, ref_key)
+            if reason == "":
+                break
+            if reason != _CLAIM_AGAIN or attempt:
+                raise PaymentError(
+                    409, "error.409.reference_not_payable", f"{ref_type}:{ref_key}",
+                    data={"reason": CLAIM_IN_PROGRESS if reason == _CLAIM_AGAIN else reason,
+                          "reference_type": ref_type, "reference_key": ref_key},
+                )
+
+
+#: :func:`_claim_step`: the reference may be free on a second try.
+_CLAIM_AGAIN = "again"
+
+
+def _claim_step(payment, ref_type: str, ref_key: str) -> str:
+    """One try at the claim, in a savepoint: ``""`` claimed; the holder's
+    verdict (``payment_in_progress`` / ``paid``); or :data:`_CLAIM_AGAIN`
+    — a stale claim was collected, or the step lost a lock wait."""
+    try:
+        with transaction.atomic():
+            try:
+                with transaction.atomic():
+                    _insert_claim(payment, ref_type, ref_key)
+                return ""
+            except IntegrityError:
+                return _claim_holder_verdict(ref_type, ref_key) or _CLAIM_AGAIN
+    except Exception as exc:
+        if not _lock_conflict(exc):
+            raise
+        logger.warning("billing: payment %s lost a lock wait claiming %s:%s",
+                       payment.pk, ref_type, ref_key)
+        return _CLAIM_AGAIN
+
+
+def _insert_claim(payment, ref_type: str, ref_key: str) -> None:
+    from .models import PaymentReferenceClaim
+
+    PaymentReferenceClaim.objects.create(reference_type=ref_type, reference_key=ref_key,
+                                         payment=payment)
+
+
+def _claim_holder_verdict(ref_type: str, ref_key: str) -> str:
+    """Why the reference cannot be claimed now, or ``""`` to try again.
+
+    The holder's row is locked first (the order every status change takes:
+    payment row, then its claim), then read as committed: ``created`` /
+    ``pending`` is ``payment_in_progress``. Any payment for the reference —
+    the holder or another — that ``succeeded`` and is not refunded in full
+    (:func:`_paid_on`) makes it ``paid``. Otherwise the holder ended without
+    releasing its claim (a release older than the claim): the claim is
+    deleted here, in the caller's transaction. A claim already gone answers
+    ``""`` as well.
+    """
+    from .models import Payment, PaymentReferenceClaim
+
+    claim = (PaymentReferenceClaim.objects
+             .filter(reference_type=ref_type, reference_key=ref_key)
+             .values_list("pk", "payment_id").first())
+    if claim is None:
+        return ""
+    claim_pk, holder_pk = claim
+    holder = Payment.objects.select_for_update().filter(pk=holder_pk).first()
+    if holder is not None and holder.status in _OPEN:
+        return CLAIM_IN_PROGRESS
+    if _paid_on(ref_type, ref_key):
+        return CLAIM_PAID
+    PaymentReferenceClaim.objects.filter(pk=claim_pk, payment_id=holder_pk).delete()
+    return ""
+
+
+def _captured_minor(payment) -> int:
+    """What the payment actually took: the provider's measured amount when
+    it said one (an overpayment counts), else the asked amount."""
+    if payment.provider_amount_minor is not None:
+        return payment.provider_amount_minor
+    return payment.amount_minor
+
+
+def _paid_on(ref_type: str, ref_key: str) -> bool:
+    """A payment for the reference succeeded and is not refunded in full
+    (:func:`_captured_minor`) — whether or not it holds the claim (paid
+    before the claim existed, or a claim taken by another payment). Read as
+    committed: a payment being moved to ``succeeded`` right now is not
+    counted (a late success writes its status after taking its claim)."""
+    from django.db.models import F
+    from django.db.models.functions import Coalesce
+
+    from .models import Payment, PaymentItem
+
+    ids = PaymentItem.objects.filter(reference_type=ref_type, reference_key=ref_key
+                                     ).values_list("payment_id", flat=True)
+    paid = Payment.objects.filter(pk__in=ids, status="succeeded")
+    return paid.filter(refunded_minor__lt=Coalesce(F("provider_amount_minor"),
+                                                    F("amount_minor"))).exists()
+
+
+def _reclaim(payment) -> None:
+    """A payment that ended unpaid turned out paid (a late success): take its
+    references back, under its row lock (held by the caller), each INSERT
+    in its own savepoint. A claim whose holder ended is collected once (its
+    own, if an older release never released it, is collected and taken
+    again: the payment is not paid yet as committed); a reference another
+    live or paid payment holds stays with it — the late
+    success is flagged for a person, and that payment as a repeat when it
+    succeeds.
+
+    The caller holds the row locks of every payment sharing a reference, so
+    a create claiming the same references (its claim not committed yet) can
+    be waiting for one of them while this INSERT waits for its claim. Each
+    try waits at most ``PAYMENT_CLAIM_LOCK_TIMEOUT_MS`` (Postgres
+    ``lock_timeout``, set for the try's savepoint only); past it the
+    reference is left to that create, as above. The payment is booked paid
+    either way."""
+    pairs = sorted(set(payment.items.values_list("reference_type", "reference_key")))
+    for ref_type, ref_key in pairs:
+        if allows_repeat_payments(ref_type):
+            continue
+        for _attempt in range(2):
+            try:
+                with transaction.atomic(), _short_lock_wait():
+                    try:
+                        with transaction.atomic():
+                            _insert_claim(payment, ref_type, ref_key)
+                        claimed, held = True, False
+                    except IntegrityError:
+                        claimed, held = False, bool(_claim_holder_verdict(ref_type, ref_key))
+            except Exception as exc:
+                if not _lock_conflict(exc):
+                    raise
+                logger.error(
+                    "billing: payment %s succeeded late; reference %s:%s is being claimed "
+                    "by another payment (lock wait lost: %s) — left with it, a person "
+                    "reconciles the pair", payment.pk, ref_type, ref_key,
+                    type(exc.__cause__).__name__)
+                break
+            if claimed:
+                break
+            if held:
+                logger.error(
+                    "billing: payment %s succeeded late; reference %s:%s is held by "
+                    "another payment — left with it, a person reconciles the pair",
+                    payment.pk, ref_type, ref_key)
+                break
+
+
+class _short_lock_wait:
+    """Inside a savepoint: Postgres waits at most ``PAYMENT_CLAIM_LOCK_TIMEOUT_MS``
+    for a lock, then raises (``lock_not_available``). The previous value is
+    put back on the way out; a rolled-back savepoint undoes it by itself.
+    No-op elsewhere."""
+
+    def __enter__(self):
+        from django.db import connection
+
+        from .conf import billing_settings
+
+        self.previous = None
+        if connection.vendor != "postgresql":
+            return self
+        ms = max(1, int(billing_settings.PAYMENT_CLAIM_LOCK_TIMEOUT_MS or 0))
+        with connection.cursor() as cur:
+            cur.execute("SELECT current_setting('lock_timeout'), "
+                        "set_config('lock_timeout', %s, true)", [f"{ms}ms"])
+            self.previous = cur.fetchone()[0]
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.previous is not None and exc_type is None:
+            from django.db import connection
+
+            with connection.cursor() as cur:
+                cur.execute("SELECT set_config('lock_timeout', %s, true)", [self.previous])
+        return False
+
+
+def _release_claims(payment) -> None:
+    """Give up *payment*'s claims (it ended unpaid, or was refunded in full).
+    Idempotent: a payment without a claim, or whose claim was collected,
+    releases nothing, and another payment's claim is never touched."""
+    from .models import PaymentReferenceClaim
+
+    PaymentReferenceClaim.objects.filter(payment_id=payment.pk).delete()
 
 
 def _resume(payment, fingerprint: str):
@@ -1018,7 +1305,17 @@ def _submit(payment, merchant: Merchant) -> None:
         raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
     _journal(payment.provider, payment, snapshot.provider_ref, "create", SOURCE_CREATE,
              None, True, "accepted", "", snapshot.provider_status)
-    apply_snapshot(payment.id, snapshot, source=SOURCE_CREATE, merchant=merchant)
+    try:
+        apply_snapshot(payment.id, snapshot, source=SOURCE_CREATE, merchant=merchant)
+    except PaymentBusy as exc:
+        # The answer is not tied yet; the intent stays as it is, its lease let
+        # go: the next resume or poll re-sends with the same key and the
+        # provider answers with this same object. Journalled as an error, so
+        # that send counts as a re-submit: a rejection of it keeps the intent
+        # (resubmit_rejected) instead of failing a payment whose object exists.
+        _journal(payment.provider, payment, snapshot.provider_ref, "create", SOURCE_CREATE,
+                 None, True, "error", str(exc), snapshot.provider_status)
+        _release_submit(payment, str(exc))
 
 
 def _was_submitted(payment) -> bool:
@@ -1137,6 +1434,8 @@ def _transition(payment, target: str, source: str, provider_status: str, reason:
     if target in _TERMINALS:
         payment.finished_at = payment.finished_at or now
         payment.next_check_at = None
+    if target in _FAILED_TERMINALS:
+        _release_claims(payment)
     if target == "succeeded":
         payment.succeeded_at = payment.succeeded_at or now
 
@@ -1196,6 +1495,14 @@ def _cleared_event(reason: str, cleared_by: str, *, actor: str = "", note: str =
     if cleared_by == CLEARED_BY_OPERATOR:
         extra.update({"actor": actor, "note": note})
     return (EVENT_REVIEW_CLEARED, None, extra)
+
+
+def _answer_cleared(reason: str, by: Optional[tuple]) -> tuple:
+    """The fact of *reason* cleared by an answer: a measurement, or the
+    outcome a person recorded (*by* = ``(actor, note)``)."""
+    if by is None:
+        return _cleared_event(reason, CLEARED_BY_MEASUREMENT)
+    return _cleared_event(reason, CLEARED_BY_OPERATOR, actor=by[0][:64], note=by[1][:255])
 
 
 def _emit_facts(payment, events) -> None:
@@ -1267,7 +1574,7 @@ def _lock_reference_peers(payment_id) -> None:
 
 
 def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
-                   merchant: Optional[Merchant] = None) -> str:
+                   merchant: Optional[Merchant] = None, operator: Optional[tuple] = None) -> str:
     """Apply one MEASURED provider object to the payment. Returns the outcome.
 
     Outcomes: ``applied`` (status moved), ``duplicate`` (same status),
@@ -1275,14 +1582,39 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
     (a contradiction raised the review flag), ``conflict`` (a second
     failure-kind terminal; recorded, not applied), ``capture`` (the
     provider holds the money and the policy asks to capture), ``rejected``
-    (the object is not this payment's).
+    (the object is not this payment's). With *operator* (``(actor, note)``,
+    from :func:`attach_provider_object`) the payment must still be open and
+    without a provider object under the lock (else ``not_open`` /
+    ``has_provider_object``, nothing applied), a review the object settles
+    clears as ``operator``, and an ``operator_attached`` history row is
+    written in the same transaction.
+
+    A transaction Postgres picks as a deadlock victim (or whose lock wait
+    times out) is rolled back whole and run once more; a second loss is
+    :class:`PaymentBusy`, nothing written.
     """
+    outcome = _with_lock_retry(
+        f"applying the provider's answer to payment {payment_id}",
+        lambda: _apply_snapshot_once(payment_id, snapshot, source, operator))
+    if outcome == "capture":
+        return _capture(payment_id, snapshot, merchant)
+    return outcome
+
+
+def _apply_snapshot_once(payment_id, snapshot: ProviderPayment, source: str,
+                         operator: Optional[tuple]) -> str:
     from .models import Payment
 
     with transaction.atomic():
         if snapshot.status == "succeeded":
             _lock_reference_peers(payment_id)
         payment = Payment.objects.select_for_update().get(pk=payment_id)
+        if operator is not None:
+            if payment.status not in _OPEN:
+                return "not_open"
+            if payment.provider_ref:
+                return "has_provider_object"
+        before = payment.status
         if snapshot.payment_id and snapshot.payment_id != str(payment.id):
             return "rejected"
         if payment.provider_ref and snapshot.provider_ref and payment.provider_ref != snapshot.provider_ref:
@@ -1335,11 +1667,12 @@ def apply_snapshot(payment_id, snapshot: ProviderPayment, *, source: str,
             events += _poll_stop_events(payment, _schedule_next_check(payment, now), source)
         else:
             payment.next_check_at = None
-        cleared += _clear_stop_review(payment, source)
+        cleared += _clear_stop_review(payment, source, by=operator)
+        if operator is not None:
+            _record_change(payment, before, payment.status, False, OPERATOR_ATTACHED, source,
+                           snapshot.provider_status, actor=operator[0], note=operator[1])
         payment.save()
         _emit_facts(payment, cleared + events)
-    if outcome == "capture":
-        return _capture(payment_id, snapshot, merchant)
     return outcome
 
 
@@ -1356,15 +1689,15 @@ def _desk_owners_remain(payment, *, besides=None) -> bool:
         .exclude(pk=besides).exists())
 
 
-def _clear_desk_unreachable(payment, source: str) -> tuple:
+def _clear_desk_unreachable(payment, source: str, by: Optional[tuple] = None) -> tuple:
     """The payment is measured through its desk: what ``desk_unreachable``
     could not see is seen now. The slot falls back to a late reason the row
     recorded in this episode, otherwise the review ends; the measured result
     then applies by the usual rules. Returns the ``payment.review_cleared``
-    fact to emit."""
+    fact to emit (*by*: see :func:`_answer_cleared`)."""
     _record_change(payment, payment.status, payment.status, False, DESK_MEASURED, source, "")
     _fall_back(payment)
-    return _cleared_event(REVIEW_DESK_UNREACHABLE, CLEARED_BY_MEASUREMENT)
+    return _answer_cleared(REVIEW_DESK_UNREACHABLE, by)
 
 
 def _fall_back(payment) -> None:
@@ -1407,10 +1740,11 @@ def _stop_owners_remain(payment, *, besides=None) -> bool:
     return refunds.exists()
 
 
-def _clear_stop_review(payment, source: str, *, besides=None) -> list:
+def _clear_stop_review(payment, source: str, *, besides=None, by: Optional[tuple] = None) -> list:
     """The slot shows a stop reason and no object owes it any more (the
-    measurement that just ran found what billing had stopped measuring):
-    clear it (history ``poll_measured``). Returns the facts to emit."""
+    measurement that just ran, or the outcome a person recorded, found what
+    billing had stopped measuring): clear it (history ``poll_measured``).
+    Returns the facts to emit."""
     if not (payment.needs_review and payment.review_reason in _STOP_REASONS):
         return []
     if _stop_owners_remain(payment, besides=besides):
@@ -1420,7 +1754,7 @@ def _clear_stop_review(payment, source: str, *, besides=None) -> list:
     payment.needs_review = False
     payment.review_reason = ""
     _fall_back(payment)
-    return [_cleared_event(reason, CLEARED_BY_MEASUREMENT)]
+    return [_answer_cleared(reason, by)]
 
 
 def _decide(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]:
@@ -1489,6 +1823,7 @@ def _decide(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]
         payment.status = "succeeded"
         payment.succeeded_at = timezone.now()
         payment.next_check_at = None
+        _reclaim(payment)
         _take_review(payment, REVIEW_LATE_SUCCESS)
         mismatch = _mismatch(payment, snapshot)
         if mismatch and _flag_review(payment, mismatch, source, pstatus, target):
@@ -1901,7 +2236,13 @@ def handle_callback(provider_name: str, *, body: bytes, headers: Mapping[str, st
         _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
                  SOURCE_CALLBACK, source_ip, True, "rejected", "metadata mismatch")
         return 200, "rejected"
-    outcome = apply_snapshot(payment.id, snapshot, source=SOURCE_CALLBACK, merchant=merchant)
+    try:
+        outcome = apply_snapshot(payment.id, snapshot, source=SOURCE_CALLBACK, merchant=merchant)
+    except PaymentBusy as exc:
+        # Nothing was written: asked again later (503), the provider redelivers.
+        _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "error", str(exc), snapshot.provider_status)
+        return 503, "error"
     _journal(provider_name, payment, verdict.provider_ref, verdict.event_type,
              SOURCE_CALLBACK, source_ip, True, outcome[:16], "", snapshot.provider_status)
     return 200, outcome
@@ -1984,7 +2325,7 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
                 report["desk_changed"] += 1
             elif outcome == "applied":
                 report["changed"] += 1
-        except ProviderUnavailable:
+        except (ProviderUnavailable, PaymentBusy):
             report["unavailable"] += 1
             _reschedule(payment)
         except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
@@ -2028,7 +2369,9 @@ def _adopt_stopped_refunds(limit: int) -> None:
     """Pending refunds an older release stopped (``last_error =
     "poll_stopped"``) without recording the stop: record it now
     (``poll_gave_up_at``) and flag their payments ``poll_gave_up``. They are
-    not polled again; a person measures them (``close_stuck_refund``)."""
+    not polled again; a person measures them (``close_stuck_refund``) or,
+    without a provider object, records their outcome
+    (``record_refund_outcome``)."""
     from .models import PaymentRefund, RefundStatus
 
     for refund in PaymentRefund.objects.filter(
@@ -2054,7 +2397,7 @@ def _ask_payments(rows, limit: int, report: dict, over_budget, *, tail: bool = F
                 asked += 1
             if outcome in ("applied", "review", "submitted"):
                 report["changed"] += 1
-        except ProviderUnavailable:
+        except (ProviderUnavailable, PaymentBusy):
             asked += 1
             report["unavailable"] += 1
             _reschedule(payment)
@@ -2145,7 +2488,7 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
         else:
             if payment.status != "succeeded":
                 raise PaymentError(409, "error.409.payment_not_refundable")
-            taken = payment.provider_amount_minor if payment.provider_amount_minor is not None else payment.amount_minor
+            taken = _captured_minor(payment)
             open_refunds = sum(
                 PaymentRefund.objects.filter(payment=payment)
                 .exclude(status=RefundStatus.FAILED)
@@ -2207,10 +2550,15 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
             # rejection says nothing about the refund that send may have made.
             _give_up_refund(refund, f"the provider rejected its re-send ({exc.code})",
                             SOURCE_CREATE, REVIEW_RESUBMIT_REJECTED)
-        else:
-            _apply_refund(refund.pk, None, source=SOURCE_CREATE, rejected=exc.code)
+            return PaymentRefund.objects.get(pk=refund.pk)
+        answer, rejected = None, exc.code
     else:
-        _apply_refund(refund.pk, result, source=SOURCE_CREATE)
+        answer, rejected = result, ""
+    try:
+        _apply_refund(refund.pk, answer, source=SOURCE_CREATE, rejected=rejected)
+    except PaymentBusy as exc:
+        # Nothing written: the refund stays pending and is measured again.
+        PaymentRefund.objects.filter(pk=refund.pk).update(last_error=str(exc)[:255])
     return PaymentRefund.objects.get(pk=refund.pk)
 
 
@@ -2231,7 +2579,7 @@ _REFUND_FAILED_WORDS = ("failed", "cancelled", "canceled", "rejected")
 
 
 def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
-                  rejected: str = "") -> str:
+                  rejected: str = "", by: Optional[tuple] = None) -> str:
     """Apply one MEASURED refund answer. Returns the outcome.
 
     Exactly once per refund: under the payment and refund row locks a
@@ -2244,8 +2592,20 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
 
     A provider answer for a pending refund is its measurement through the
     desk: it ends the refund's desk evidence, and the payment's
-    ``desk_unreachable`` clears when no owner remains.
+    ``desk_unreachable`` clears when no owner remains. *by* (``(actor,
+    note)``) marks *result* as the outcome a person recorded: a review it
+    clears is cleared by ``operator``.
+
+    A lost lock wait rolls the transaction back and runs it once more; a
+    second loss is :class:`PaymentBusy`, nothing written.
     """
+    return _with_lock_retry(
+        f"applying the provider's answer to refund {refund_pk}",
+        lambda: _apply_refund_once(refund_pk, result, source, rejected, by))
+
+
+def _apply_refund_once(refund_pk, result: Optional[ProviderRefund], source: str,
+                       rejected: str, by: Optional[tuple]) -> str:
     from .models import Payment, PaymentRefund, RefundStatus
 
     with transaction.atomic():
@@ -2264,7 +2624,7 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
         refund.desk_changed_at = None
         if (payment.needs_review and payment.review_reason == REVIEW_DESK_UNREACHABLE
                 and not _desk_owners_remain(payment, besides=refund.pk)):
-            cleared = _clear_desk_unreachable(payment, source)
+            cleared = _clear_desk_unreachable(payment, source, by)
             payment.save(update_fields=["needs_review", "review_reason", "updated_at"])
             _emit_facts(payment, [cleared])
         if result is None:
@@ -2285,7 +2645,7 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
                 return "pending"
         refund.status = target
         refund.save()
-        stop_cleared = _clear_stop_review(payment, source, besides=refund.pk)
+        stop_cleared = _clear_stop_review(payment, source, besides=refund.pk, by=by)
         if stop_cleared:
             payment.save(update_fields=["needs_review", "review_reason", "updated_at"])
             _emit_facts(payment, stop_cleared)
@@ -2293,6 +2653,8 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
             measured = result.amount_minor if result is not None else None
             amount = refund.amount_minor if measured is None else int(measured)
             payment.refunded_minor += amount
+            if payment.refunded_minor >= _captured_minor(payment):
+                _release_claims(payment)
             fields = ["refunded_minor", "updated_at"]
             events = [EVENT_REFUNDED]
             if measured is None or int(measured) != refund.amount_minor:
@@ -2561,7 +2923,7 @@ def _ask_refunds(rows, report: dict, over_budget, *, tail: bool = False) -> None
                 report["refunds_changed"] += 1
             elif outcome not in ("duplicate", "unsubmitted", REVIEW_RESUBMIT_REJECTED):
                 _reschedule_refund(refund)
-        except ProviderUnavailable:
+        except (ProviderUnavailable, PaymentBusy):
             report["refunds_unavailable"] += 1
             _reschedule_refund(refund)
         except Exception:  # noqa: BLE001 — one bad row must not stop the sweep
@@ -2622,7 +2984,12 @@ def _handle_refund_callback(provider_name: str, provider, verdict, source_ip) ->
         _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
                  SOURCE_CALLBACK, source_ip, True, "error", str(exc))
         return 503, "error"
-    outcome = _apply_refund(refund.pk, result, source=SOURCE_CALLBACK)
+    try:
+        outcome = _apply_refund(refund.pk, result, source=SOURCE_CALLBACK)
+    except PaymentBusy as exc:
+        _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
+                 SOURCE_CALLBACK, source_ip, True, "error", str(exc), result.provider_status)
+        return 503, "error"
     _journal(provider_name, payment, verdict.refund_ref, verdict.event_type,
              SOURCE_CALLBACK, source_ip, True, outcome[:16], "", result.provider_status)
     return 200, outcome
@@ -2709,7 +3076,11 @@ class PaymentNotClosable(Exception):
     create never answered), ``unmeasured`` (the provider or the merchant
     could not be asked, or the desk differs), ``not_final`` (the provider
     still answers open), ``paid`` (the provider took the money: the answer
-    is applied as such)."""
+    is applied as such). From ``record_payment_outcome`` also
+    ``has_provider_object`` (there is one to measure: ``close_stuck_payment``)
+    and ``not_stopped`` (billing still submits or expires it); from
+    ``attach_provider_object`` also ``foreign_object`` (the object is not
+    this payment's) and ``amount_mismatch`` (it holds another sum)."""
 
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(f"{reason}: {detail}" if detail else reason)
@@ -2773,7 +3144,9 @@ class RefundNotClosable(PaymentNotClosable):
     create never answered), ``unmeasured`` (the provider or the merchant
     could not be asked, or the desk differs), ``not_final`` (the provider
     still answers open), ``refunded`` (the provider paid it out: the answer
-    is applied as such)."""
+    is applied as such). From ``record_refund_outcome`` also
+    ``has_provider_object`` (there is one to measure: ``close_stuck_refund``)
+    and ``not_stopped`` (billing still measures or sends it)."""
 
 
 def close_stuck_refund(refund, *, actor: str, note: str = ""):
@@ -2816,16 +3189,23 @@ def close_stuck_refund(refund, *, actor: str, note: str = ""):
         _journal(payment.provider, payment, row.provider_ref, "refund.fetch", SOURCE_OPERATOR,
                  None, False, "error", str(exc))
         raise RefundNotClosable("unmeasured", str(exc)) from exc
-    with transaction.atomic():
-        outcome = _apply_refund(row.pk, result, source=SOURCE_OPERATOR)
-        _journal(payment.provider, payment, row.provider_ref, "refund.fetch", SOURCE_OPERATOR,
-                 None, True, outcome[:16], "", result.provider_status)
-        row = PaymentRefund.objects.get(pk=row.pk)
-        if outcome == "applied" and row.status == RefundStatus.FAILED:
-            locked = Payment.objects.select_for_update().get(pk=payment.pk)
-            _record_change(locked, locked.status, locked.status, False, REFUND_OPERATOR_CLOSED,
-                           SOURCE_OPERATOR, result.provider_status, actor=actor, note=note)
-            return row
+    def apply():
+        with transaction.atomic():
+            outcome = _apply_refund(row.pk, result, source=SOURCE_OPERATOR)
+            _journal(payment.provider, payment, row.provider_ref, "refund.fetch",
+                     SOURCE_OPERATOR, None, True, outcome[:16], "", result.provider_status)
+            applied = PaymentRefund.objects.get(pk=row.pk)
+            closed = outcome == "applied" and applied.status == RefundStatus.FAILED
+            if closed:
+                locked = Payment.objects.select_for_update().get(pk=payment.pk)
+                _record_change(locked, locked.status, locked.status, False,
+                               REFUND_OPERATOR_CLOSED, SOURCE_OPERATOR, result.provider_status,
+                               actor=actor, note=note)
+            return outcome, applied, closed
+
+    outcome, row, closed = _with_lock_retry(f"closing refund {row.pk}", apply)
+    if closed:
+        return row
     if outcome == "rejected":
         raise RefundNotClosable("unmeasured", "the provider object is not this refund's")
     if row.status == RefundStatus.SUCCEEDED:
@@ -2833,6 +3213,236 @@ def close_stuck_refund(refund, *, actor: str, note: str = ""):
     if row.status == RefundStatus.PENDING:
         raise RefundNotClosable("not_final", f"the provider answers {result.provider_status}")
     raise RefundNotClosable("not_open", f"refund {row.pk} is {row.status}")
+
+
+#: What a person can record about a refund billing cannot measure: only that
+#: no money went back. A payout has a provider object, and is measured.
+REFUND_RECORDED_OUTCOMES = ("failed",)
+
+
+def _recorded_outcome(outcome: str, allowed: tuple, measured_by: str) -> None:
+    """Refuse an outcome a person may not record without a provider object."""
+    if outcome in allowed:
+        return
+    if outcome in ("succeeded", "paid", "refunded"):
+        raise ValueError(
+            f"money that moved has a provider object: measure it ({measured_by}); "
+            f"a record without one is only {' or '.join(allowed)}")
+    raise ValueError(f"outcome must be one of {allowed}, not {outcome!r}")
+
+
+@_lock_retried
+def record_refund_outcome(refund, *, actor: str, note: str = "", outcome: str):
+    """A person records that a refund billing cannot measure paid nothing
+    out. Returns the refund.
+
+    For a pending refund without a provider object (its create never
+    answered) that billing stopped measuring: its re-send was rejected
+    (``resubmit_rejected``), the provider's idempotence window passed, or
+    an older release stopped it (``poll_stopped``). The person looked at the
+    provider; nothing is asked. *outcome* is ``failed`` only: the refund
+    fails with ``payment.refund_failed`` (``refund_reason``
+    ``operator_recorded``) and its amount is refundable again. A payout is
+    never recorded on a person's word: money that went back has a provider
+    object, measured by :func:`close_stuck_refund` once the refund carries
+    it. A review the refund owed clears when nothing else owes it (cleared
+    by ``operator``, with *actor* and *note*). A history row on the payment
+    (``refund_operator_recorded``, source ``operator``, *actor*, *note*,
+    ``provider_status`` the outcome) records who decided and why.
+
+    Raises :class:`RefundNotClosable` with ``not_open`` (final already),
+    ``has_provider_object`` (measure it: :func:`close_stuck_refund`) or
+    ``not_stopped`` (billing still measures or sends it); ``ValueError``
+    without an *actor* or for another *outcome* (``succeeded`` included);
+    :class:`PaymentBusy` when its transaction lost a lock wait twice
+    (nothing written; call again).
+    """
+    from .models import Payment, PaymentRefund, RefundStatus
+
+    actor = str(actor or "").strip()
+    if not actor:
+        raise ValueError("record_refund_outcome needs the actor who read the provider")
+    note = str(note or "").strip()
+    _recorded_outcome(outcome, REFUND_RECORDED_OUTCOMES, "close_stuck_refund")
+    refund_pk = getattr(refund, "pk", refund)
+    with transaction.atomic():
+        payment_id = PaymentRefund.objects.filter(pk=refund_pk).values_list(
+            "payment_id", flat=True).get()
+        payment = Payment.objects.select_for_update().get(pk=payment_id)
+        row = PaymentRefund.objects.select_for_update().get(pk=refund_pk)
+        if row.status != RefundStatus.PENDING:
+            raise RefundNotClosable("not_open", f"refund {row.pk} is {row.status}")
+        if row.provider_ref:
+            raise RefundNotClosable(
+                "has_provider_object",
+                f"refund {row.pk} has provider object {row.provider_ref}: measure it with "
+                "close_stuck_refund")
+        if row.poll_gave_up_at is None and row.last_error != REFUND_POLL_STOPPED:
+            raise RefundNotClosable("not_stopped", f"billing still measures refund {row.pk}")
+        answer = ProviderRefund(provider_ref="", status=outcome, provider_status="",
+                                amount_minor=None, reason="operator_recorded")
+        _apply_refund(row.pk, answer, source=SOURCE_OPERATOR, by=(actor, note))
+        _record_change(payment, payment.status, payment.status, False, REFUND_OPERATOR_RECORDED,
+                       SOURCE_OPERATOR, outcome, actor=actor, note=note)
+    logger.warning("billing: refund %s of payment %s recorded %s by %s", row.pk, payment_id,
+                   outcome, actor)
+    return PaymentRefund.objects.get(pk=row.pk)
+
+
+#: What a person can record about an intent billing cannot measure: only
+#: that it was not paid. A payment that took money has a provider object.
+PAYMENT_RECORDED_OUTCOMES = ("failed", "cancelled")
+
+
+@_lock_retried
+def record_payment_outcome(payment, *, actor: str, note: str = "", outcome: str):
+    """A person records that an intent billing cannot measure was not paid.
+    Returns the payment.
+
+    For an open payment without a provider object (its first submit never
+    answered) that billing stopped submitting: its re-submit was rejected
+    (``resubmit_rejected``) — it is neither re-sent nor expired, and
+    :func:`close_stuck_payment` has nothing to measure. The person looked at
+    the provider; nothing is asked. *outcome* ``failed`` or ``cancelled``:
+    the payment ends so (``status_reason`` ``recorded_by_operator``) with
+    ``payment.failed`` and releases its reference claim — the next payer of
+    the reference is no longer refused. A paid outcome is never recorded on
+    a person's word: a payment that took money has a provider object,
+    measured by :func:`close_stuck_payment` / :func:`refresh_payment` once
+    the row carries it (a callback naming the payment id ties it). The
+    ``resubmit_rejected`` the intent owed clears (cleared by ``operator``,
+    with *actor* and *note*); a history row (``operator_recorded``, source
+    ``operator``, *actor*, *note*, ``provider_status`` the outcome) records
+    who decided and why. The payment row is locked before the claim is
+    released, the order every status change takes.
+
+    Raises :class:`PaymentNotClosable` with ``not_open`` (final already),
+    ``has_provider_object`` (measure it: :func:`close_stuck_payment`) or
+    ``not_stopped`` (billing still submits it, or expires it at its bound);
+    ``ValueError`` without an *actor* or for another *outcome*
+    (``succeeded`` included); :class:`PaymentBusy` when its transaction lost
+    a lock wait twice (nothing written; call again).
+    """
+    from .models import Payment
+
+    actor = str(actor or "").strip()
+    if not actor:
+        raise ValueError("record_payment_outcome needs the actor who read the provider")
+    note = str(note or "").strip()
+    _recorded_outcome(outcome, PAYMENT_RECORDED_OUTCOMES, "close_stuck_payment")
+    with transaction.atomic():
+        row = Payment.objects.select_for_update().get(pk=getattr(payment, "pk", payment))
+        if row.status not in _OPEN:
+            raise PaymentNotClosable("not_open", f"payment {row.pk} is {row.status}")
+        if row.provider_ref:
+            raise PaymentNotClosable(
+                "has_provider_object",
+                f"payment {row.pk} has provider object {row.provider_ref}: measure it with "
+                "close_stuck_payment")
+        if row.poll_gave_up_at is None:
+            raise PaymentNotClosable("not_stopped", f"billing still submits payment {row.pk}")
+        _transition(row, outcome, SOURCE_OPERATOR, "", RECORDED_BY_OPERATOR)
+        row.poll_gave_up_at = None
+        events = [EVENT_FAILED] + _clear_stop_review(row, SOURCE_OPERATOR, by=(actor, note))
+        _record_change(row, row.status, row.status, False, OPERATOR_RECORDED, SOURCE_OPERATOR,
+                       outcome, actor=actor, note=note)
+        row.save()
+        _emit_facts(row, events)
+    logger.warning("billing: payment %s recorded %s by %s", row.pk, outcome, actor)
+    return row
+
+
+def attach_provider_object(payment, *, provider_ref: str, actor: str, note: str = ""):
+    """A person attaches the provider object of an open payment that lost
+    its create answer. Returns the payment.
+
+    For a payment without a provider object whose provider holds one: the
+    first submit created it and its answer never came (an intent whose
+    re-submit was rejected keeps its reference claimed until then). The
+    person found *provider_ref* at the provider; billing measures it
+    (``fetch_payment`` through the payment's desk, source ``operator``) and
+    attaches nothing it has not measured. The object is tied only when it
+    names this payment (``metadata.payment_id`` — also the idempotence key
+    every submit sends) and holds the payment's amount and currency. It is
+    then applied as ``refresh_payment`` applies a measurement, under the
+    payment row lock that a claim release follows (payment, then claim):
+    final "not paid" ends the payment and frees its reference, ``succeeded``
+    completes it, an open object is polled on the usual path. The
+    ``resubmit_rejected`` / ``poll_gave_up`` the payment owed clears
+    (``cleared_by: operator``, *actor*, *note*) — the object is known now.
+    A history row ``operator_attached`` (source ``operator``, *actor*,
+    *note*, ``provider_status``) and a journal row (``operator_attach``,
+    the *provider_ref*) record who attached what.
+
+    Raises :class:`PaymentNotClosable` with ``not_open`` (final already),
+    ``has_provider_object`` (measure it: :func:`close_stuck_payment`),
+    ``unmeasured`` (the provider, the merchant or the desk could not
+    answer for it), ``foreign_object`` (it names another payment, none, or
+    another account) or ``amount_mismatch`` (another amount or currency);
+    ``ValueError`` without an *actor* or a *provider_ref*;
+    :class:`ProviderCallInTransaction` inside a caller's transaction.
+    """
+    from .models import Payment
+
+    actor = str(actor or "").strip()
+    if not actor:
+        raise ValueError("attach_provider_object needs the actor who found the object")
+    provider_ref = str(provider_ref or "").strip()
+    if not provider_ref:
+        raise ValueError("attach_provider_object needs the provider object's id")
+    note = str(note or "").strip()
+    _refuse_inside_transaction("attach_provider_object")
+    row = Payment.objects.get(pk=getattr(payment, "pk", payment))
+    if row.status not in _OPEN:
+        raise PaymentNotClosable("not_open", f"payment {row.pk} is {row.status}")
+    if row.provider_ref:
+        raise PaymentNotClosable(
+            "has_provider_object",
+            f"payment {row.pk} has provider object {row.provider_ref}: measure it with "
+            "close_stuck_payment")
+
+    def refuse(reason: str, detail: str, status: str = ""):
+        _journal(row.provider, row, provider_ref, "operator_attach", SOURCE_OPERATOR, None,
+                 False, "refused", f"{reason}: {detail} (by {actor})", status)
+        raise PaymentNotClosable(reason, detail)
+
+    try:
+        merchant = _caller_merchant(row.scope_key)
+    except MerchantResolverFailed:
+        refuse("unmeasured", "the merchant resolver failed")
+    if _desk_changed(row, merchant):
+        _desk_mismatch(row.id, SOURCE_OPERATOR)
+        refuse("unmeasured", "the merchant's desk differs")
+    if merchant is None:
+        refuse("unmeasured", "no merchant for the payment's scope")
+    _desk_matches(row, SOURCE_OPERATOR)
+    try:
+        snapshot = get_reference_provider(row.provider).fetch_payment(
+            merchant=merchant, provider_ref=provider_ref)
+    except (ProviderUnavailable, ProviderNotConfiguredError) as exc:
+        refuse("unmeasured", str(exc))
+    status = snapshot.provider_status
+    if snapshot.provider_ref and snapshot.provider_ref != provider_ref:
+        refuse("foreign_object", f"the provider answers for {snapshot.provider_ref}", status)
+    if snapshot.payment_id != str(row.pk):
+        refuse("foreign_object", f"object {provider_ref} names payment "
+                                 f"{snapshot.payment_id or 'none'}", status)
+    if snapshot.account_id and str(snapshot.account_id) != str(merchant.account_id):
+        refuse("foreign_object", f"object {provider_ref} is another account's", status)
+    if snapshot.amount_minor is None or snapshot.amount_minor != row.amount_minor:
+        refuse("amount_mismatch", f"object {provider_ref} holds {snapshot.amount_minor}", status)
+    if (snapshot.currency or "").upper() != row.currency:
+        refuse("amount_mismatch", f"object {provider_ref} is in {snapshot.currency}", status)
+    outcome = apply_snapshot(row.pk, replace(snapshot, provider_ref=provider_ref),
+                             source=SOURCE_OPERATOR, merchant=merchant, operator=(actor, note))
+    if outcome in ("not_open", "has_provider_object", "rejected"):
+        refuse("foreign_object" if outcome == "rejected" else outcome,
+               f"payment {row.pk} changed while it was measured", status)
+    _journal(row.provider, row, provider_ref, "operator_attach", SOURCE_OPERATOR, None, True,
+             outcome[:16], f"by {actor}"[:255], status)
+    logger.warning("billing: provider object %s attached to payment %s by %s (%s)",
+                   provider_ref, row.pk, actor, outcome)
+    return Payment.objects.get(pk=row.pk)
 
 
 # ─── Listing ──────────────────────────────────────────────────────────
@@ -2972,6 +3582,8 @@ def _deliver_mock(payment) -> str:
 
 __all__ = [
     "ALLOWED_TRANSITIONS",
+    "CLAIM_IN_PROGRESS",
+    "CLAIM_PAID",
     "EVENT_COMPLETED",
     "EVENT_FAILED",
     "EVENT_NEEDS_REVIEW",
@@ -2981,7 +3593,11 @@ __all__ = [
     "MOCK_OUTCOMES",
     "MOCK_REFUND_OUTCOMES",
     "MerchantResolverFailed",
+    "OPERATOR_ATTACHED",
     "OPERATOR_CLOSED",
+    "OPERATOR_RECORDED",
+    "PAYMENT_RECORDED_OUTCOMES",
+    "PaymentBusy",
     "PaymentError",
     "PaymentNotClosable",
     "PaymentScopeProvider",
@@ -2989,6 +3605,8 @@ __all__ = [
     "QuoteSet",
     "REASON_PROVIDER_UNCONFIRMED",
     "REFUND_OPERATOR_CLOSED",
+    "REFUND_OPERATOR_RECORDED",
+    "REFUND_RECORDED_OUTCOMES",
     "RESUBMIT_WINDOW",
     "REVIEW_PRECEDENCE",
     "REVIEW_RESOLUTION",
@@ -3011,6 +3629,9 @@ __all__ = [
     "minor_to_decimal",
     "poll_payments",
     "quote_items",
+    "attach_provider_object",
+    "record_payment_outcome",
+    "record_refund_outcome",
     "record_settlement",
     "refresh_payment",
     "refresh_refund",

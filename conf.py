@@ -193,6 +193,10 @@ DEFAULTS = {
     "PAYMENT_POLL_TAIL_INTERVAL_SECONDS": 6 * 3600,
     "PAYMENT_POLL_TAIL_SECONDS": 30 * 24 * 3600,
     "PAYMENT_POLL_TAIL_BATCH": 20,
+    # How long a late success waits (Postgres lock_timeout) to take back a
+    # reference another payment's open transaction is claiming; past it the
+    # reference stays with that payment and the pair is flagged.
+    "PAYMENT_CLAIM_LOCK_TIMEOUT_MS": 200,
     # A payment whose desk differs from the scope's live merchant is not sent
     # to the provider; past this many seconds of mismatch it is also flagged
     # needs_review / desk_changed (information; it resumes on a match).
