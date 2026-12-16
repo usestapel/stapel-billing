@@ -179,6 +179,8 @@ DESK_MEASURED = "desk_measured"
 #: History reason of a review a person ended (``resolve_review``). Episodes
 #: restart after it: a reason recorded before it raises its fact again.
 OPERATOR_RESOLVED = "review_resolved"
+#: History reason of a person closing a stuck payment (``close_stuck_payment``).
+OPERATOR_CLOSED = "operator_closed"
 #: History reason of a ``poll_gave_up`` / ``resubmit_rejected`` cleared by a
 #: measurement that left no object owing it.
 POLL_MEASURED = "poll_measured"
@@ -1762,6 +1764,13 @@ def refresh_payment(payment, *, source: str = SOURCE_REFRESH) -> str:
         except PaymentError as exc:
             raise ProviderUnavailable(exc.detail or exc.key) from exc
         return "submitted"
+    return _measure(payment, merchant, source)[0]
+
+
+def _measure(payment, merchant: Merchant, source: str) -> tuple[str, Optional[ProviderPayment]]:
+    """Fetch the payment's provider object and apply it: ``(outcome,
+    snapshot)``; the snapshot is None when the object was not this
+    payment's."""
     provider = get_reference_provider(payment.provider)
     try:
         snapshot = provider.fetch_payment(merchant=merchant, provider_ref=payment.provider_ref)
@@ -1777,7 +1786,8 @@ def refresh_payment(payment, *, source: str = SOURCE_REFRESH) -> str:
         # Not this payment's object: nothing applied, the schedule still runs
         # towards its horizon.
         _reschedule(payment)
-    return outcome
+        return outcome, None
+    return outcome, snapshot
 
 
 def _journal(provider, payment, provider_ref, event_type, source, source_ip, verified,
@@ -2630,6 +2640,70 @@ def resolve_review(payment, *, actor: str, note: str = ""):
     return row
 
 
+class PaymentNotClosable(Exception):
+    """``close_stuck_payment`` closed nothing. ``reason``: ``not_open`` (the
+    row is final already), ``no_provider_object`` (nothing to measure: the
+    create never answered), ``unmeasured`` (the provider or the merchant
+    could not be asked, or the desk differs), ``not_final`` (the provider
+    still answers open), ``paid`` (the provider took the money: the answer
+    is applied as such)."""
+
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+def close_stuck_payment(payment, *, actor: str, note: str = ""):
+    """A person closes an open payment that is stuck. Returns the payment.
+
+    The provider object is measured first (as ``refresh_payment`` does,
+    source ``operator``) and the answer applied by the usual rules; the row
+    closes only when that answer is a final "not paid" (``failed``,
+    ``cancelled``, ``expired``), with its usual events, and a history row
+    (``operator_closed``, source ``operator``, *actor*, *note*) records who
+    closed it and why. Anything else closes nothing and raises
+    :class:`PaymentNotClosable` — billing never closes a payment it cannot
+    see as unpaid. ``ValueError`` without an *actor*;
+    :class:`ProviderCallInTransaction` inside a caller's transaction.
+    """
+    from .models import Payment
+
+    actor = str(actor or "").strip()
+    if not actor:
+        raise ValueError("close_stuck_payment needs the actor who closes the payment")
+    note = str(note or "").strip()
+    _refuse_inside_transaction("close_stuck_payment")
+    row = Payment.objects.get(pk=getattr(payment, "pk", payment))
+    if row.status not in _OPEN:
+        raise PaymentNotClosable("not_open", f"payment {row.pk} is {row.status}")
+    if not row.provider_ref:
+        raise PaymentNotClosable("no_provider_object", f"payment {row.pk} has no provider object")
+    try:
+        merchant = _caller_merchant(row.scope_key)
+        if _desk_changed(row, merchant):
+            _desk_mismatch(row.id, SOURCE_OPERATOR)
+            raise PaymentNotClosable("unmeasured", "the merchant's desk differs")
+        if merchant is None:
+            raise PaymentNotClosable("unmeasured", "no merchant for the payment's scope")
+        _desk_matches(row, SOURCE_OPERATOR)
+        outcome, snapshot = _measure(row, merchant, SOURCE_OPERATOR)
+    except ProviderUnavailable as exc:
+        raise PaymentNotClosable("unmeasured", str(exc)) from exc
+    if snapshot is None:
+        raise PaymentNotClosable("unmeasured", "the provider object is not this payment's")
+    with transaction.atomic():
+        row = Payment.objects.select_for_update().get(pk=row.pk)
+        if outcome == "applied" and row.status in _FAILED_TERMINALS:
+            _record_change(row, row.status, row.status, False, OPERATOR_CLOSED, SOURCE_OPERATOR,
+                           snapshot.provider_status, actor=actor, note=note)
+            return row
+    if snapshot.status == "succeeded" or snapshot.awaiting_capture:
+        raise PaymentNotClosable("paid", f"the provider answers {snapshot.provider_status}")
+    if snapshot.status in _OPEN:
+        raise PaymentNotClosable("not_final", f"the provider answers {snapshot.provider_status}")
+    raise PaymentNotClosable("not_open", f"payment {row.pk} is {row.status}")
+
+
 # ─── Listing ──────────────────────────────────────────────────────────
 
 ORDERINGS = {
@@ -2776,17 +2850,21 @@ __all__ = [
     "MOCK_OUTCOMES",
     "MOCK_REFUND_OUTCOMES",
     "MerchantResolverFailed",
+    "OPERATOR_CLOSED",
     "PaymentError",
+    "PaymentNotClosable",
     "PaymentScopeProvider",
     "ProviderCallInTransaction",
     "QuoteSet",
     "REASON_PROVIDER_UNCONFIRMED",
+    "RESUBMIT_WINDOW",
     "REVIEW_PRECEDENCE",
     "REVIEW_RESOLUTION",
     "ReviewNotOpen",
     "StaffPaymentScopeProvider",
     "apply_snapshot",
     "can_view_payment",
+    "close_stuck_payment",
     "create_payment",
     "decimal_to_minor",
     "drive_mock",

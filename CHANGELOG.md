@@ -134,6 +134,17 @@ paid"; without one it keeps its state and goes to review.
   names the scope. The poll and the provider callbacks keep treating a
   raise as a transient error of that row (unchanged).
 
+### Added — a person closes a stuck payment
+
+- `payments.close_stuck_payment(payment, *, actor, note="")`: measures the
+  provider object first and closes the open row only on a final "not paid"
+  answer (`failed` / `cancelled` / `expired`), writing a history row
+  `operator_closed` (source `operator`, `actor`, `note`). Anything else
+  closes nothing and raises `payments.PaymentNotClosable` (`reason`:
+  `not_open`, `no_provider_object`, `unmeasured`, `not_final`, `paid`).
+  Works in every posture. `payments.RESUBMIT_WINDOW` and
+  `payments.OPERATOR_CLOSED` join `__all__`.
+
 ### Changed
 
 - `W108` (reference types without a scheduled poll) is retired: `E110` and

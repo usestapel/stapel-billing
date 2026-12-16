@@ -881,6 +881,23 @@ without an actor. Episodes restart at the resolution: a later measurement
 that contradicts the record — the same contradiction measured again
 included — raises the reason and its `payment.needs_review` anew.
 
+A person closes a stuck open payment with
+`payments.close_stuck_payment(payment, *, actor, note="")` (any posture;
+not a mock control). It measures first — the provider object is fetched
+through the payment's desk and applied by the usual rules, source
+`operator` — and the row closes only when that answer is a final "not
+paid" (`failed` / `cancelled` / `expired`, with the usual
+`payment.failed` and the clearing of a `poll_gave_up` it settles); a
+history row (`operator_closed`, source `operator`, `actor`, `note`)
+records who closed it and why. Otherwise nothing is closed and
+`payments.PaymentNotClosable` is raised with `reason`: `not_open` (final
+already; nothing is asked), `no_provider_object` (an unanswered create:
+it stays with the intent bound), `unmeasured` (provider, resolver or desk
+unavailable), `not_final` (the provider still answers open), `paid` (the
+provider took or holds the money; the success is applied as measured).
+`ValueError` without an actor. `payments.RESUBMIT_WINDOW` (23h) is
+public: the bound for re-sending a create or a refund with its key.
+
 `payment.needs_review` carries `resolution` (`payments.REVIEW_RESOLUTION`):
 `automatic` for `desk_changed` (clears by itself), `manual` for every other
 reason (`desk_unreachable` also clears when a measurement through the desk
