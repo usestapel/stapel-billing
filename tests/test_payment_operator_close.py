@@ -1,7 +1,12 @@
 """A person closes a stuck payment: measured first, closed only on a final
 "not paid", with a history row naming who closed it and why."""
 
+import os
+import threading
+import time
+
 import pytest
+from django.db import connection, connections, transaction
 
 from stapel_billing import payments
 from stapel_billing.models import Payment, PaymentRefund, PaymentStatusChange
@@ -486,6 +491,63 @@ def test_a_record_needs_an_actor_and_a_known_outcome(setup, kw):
     row = PaymentRefund.objects.get()
     assert row.status == "pending"
     assert Payment.objects.get(pk=p.pk).review_reason == "resubmit_rejected"
+
+
+@pytest.mark.skipif(not os.environ.get("STAPEL_TEST_DATABASE_URL"),
+                    reason="needs a real Postgres: set STAPEL_TEST_DATABASE_URL")
+@pytest.mark.django_db(transaction=True)
+def test_a_record_waits_for_an_answer_being_applied(settings):
+    """An answer for the refund is being applied right now: it holds the
+    payment lock and takes the refund lock while the record already waits.
+    The record takes the locks in that order too (no deadlock), then finds
+    the refund final: it records nothing."""
+    assert connection.vendor == "postgresql"
+    host.reset()
+    STATE.reset()
+    settings.STAPEL_BILLING = host.billing_settings(settings.STAPEL_BILLING)
+    settings.STAPEL_POSTURE = {**host.PROTOTYPE, "OPTIONS": {"stage": "production"}}
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    p = _paid()
+    refund = _rejected_resend(p)
+    locked = threading.Event()
+    outcome = {}
+
+    def answer():
+        try:
+            with transaction.atomic():
+                Payment.objects.select_for_update().get(pk=p.pk)
+                locked.set()
+                time.sleep(0.8)                      # the record is waiting by now
+                PaymentRefund.objects.select_for_update().get(pk=refund.pk)
+                PaymentRefund.objects.filter(pk=refund.pk).update(status="succeeded")
+            outcome["answer"] = "committed"
+        except Exception as exc:  # noqa: BLE001 — a deadlock is the failure reported
+            outcome["answer"] = type(exc).__name__
+        finally:
+            connections.close_all()
+
+    def person():
+        try:
+            assert locked.wait(timeout=10)
+            _record(refund, outcome="failed")
+            outcome["recorded"] = True
+        except payments.RefundNotClosable as exc:
+            outcome["refused"] = exc.reason
+        except Exception as exc:  # noqa: BLE001
+            outcome["recorded"] = type(exc).__name__
+        finally:
+            connections.close_all()
+
+    threads = [threading.Thread(target=answer), threading.Thread(target=person)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert not any(t.is_alive() for t in threads)
+    assert outcome == {"answer": "committed", "refused": "not_open"}
+    assert PaymentRefund.objects.get().status == "succeeded"
+    assert not PaymentStatusChange.objects.filter(
+        reason=payments.REFUND_OPERATOR_RECORDED).exists()
 
 
 def test_the_record_names_are_exported():
