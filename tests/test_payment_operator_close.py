@@ -742,7 +742,246 @@ def test_the_next_payer_waits_for_a_record_in_progress(settings, monkeypatch):
     assert outcome == {"record": "failed", "next": ("created", True)}
 
 
+# ─── An intent whose object exists at the provider: a person attaches it ──
+
+
+def _lost_then_rejected(key="k-1", payer="u-1"):
+    """The first submit created an object and its answer was lost; the
+    re-submit was rejected. The row has no provider object, the provider
+    holds one naming the payment."""
+    STATE.fail_next = ["lost"]
+    with pytest.raises(payments.PaymentError):
+        payments.create_payment(
+            payer_id=payer, method="sbp", idempotency_key=key,
+            items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-1"}])
+    STATE.fail_next = ["reject"]
+    p, _ = payments.create_payment(
+        payer_id=payer, method="sbp", idempotency_key=key,
+        items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-1"}])
+    p = Payment.objects.get(pk=p.pk)
+    assert (p.status, p.provider_ref, p.review_reason) == ("created", "", "resubmit_rejected")
+    [ref] = [r for r, o in STATE.objects.items() if o["payment_id"] == str(p.pk)]
+    return p, ref
+
+
+def _attach(p, ref, **kw):
+    return payments.attach_provider_object(p, provider_ref=ref,
+                                           actor=kw.pop("actor", "ops@desk"),
+                                           note=kw.pop("note", "found it in the shop's list"),
+                                           **kw)
+
+
+def _not_attached(p, ref, why, **kw):
+    with pytest.raises(payments.PaymentNotClosable) as exc:
+        _attach(p, ref, **kw)
+    assert exc.value.reason == why
+    row = Payment.objects.get(pk=p.pk)
+    assert not PaymentStatusChange.objects.filter(reason=payments.OPERATOR_ATTACHED).exists()
+    return row, exc.value
+
+
+def test_an_intent_with_an_object_at_the_provider_holds_its_reference(setup):
+    p, ref = _lost_then_rejected()
+    _refused(p, "no_provider_object")
+    with pytest.raises(payments.PaymentError) as exc:
+        _second_payer()
+    assert exc.value.data["reason"] == "payment_in_progress"
+    assert Payment.objects.get(pk=p.pk).status == "created"
+
+
+@pytest.mark.parametrize("final", ["failed", "cancelled", "expired"])
+def test_an_attached_unpaid_object_ends_the_payment_and_frees_its_reference(setup, pay_events,
+                                                                            final):
+    events, failed = pay_events
+    p, ref = _lost_then_rejected()
+    STATE.set_status(ref, final, reason="declined")
+    fetches = len(STATE.ops("fetch"))
+    row = _attach(p, ref)
+    assert len(STATE.ops("fetch")) == fetches + 1                   # measured first
+    assert (row.status, row.provider_ref, row.needs_review, row.review_reason) == (
+        final, ref, False, "")
+    assert row.poll_gave_up_at is None and row.next_check_at is None
+    attached = PaymentStatusChange.objects.get(payment_id=p.pk,
+                                               reason=payments.OPERATOR_ATTACHED)
+    assert (attached.actor, attached.note, attached.source, attached.provider_status) == (
+        "ops@desk", "found it in the shop's list", payments.SOURCE_OPERATOR, final)
+    applied = PaymentStatusChange.objects.get(payment_id=p.pk, applied=True, to_status=final)
+    assert applied.source == payments.SOURCE_OPERATOR
+    journal = p.provider_events.get(event_type="operator_attach")
+    assert (journal.provider_ref, journal.source, journal.verified) == (
+        ref, payments.SOURCE_OPERATOR, True)
+    assert "ops@desk" in journal.reason
+    assert [f["status"] for _, f in failed] == [final]
+    cleared = _facts(events, "payment.review_cleared")
+    assert [(f["cleared_reason"], f["cleared_by"], f["actor"]) for f in cleared] == [
+        ("resubmit_rejected", "operator", "ops@desk")]
+    second, created = _second_payer()
+    assert created and second.pk != p.pk
+
+
+def test_an_attached_paid_object_completes_the_payment_and_keeps_the_reference(setup):
+    p, ref = _lost_then_rejected()
+    STATE.set_status(ref, "succeeded")
+    row = _attach(p, ref)
+    assert (row.status, row.provider_ref, row.needs_review) == ("succeeded", ref, False)
+    with pytest.raises(payments.PaymentError) as exc:
+        _second_payer()
+    assert exc.value.data["reason"] == "paid"
+
+
+def test_an_attached_open_object_is_polled_and_owes_no_review(setup, events):
+    """The object exists now: the rejected re-submit owes nothing more. The
+    payment is polled by the usual path; the review clears at the attach."""
+    p, ref = _lost_then_rejected()
+    row = _attach(p, ref)
+    assert (row.status, row.provider_ref) == ("pending", ref)
+    assert (row.needs_review, row.review_reason, row.poll_gave_up_at) == (False, "", None)
+    assert row.next_check_at is not None
+    cleared = _facts(events, "payment.review_cleared")
+    assert [(f["cleared_reason"], f["cleared_by"]) for f in cleared] == [
+        ("resubmit_rejected", "operator")]
+    with pytest.raises(payments.PaymentError):                      # still in progress
+        _second_payer()
+    STATE.set_status(ref, "failed")
+    payments.refresh_payment(p.pk)
+    assert Payment.objects.get(pk=p.pk).status == "failed"
+    second, created = _second_payer()
+    assert created
+
+
+def test_somebody_elses_object_is_not_attached(setup):
+    p, ref = _lost_then_rejected()
+    other = STATE.add_object(account_id=STATE.objects[ref]["account_id"],
+                             amount_minor=p.amount_minor, status="failed",
+                             payment_id="0b7c1c3e-5d2a-4f8e-9a71-2c4d5e6f7a80")
+    row, exc = _not_attached(p, other, "foreign_object")
+    assert (row.status, row.provider_ref, row.review_reason) == ("created", "", "resubmit_rejected")
+
+
+def test_an_object_that_names_no_payment_is_not_attached(setup):
+    p, ref = _lost_then_rejected()
+    STATE.objects[ref]["payment_id"] = ""
+    STATE.set_status(ref, "failed")
+    row, _ = _not_attached(p, ref, "foreign_object")
+    assert (row.status, row.provider_ref) == ("created", "")
+
+
+@pytest.mark.parametrize("change", [{"amount_minor": 1}, {"amount_minor": None},
+                                    {"currency": "USD"}])
+def test_an_object_for_another_sum_is_not_attached(setup, change):
+    p, ref = _lost_then_rejected()
+    STATE.objects[ref].update(change)
+    STATE.set_status(ref, "failed")
+    row, _ = _not_attached(p, ref, "amount_mismatch")
+    assert (row.status, row.provider_ref) == ("created", "")
+    with pytest.raises(payments.PaymentError):                      # the claim is kept
+        _second_payer()
+
+
+def test_an_object_that_cannot_be_measured_is_not_attached(setup):
+    p, ref = _lost_then_rejected()
+    STATE.set_status(ref, "failed")
+    STATE.fail_next = ["transport"]
+    row, _ = _not_attached(p, ref, "unmeasured")
+    assert (row.status, row.provider_ref) == ("created", "")
+    _not_attached(p, "no-such-object", "unmeasured")
+
+
+def test_an_object_is_not_attached_through_another_desk(setup):
+    p, ref = _lost_then_rejected()
+    STATE.set_status(ref, "failed")
+
+    def boom(scope_key):
+        raise RuntimeError("down")
+    setup.STAPEL_BILLING = {**setup.STAPEL_BILLING, "MERCHANT_RESOLVER": boom}
+    row, _ = _not_attached(p, ref, "unmeasured")
+    assert row.provider_ref == ""
+
+
+def test_a_payment_with_its_object_is_not_attached_again(setup):
+    p = _create()
+    calls = len(STATE.calls)
+    row, exc = _not_attached(p, p.provider_ref, "has_provider_object")
+    assert "close_stuck_payment" in str(exc)
+    assert len(STATE.calls) == calls                                # nothing asked
+
+
+def test_a_final_payment_is_not_attached(setup):
+    p, ref = _lost_then_rejected()
+    _record_payment(p)
+    calls = len(STATE.calls)
+    _not_attached(p, ref, "not_open")
+    assert len(STATE.calls) == calls
+
+
+@pytest.mark.parametrize("kw", [{"actor": " "}, {"provider_ref": " "}])
+def test_an_attach_needs_an_actor_and_an_object(setup, kw):
+    p, ref = _lost_then_rejected()
+    ref = kw.pop("provider_ref", ref)
+    with pytest.raises(ValueError):
+        _attach(p, ref, **kw)
+    assert Payment.objects.get(pk=p.pk).provider_ref == ""
+
+
+@pytest.mark.skipif(not os.environ.get("STAPEL_TEST_DATABASE_URL"),
+                    reason="needs a real Postgres: set STAPEL_TEST_DATABASE_URL")
+@pytest.mark.django_db(transaction=True)
+def test_the_next_payer_waits_for_an_attach_in_progress(settings, monkeypatch):
+    """A person attaches a failed object while the next payer meets the
+    payment's claim. The attach holds the payment row from before it
+    releases the claim (payment, then claim): the next payer waits on that
+    lock, then finds the reference free."""
+    assert connection.vendor == "postgresql"
+    host.reset()
+    STATE.reset()
+    settings.STAPEL_BILLING = host.billing_settings(settings.STAPEL_BILLING)
+    settings.STAPEL_POSTURE = {**host.PROTOTYPE, "OPTIONS": {"stage": "production"}}
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    p, ref = _lost_then_rejected()
+    STATE.set_status(ref, "failed")
+    releasing = threading.Event()
+    real = payments._release_claims
+    outcome = {}
+
+    def staged(payment):
+        if str(payment.pk) == str(p.pk):
+            releasing.set()
+            time.sleep(0.8)
+        return real(payment)
+
+    monkeypatch.setattr(payments, "_release_claims", staged)
+
+    def person():
+        try:
+            outcome["attach"] = _attach(p, ref).status
+        except Exception as exc:  # noqa: BLE001
+            outcome["attach"] = repr(exc)
+        finally:
+            connections.close_all()
+
+    def next_payer():
+        try:
+            assert releasing.wait(timeout=10)
+            _, created = _second_payer()
+            outcome["next"] = ("created", created)
+        except payments.PaymentError as exc:
+            outcome["next"] = (exc.status, (exc.data or {}).get("reason"))
+        except Exception as exc:  # noqa: BLE001
+            outcome["next"] = repr(exc)
+        finally:
+            connections.close_all()
+
+    threads = [threading.Thread(target=person), threading.Thread(target=next_payer)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert not any(t.is_alive() for t in threads)
+    assert outcome == {"attach": "failed", "next": ("created", True)}
+
+
 def test_the_record_names_are_exported():
     for name in ("record_payment_outcome", "OPERATOR_RECORDED", "PAYMENT_RECORDED_OUTCOMES",
+                 "attach_provider_object", "OPERATOR_ATTACHED",
                  "record_refund_outcome", "REFUND_OPERATOR_RECORDED"):
         assert name in payments.__all__
