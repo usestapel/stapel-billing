@@ -856,14 +856,75 @@ def test_somebody_elses_object_is_not_attached(setup):
                              payment_id="0b7c1c3e-5d2a-4f8e-9a71-2c4d5e6f7a80")
     row, exc = _not_attached(p, other, "foreign_object")
     assert (row.status, row.provider_ref, row.review_reason) == ("created", "", "resubmit_rejected")
+    assert "names payment 0b7c1c3e" in str(exc)                     # refused before applying
+    refused = p.provider_events.get(event_type="operator_attach")
+    assert (refused.provider_ref, refused.verified, refused.outcome) == (other, False, "refused")
 
 
 def test_an_object_that_names_no_payment_is_not_attached(setup):
     p, ref = _lost_then_rejected()
     STATE.objects[ref]["payment_id"] = ""
     STATE.set_status(ref, "failed")
+    row, exc = _not_attached(p, ref, "foreign_object")
+    assert (row.status, row.provider_ref) == ("created", "")
+    assert "names payment none" in str(exc)
+
+
+def _answering(monkeypatch, **change):
+    """The provider's answer for the object differs from what it stores."""
+    from dataclasses import replace
+
+    from stapel_billing.tests.fake_provider import FakeProvider
+
+    real = FakeProvider.fetch_payment
+
+    def fetch(self, *, merchant, provider_ref):
+        return replace(real(self, merchant=merchant, provider_ref=provider_ref), **change)
+    monkeypatch.setattr(FakeProvider, "fetch_payment", fetch)
+
+
+@pytest.mark.parametrize("change", [{"account_id": "another-shop"}, {"provider_ref": "another"}])
+def test_an_answer_about_another_object_or_account_is_not_attached(setup, monkeypatch, change):
+    p, ref = _lost_then_rejected()
+    STATE.set_status(ref, "failed")
+    _answering(monkeypatch, **change)
     row, _ = _not_attached(p, ref, "foreign_object")
     assert (row.status, row.provider_ref) == ("created", "")
+
+
+def test_an_object_is_not_attached_through_a_changed_desk(setup):
+    p, ref = _lost_then_rejected()
+    STATE.set_status(ref, "failed")
+    merchants = dict(setup.STAPEL_BILLING["MERCHANTS"])
+    merchants[host.SCOPE_B] = {**merchants[host.SCOPE_B], "account_id": "another-shop"}
+    setup.STAPEL_BILLING = {**setup.STAPEL_BILLING, "MERCHANTS": merchants}
+    asked = len(STATE.ops("fetch"))
+    row, _ = _not_attached(p, ref, "unmeasured")
+    assert len(STATE.ops("fetch")) == asked                         # nothing asked
+    assert row.provider_ref == ""
+
+
+@pytest.mark.parametrize("meanwhile", ["closed", "tied"])
+def test_a_payment_that_changed_while_measured_is_not_attached(setup, monkeypatch, meanwhile):
+    """The decision is re-taken under the payment row lock: a payment that
+    ended or got its object while the person's object was being fetched
+    is left as it is."""
+    from stapel_billing.tests.fake_provider import FakeProvider
+
+    p, ref = _lost_then_rejected()
+    STATE.set_status(ref, "failed")
+    real = FakeProvider.fetch_payment
+
+    def fetch(self, *, merchant, provider_ref):
+        if meanwhile == "closed":
+            Payment.objects.filter(pk=p.pk).update(status="cancelled")
+        else:
+            Payment.objects.filter(pk=p.pk).update(provider_ref="tied-by-a-callback")
+        return real(self, merchant=merchant, provider_ref=provider_ref)
+    monkeypatch.setattr(FakeProvider, "fetch_payment", fetch)
+    row, _ = _not_attached(p, ref, "not_open" if meanwhile == "closed" else "has_provider_object")
+    assert (row.status, row.provider_ref) == (
+        ("cancelled", "") if meanwhile == "closed" else ("created", "tied-by-a-callback"))
 
 
 @pytest.mark.parametrize("change", [{"amount_minor": 1}, {"amount_minor": None},
