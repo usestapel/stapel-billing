@@ -187,6 +187,9 @@ OPERATOR_CLOSED = "operator_closed"
 #: History reason (on the payment) of a person closing a stuck refund
 #: (``close_stuck_refund``).
 REFUND_OPERATOR_CLOSED = "refund_operator_closed"
+#: History reason (on the payment) of a person recording the outcome of a
+#: refund billing cannot measure (``record_refund_outcome``).
+REFUND_OPERATOR_RECORDED = "refund_operator_recorded"
 #: History reason of a ``poll_gave_up`` / ``resubmit_rejected`` cleared by a
 #: measurement that left no object owing it.
 POLL_MEASURED = "poll_measured"
@@ -1284,6 +1287,14 @@ def _cleared_event(reason: str, cleared_by: str, *, actor: str = "", note: str =
     return (EVENT_REVIEW_CLEARED, None, extra)
 
 
+def _answer_cleared(reason: str, by: Optional[tuple]) -> tuple:
+    """The fact of *reason* cleared by an answer: a measurement, or the
+    outcome a person recorded (*by* = ``(actor, note)``)."""
+    if by is None:
+        return _cleared_event(reason, CLEARED_BY_MEASUREMENT)
+    return _cleared_event(reason, CLEARED_BY_OPERATOR, actor=by[0][:64], note=by[1][:255])
+
+
 def _emit_facts(payment, events) -> None:
     for event in events:
         name, reason, extra = (tuple(event) + (None, None))[:3] if isinstance(event, tuple) \
@@ -1442,15 +1453,15 @@ def _desk_owners_remain(payment, *, besides=None) -> bool:
         .exclude(pk=besides).exists())
 
 
-def _clear_desk_unreachable(payment, source: str) -> tuple:
+def _clear_desk_unreachable(payment, source: str, by: Optional[tuple] = None) -> tuple:
     """The payment is measured through its desk: what ``desk_unreachable``
     could not see is seen now. The slot falls back to a late reason the row
     recorded in this episode, otherwise the review ends; the measured result
     then applies by the usual rules. Returns the ``payment.review_cleared``
-    fact to emit."""
+    fact to emit (*by*: see :func:`_answer_cleared`)."""
     _record_change(payment, payment.status, payment.status, False, DESK_MEASURED, source, "")
     _fall_back(payment)
-    return _cleared_event(REVIEW_DESK_UNREACHABLE, CLEARED_BY_MEASUREMENT)
+    return _answer_cleared(REVIEW_DESK_UNREACHABLE, by)
 
 
 def _fall_back(payment) -> None:
@@ -1493,10 +1504,11 @@ def _stop_owners_remain(payment, *, besides=None) -> bool:
     return refunds.exists()
 
 
-def _clear_stop_review(payment, source: str, *, besides=None) -> list:
+def _clear_stop_review(payment, source: str, *, besides=None, by: Optional[tuple] = None) -> list:
     """The slot shows a stop reason and no object owes it any more (the
-    measurement that just ran found what billing had stopped measuring):
-    clear it (history ``poll_measured``). Returns the facts to emit."""
+    measurement that just ran, or the outcome a person recorded, found what
+    billing had stopped measuring): clear it (history ``poll_measured``).
+    Returns the facts to emit."""
     if not (payment.needs_review and payment.review_reason in _STOP_REASONS):
         return []
     if _stop_owners_remain(payment, besides=besides):
@@ -1506,7 +1518,7 @@ def _clear_stop_review(payment, source: str, *, besides=None) -> list:
     payment.needs_review = False
     payment.review_reason = ""
     _fall_back(payment)
-    return [_cleared_event(reason, CLEARED_BY_MEASUREMENT)]
+    return [_answer_cleared(reason, by)]
 
 
 def _decide(payment, snapshot: ProviderPayment, source: str) -> tuple[str, list]:
@@ -2114,7 +2126,9 @@ def _adopt_stopped_refunds(limit: int) -> None:
     """Pending refunds an older release stopped (``last_error =
     "poll_stopped"``) without recording the stop: record it now
     (``poll_gave_up_at``) and flag their payments ``poll_gave_up``. They are
-    not polled again; a person measures them (``close_stuck_refund``)."""
+    not polled again; a person measures them (``close_stuck_refund``) or,
+    without a provider object, records their outcome
+    (``record_refund_outcome``)."""
     from .models import PaymentRefund, RefundStatus
 
     for refund in PaymentRefund.objects.filter(
@@ -2317,7 +2331,7 @@ _REFUND_FAILED_WORDS = ("failed", "cancelled", "canceled", "rejected")
 
 
 def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
-                  rejected: str = "") -> str:
+                  rejected: str = "", by: Optional[tuple] = None) -> str:
     """Apply one MEASURED refund answer. Returns the outcome.
 
     Exactly once per refund: under the payment and refund row locks a
@@ -2330,7 +2344,9 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
 
     A provider answer for a pending refund is its measurement through the
     desk: it ends the refund's desk evidence, and the payment's
-    ``desk_unreachable`` clears when no owner remains.
+    ``desk_unreachable`` clears when no owner remains. *by* (``(actor,
+    note)``) marks *result* as the outcome a person recorded: a review it
+    clears is cleared by ``operator``.
     """
     from .models import Payment, PaymentRefund, RefundStatus
 
@@ -2350,7 +2366,7 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
         refund.desk_changed_at = None
         if (payment.needs_review and payment.review_reason == REVIEW_DESK_UNREACHABLE
                 and not _desk_owners_remain(payment, besides=refund.pk)):
-            cleared = _clear_desk_unreachable(payment, source)
+            cleared = _clear_desk_unreachable(payment, source, by)
             payment.save(update_fields=["needs_review", "review_reason", "updated_at"])
             _emit_facts(payment, [cleared])
         if result is None:
@@ -2371,7 +2387,7 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
                 return "pending"
         refund.status = target
         refund.save()
-        stop_cleared = _clear_stop_review(payment, source, besides=refund.pk)
+        stop_cleared = _clear_stop_review(payment, source, besides=refund.pk, by=by)
         if stop_cleared:
             payment.save(update_fields=["needs_review", "review_reason", "updated_at"])
             _emit_facts(payment, stop_cleared)
@@ -2861,7 +2877,9 @@ class RefundNotClosable(PaymentNotClosable):
     create never answered), ``unmeasured`` (the provider or the merchant
     could not be asked, or the desk differs), ``not_final`` (the provider
     still answers open), ``refunded`` (the provider paid it out: the answer
-    is applied as such)."""
+    is applied as such). From ``record_refund_outcome`` also
+    ``has_provider_object`` (there is one to measure: ``close_stuck_refund``)
+    and ``not_stopped`` (billing still measures or sends it)."""
 
 
 def close_stuck_refund(refund, *, actor: str, note: str = ""):
@@ -2921,6 +2939,72 @@ def close_stuck_refund(refund, *, actor: str, note: str = ""):
     if row.status == RefundStatus.PENDING:
         raise RefundNotClosable("not_final", f"the provider answers {result.provider_status}")
     raise RefundNotClosable("not_open", f"refund {row.pk} is {row.status}")
+
+
+#: What a person can record about a refund billing cannot measure.
+REFUND_RECORDED_OUTCOMES = ("succeeded", "failed")
+
+
+def record_refund_outcome(refund, *, actor: str, note: str = "", outcome: str,
+                          amount_minor: Optional[int] = None):
+    """A person records what the provider did with a refund billing cannot
+    measure. Returns the refund.
+
+    For a pending refund without a provider object (its create never
+    answered) that billing stopped measuring: its re-send was rejected
+    (``resubmit_rejected``), the provider's idempotence window passed, or
+    an older release stopped it (``poll_stopped``). The person looked at the
+    provider; nothing is asked. *outcome* ``failed``: nothing was paid out —
+    the refund fails with ``payment.refund_failed`` and its amount is
+    refundable again. ``succeeded``: paid out (*amount_minor*, by default
+    the refund's) — applied as a provider's answer would be:
+    ``refunded_minor`` grows, ``payment.refunded``, ``refund_amount_mismatch``
+    review for another amount, the reference released at a full refund.
+    A review the refund owed clears when nothing else owes it (cleared by
+    ``operator``, with *actor* and *note*). A history row on the payment
+    (``refund_operator_recorded``, source ``operator``, *actor*, *note*,
+    ``provider_status`` the outcome) records who decided and why.
+
+    Raises :class:`RefundNotClosable` with ``not_open`` (final already),
+    ``has_provider_object`` (measure it: :func:`close_stuck_refund`) or
+    ``not_stopped`` (billing still measures or sends it); ``ValueError``
+    without an *actor*, for another *outcome*, or for an *amount_minor*
+    that is not a positive number of a ``succeeded`` refund.
+    """
+    from .models import Payment, PaymentRefund, RefundStatus
+
+    actor = str(actor or "").strip()
+    if not actor:
+        raise ValueError("record_refund_outcome needs the actor who read the provider")
+    note = str(note or "").strip()
+    if outcome not in REFUND_RECORDED_OUTCOMES:
+        raise ValueError(f"outcome must be one of {REFUND_RECORDED_OUTCOMES}, not {outcome!r}")
+    if amount_minor is not None and (outcome != RefundStatus.SUCCEEDED or int(amount_minor) <= 0):
+        raise ValueError("amount_minor is the positive sum a succeeded refund paid out")
+    refund_pk = getattr(refund, "pk", refund)
+    with transaction.atomic():
+        payment_id = PaymentRefund.objects.filter(pk=refund_pk).values_list(
+            "payment_id", flat=True).get()
+        payment = Payment.objects.select_for_update().get(pk=payment_id)
+        row = PaymentRefund.objects.select_for_update().get(pk=refund_pk)
+        if row.status != RefundStatus.PENDING:
+            raise RefundNotClosable("not_open", f"refund {row.pk} is {row.status}")
+        if row.provider_ref:
+            raise RefundNotClosable(
+                "has_provider_object",
+                f"refund {row.pk} has provider object {row.provider_ref}: measure it with "
+                "close_stuck_refund")
+        if row.poll_gave_up_at is None and row.last_error != REFUND_POLL_STOPPED:
+            raise RefundNotClosable("not_stopped", f"billing still measures refund {row.pk}")
+        amount = row.amount_minor if amount_minor is None else int(amount_minor)
+        answer = ProviderRefund(provider_ref="", status=outcome, provider_status="",
+                                amount_minor=amount, reason="operator_recorded")
+        _apply_refund(row.pk, answer, source=SOURCE_OPERATOR, by=(actor, note))
+        _record_change(payment, payment.status, payment.status, False, REFUND_OPERATOR_RECORDED,
+                       SOURCE_OPERATOR, outcome, actor=actor, note=note)
+    logger.warning("billing: refund %s of payment %s recorded %s by %s", row.pk, payment_id,
+                   outcome, actor)
+    return PaymentRefund.objects.get(pk=row.pk)
 
 
 # ─── Listing ──────────────────────────────────────────────────────────
@@ -3079,6 +3163,8 @@ __all__ = [
     "QuoteSet",
     "REASON_PROVIDER_UNCONFIRMED",
     "REFUND_OPERATOR_CLOSED",
+    "REFUND_OPERATOR_RECORDED",
+    "REFUND_RECORDED_OUTCOMES",
     "RESUBMIT_WINDOW",
     "REVIEW_PRECEDENCE",
     "REVIEW_RESOLUTION",
@@ -3101,6 +3187,7 @@ __all__ = [
     "minor_to_decimal",
     "poll_payments",
     "quote_items",
+    "record_refund_outcome",
     "record_settlement",
     "refresh_payment",
     "refresh_refund",

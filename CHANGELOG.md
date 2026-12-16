@@ -196,6 +196,28 @@ paid"; without one it keeps its state and goes to review.
   `reason`: `not_open`, `no_provider_object`, `unmeasured`, `not_final`,
   `refunded` — a paid-out answer is applied as such).
 
+### Added — a person records the outcome of a refund nobody can measure
+
+- A pending refund without a provider object that billing stopped
+  measuring (a rejected re-send, the idempotence window passed, or
+  `poll_stopped` from an older release) had no close path:
+  `close_stuck_refund` refuses it (`no_provider_object`), and its amount
+  stayed reserved forever. `payments.record_refund_outcome(refund, *,
+  actor, note="", outcome, amount_minor=None)` records what the provider
+  did, asking nobody: `failed` fails the refund (`payment.refund_failed`,
+  the amount refundable again); `succeeded` applies the payout
+  (`refunded_minor`, `payment.refunded`, `refund_amount_mismatch` review
+  for another sum). A review the refund owed clears with `cleared_by:
+  operator`; a history row `refund_operator_recorded` (source `operator`,
+  `actor`, `note`) records who decided. Refused (`RefundNotClosable`) as
+  `not_open`, `has_provider_object` (use `close_stuck_refund`) or
+  `not_stopped`. `record_refund_outcome`, `REFUND_OPERATOR_RECORDED` and
+  `REFUND_RECORDED_OUTCOMES` join `payments.__all__`.
+- `W111`'s hint names the call for each refund it counts:
+  `close_stuck_refund` for one with a provider object,
+  `record_refund_outcome` for one without (it named `close_stuck_refund`
+  for both, which cannot close the second).
+
 ### Fixed — a refund's first send is recorded
 
 - `PaymentRefund.submitted` (migration `0015_refund_submitted`, one
