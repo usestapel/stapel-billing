@@ -333,6 +333,43 @@ def _not_recorded(refund, why, **kw):
     return exc.value
 
 
+def _lost_lock_wait():
+    from django.db import OperationalError
+
+    exc = OperationalError("deadlock detected")
+    exc.__cause__ = type("PgError", (Exception,), {"sqlstate": "40P01"})("deadlock detected")
+    return exc
+
+
+@pytest.mark.parametrize("losses,recorded", [(1, True), (2, False)])
+def test_a_refund_record_that_loses_a_lock_wait_is_run_again_whole(setup, monkeypatch,
+                                                                    losses, recorded):
+    """The refund's answer is applied inside the record's own transaction:
+    a lost lock wait there rolls the whole record back and runs it once
+    more; a second loss is PaymentBusy and nothing is written."""
+    p = _paid()
+    refund = _rejected_resend(p)
+    real, calls = payments._apply_refund_once, []
+
+    def staged(*args, **kwargs):
+        calls.append(1)
+        if len(calls) <= losses:
+            raise _lost_lock_wait()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(payments, "_apply_refund_once", staged)
+    if recorded:
+        assert _record(refund).status == "failed"
+    else:
+        with pytest.raises(payments.PaymentBusy):
+            _record(refund)
+        refund.refresh_from_db()
+        assert refund.status == "pending"
+        assert not PaymentStatusChange.objects.filter(
+            reason=payments.REFUND_OPERATOR_RECORDED).exists()
+    assert len(calls) == 2
+
+
 def test_a_rejected_resend_without_a_provider_object_has_no_close_path(setup):
     p = _paid()
     refund = _rejected_resend(p)
@@ -472,11 +509,12 @@ def test_a_record_needs_an_actor_and_a_known_outcome(setup, kw):
 @pytest.mark.skipif(not os.environ.get("STAPEL_TEST_DATABASE_URL"),
                     reason="needs a real Postgres: set STAPEL_TEST_DATABASE_URL")
 @pytest.mark.django_db(transaction=True)
-def test_a_record_waits_for_an_answer_being_applied(settings):
+def test_a_record_waits_for_an_answer_being_applied(settings, caplog):
     """An answer for the refund is being applied right now: it holds the
     payment lock and takes the refund lock while the record already waits.
-    The record takes the locks in that order too (no deadlock), then finds
-    the refund final: it records nothing."""
+    The record takes the locks in that order too (no deadlock, not even one
+    the retry would absorb), then finds the refund final: it records
+    nothing."""
     assert connection.vendor == "postgresql"
     host.reset()
     STATE.reset()
@@ -521,6 +559,7 @@ def test_a_record_waits_for_an_answer_being_applied(settings):
         t.join(20)
     assert not any(t.is_alive() for t in threads)
     assert outcome == {"answer": "committed", "refused": "not_open"}
+    assert not any("lost a lock wait" in r.getMessage() for r in caplog.records)
     assert PaymentRefund.objects.get().status == "succeeded"
     assert not PaymentStatusChange.objects.filter(
         reason=payments.REFUND_OPERATOR_RECORDED).exists()
