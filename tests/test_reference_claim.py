@@ -298,17 +298,17 @@ def test_the_claim_is_retried_exactly_once(setup, monkeypatch):
 # ─── A paid payment keeps its reference, whoever holds the claim ─────
 
 
-def _expired_with_object(payer="u-1", key="k-a"):
+def _expired_with_object(payer="u-1", key="k-a", keys=("inv-1",)):
     """The create's answer was lost and the intent expired at its bound
     (``provider_unconfirmed``): its claim is released, its provider object
     exists and names it."""
     STATE.fail_next = ["lost"]
     with pytest.raises(payments.PaymentError):
-        _create(payer=payer, key=key)
+        _create(payer=payer, key=key, keys=keys)
     first = Payment.objects.get(idempotency_key=key)
     Payment.objects.filter(pk=first.pk).update(
         created_at=timezone.now() - timedelta(hours=25), next_check_at=None)
-    again, _ = _create(payer=payer, key=key)
+    again, _ = _create(payer=payer, key=key, keys=keys)
     assert (again.pk, again.status, again.provider_ref) == (first.pk, "expired", "")
     assert not _held_by(first)
     [ref] = [r for r, o in STATE.objects.items() if o["payment_id"] == str(first.pk)]
@@ -795,3 +795,104 @@ def test_a_late_success_and_the_next_payer_race_for_the_reference(settings, monk
     a.refresh_from_db()
     assert a.status == "succeeded" and _held_by(a)
     assert Payment.objects.count() == 1
+
+
+# ─── A late success and a two-reference create wait on each other ────
+
+
+def _deadlock_stage(monkeypatch, settings, *, a_deadlock, x_deadlock, lock_timeout_ms=None):
+    """A (inv-1, inv-2) expired and is paid late; H holds inv-2 and is open;
+    X creates (inv-1, inv-2). X claims inv-1 and stops until A, which has
+    locked its peers (A and H), waits on X's uncommitted inv-1 claim. X then
+    meets inv-2 held and locks H for the verdict, which A holds: a cycle.
+    Each session's ``deadlock_timeout`` decides who looks first."""
+    _settings(settings)
+    if lock_timeout_ms is not None:
+        settings.STAPEL_BILLING = {**settings.STAPEL_BILLING,
+                                   "PAYMENT_CLAIM_LOCK_TIMEOUT_MS": lock_timeout_ms}
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    host.add_invoice("inv-2", scope=host.SCOPE_B)
+    a, ref = _expired_with_object(keys=("inv-1", "inv-2"))
+    h, _ = _create(payer="u-2", key="k-h", keys=("inv-2",))
+    assert h.status == "pending" and _held_by(h, "inv-2")
+    STATE.set_status(ref, "succeeded")
+    real = payments._insert_claim
+
+    def a_waits_on_a_lock():
+        deadline = time.monotonic() + 10
+        with connection.cursor() as cur:
+            while time.monotonic() < deadline:
+                cur.execute("SELECT count(*) FROM pg_stat_activity "
+                            "WHERE wait_event_type = 'Lock' AND datname = current_database()")
+                if cur.fetchone()[0]:
+                    return
+                time.sleep(0.02)
+        raise AssertionError("A never waited on X's claim")
+
+    x_claimed = threading.Event()
+
+    def staged(payment, ref_type, ref_key):
+        out = real(payment, ref_type, ref_key)
+        if payment.payer_id == "u-3" and ref_key == "inv-1":
+            x_claimed.set()
+            a_waits_on_a_lock()
+        return out
+
+    monkeypatch.setattr(payments, "_insert_claim", staged)
+
+    def session(timeout):
+        with connection.cursor() as cur:
+            cur.execute(f"SET deadlock_timeout = '{timeout}'")
+
+    def late():
+        session(a_deadlock)
+        assert x_claimed.wait(timeout=10)
+        return payments.handle_callback(
+            "fake", body=STATE.notification(ref, payment_id=str(a.pk)),
+            headers={SIGNATURE_HEADER: SIGNATURE_OK}, source_ip="192.0.2.10")
+
+    def x_creates():
+        session(x_deadlock)
+        return _create(payer="u-3", key="k-x", keys=("inv-1", "inv-2"))
+
+    results, errors = _run_together([late, x_creates], timeout=30)
+    a.refresh_from_db()
+    return a, h, results, errors
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+def test_a_late_success_never_dies_in_a_deadlock_with_a_create(settings, monkeypatch, caplog):
+    """The reviewer's cycle with Postgres free to pick A (A has waited
+    longest). A's INSERT waits at most the claim lock timeout, then leaves
+    inv-1 to the creator: the callback answers, A is booked succeeded and
+    flagged, and the paid reference still refuses the next payer."""
+    assert connection.vendor == "postgresql"
+    a, h, results, errors = _deadlock_stage(monkeypatch, settings,
+                                            a_deadlock="1s", x_deadlock="10s")
+    assert errors[0] is None, f"the late success died: {errors[0]!r}; A {a.status}"
+    assert results[0][0] == 200, results
+    assert (a.status, a.review_reason) == ("succeeded", "late_success"), a.status
+    assert isinstance(errors[1], payments.PaymentError), (results, errors)
+    assert errors[1].data["reason"] == "payment_in_progress"     # inv-2 is H's
+    assert any("lock" in r.getMessage() and str(a.pk) in r.getMessage()
+               for r in caplog.records), "the timeout left no trace"
+    assert _held_by(h, "inv-2")
+    assert _refused(payer="u-4", key="k-d") == "paid"           # inv-1, claim or not
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+def test_a_create_picked_as_the_deadlock_victim_is_refused_not_crashed(settings, monkeypatch):
+    """The same cycle, with Postgres picking X: its claim step is tried once
+    more, meets the cycle again, and answers 409 payment_in_progress — no
+    500. A then claims inv-1 and is booked succeeded."""
+    assert connection.vendor == "postgresql"
+    a, h, results, errors = _deadlock_stage(monkeypatch, settings, a_deadlock="10s",
+                                            x_deadlock="100ms", lock_timeout_ms=10000)
+    assert errors[0] is None and results[0][0] == 200, (results, errors)
+    assert isinstance(errors[1], payments.PaymentError), f"the create died: {errors[1]!r}"
+    assert (errors[1].status, errors[1].data["reason"]) == (409, "payment_in_progress")
+    assert a.status == "succeeded" and _held_by(a, "inv-1")
+    assert _held_by(h, "inv-2")
+    assert not Payment.objects.filter(payer_id="u-3").exists()
