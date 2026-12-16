@@ -806,8 +806,9 @@ def test_no_secret_reaches_a_log_line_or_a_stored_error(setup, monkeypatch, capl
     with pytest.raises(payments.PaymentError):
         _create(key="k-s1")
     _crash_in_phase_three(monkeypatch)
+    _invoice_b("inv-c")
     with pytest.raises(SystemExit):
-        _create(key="k-s2", keys=("inv-b",), payer="u-2")
+        _create(key="k-s2", keys=("inv-c",), payer="u-2")
     monkeypatch.undo()
     Payment.objects.update(created_at=timezone.now() - timedelta(minutes=5),
                            next_check_at=timezone.now() - timedelta(seconds=1))

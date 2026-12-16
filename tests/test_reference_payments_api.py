@@ -164,7 +164,8 @@ def test_mock_page_and_driver(setup):
     assert done.status_code == 302 and done["Location"] == "acme://payments/done"
     assert Payment.objects.get(pk=data["id"]).status == "succeeded"
 
-    other = payer.post(BASE, _body("inv-1", key="idem-2"), format="json").json()
+    host.add_invoice("inv-2")
+    other = payer.post(BASE, _body("inv-2", key="idem-2"), format="json").json()
     drive = payer.post(f"{BASE}/{other['id']}/mock", {"outcome": "failed"}, format="json")
     assert drive.status_code == 200 and drive.json()["payment"]["status"] == "failed"
 

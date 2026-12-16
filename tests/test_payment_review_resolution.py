@@ -75,10 +75,12 @@ def setup(settings, db):
     return settings
 
 
-def _create(key="k-1"):
+def _create(key="k-1", ref="inv-b"):
+    if ref not in host.INVOICES:
+        host.add_invoice(ref, scope=host.SCOPE_B)
     payment, _ = payments.create_payment(
         payer_id="u-1", method="sbp", idempotency_key=key,
-        items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-b"}],
+        items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": ref}],
     )
     return payment
 
@@ -282,7 +284,7 @@ def test_funds_captured_follows_the_measured_success(setup, events):
     paid = _create("k-paid")
     STATE.set_status(paid.provider_ref, "succeeded")
     _callback(paid.provider_ref)
-    declined = _create("k-declined")
+    declined = _create("k-declined", ref="inv-c")
     STATE.set_status(declined.provider_ref, "failed", reason="general_decline")
     _callback(declined.provider_ref)
 

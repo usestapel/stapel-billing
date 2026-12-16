@@ -634,9 +634,10 @@ class TestMock:
 def test_the_credit_receipt_subscriber_ignores_reference_payments(setup, events, caplog):
     caplog.set_level(logging.ERROR)
     host.add_invoice("inv-1")
+    host.add_invoice("inv-2")
     p, _ = _create()
     payments.drive_mock(p, "succeeded")
-    payments.drive_mock(_create(key="k-f")[0], "failed")
+    payments.drive_mock(_create(key="k-f", keys=("inv-2",))[0], "failed")
     assert "payment.completed without" not in caplog.text
     assert "payment.failed without" not in caplog.text
 

@@ -215,6 +215,28 @@ paid"; without one it keeps its state and goes to review.
   rolling deploy a 0.28.0 worker that sends a row this release wrote does
   not record the send; if a later re-send is rejected, the refund fails.
 
+### Fixed — two payers can no longer pay one reference at once
+
+- A reference whose type does not allow repeat payments is claimed by the
+  payment that pays it: `PaymentReferenceClaim` (unique per
+  `(reference_type, reference_key)`), inserted in the transaction that
+  inserts the payment. A second payment for it — another payer, or the same
+  payer with a new key — is refused with `409 reference_not_payable`,
+  `params.reason` `payment_in_progress` (the holder is open) or `paid`
+  (succeeded, not refunded in full), plus `reference_type` /
+  `reference_key`; nothing is written and the provider is not asked. Before,
+  both payments were created and the second success only raised
+  `repeat_reference_payment` after the money moved.
+- The claim is released when its payment ends `failed` / `cancelled` /
+  `expired` or is refunded in full (a partial refund keeps it). A claim whose
+  holder ended without releasing it is collected under the holder's row lock
+  by the next payment that needs the reference, which then retries its
+  INSERT once.
+- The same payer's replay with the same idempotency key still answers with
+  the same payment. Types with `allow_repeat_payments: true` are not claimed.
+- Migration `0016_payment_reference_claim`: one new table, nothing else
+  changes; a 0.28.x pod keeps inserting payments (without claims) after it.
+
 ### Changed
 
 - `W108` (reference types without a scheduled poll) is retired: `E110` and

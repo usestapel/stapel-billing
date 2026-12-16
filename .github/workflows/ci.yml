@@ -134,7 +134,8 @@ jobs:
             tests/test_refund_facts.py tests/test_renewal_attribution.py \
             tests/test_payment_create_phases.py tests/test_payment_recipient_snapshot.py \
             tests/test_payment_poll_tail.py tests/test_payment_resolver_raising.py \
-            tests/test_payment_operator_close.py tests/test_payment_review_resolution.py -q
+            tests/test_payment_operator_close.py tests/test_payment_review_resolution.py \
+            tests/test_reference_claim.py -q
 
   core-main:
     # Advisory / early-warning job — installs stapel-core (and any sibling)
