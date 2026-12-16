@@ -564,3 +564,44 @@ def check_dormant_reference_payments(app_configs, databases=None, **kwargs):
                 id="stapel_billing.W110",
             ))
     return found
+
+
+@checks.register(checks.Tags.database)
+def check_refunds_stopped_by_an_older_release(app_configs, databases=None, **kwargs):
+    """W111: pending refunds an older release stopped polling.
+
+    0.28.0 and earlier stopped a pending refund at its give-up horizon with
+    ``last_error = "poll_stopped"`` and told nobody. Billing does not poll
+    such a refund again; the next poll run flags its payment
+    ``poll_gave_up``. Until the refund is final this check counts them, with
+    the axis on or off. Runs where Django runs database checks
+    (``migrate``, ``check --database <alias>``); an absent table is not a
+    finding.
+    """
+    from django.db import DatabaseError, router
+
+    from .models import PaymentRefund, RefundStatus
+    from .payments import REFUND_POLL_STOPPED
+
+    found = []
+    for alias in databases or ():
+        if not router.allow_migrate_model(alias, PaymentRefund):
+            continue
+        stopped = PaymentRefund.objects.using(alias).filter(
+            status=RefundStatus.PENDING, last_error=REFUND_POLL_STOPPED)
+        try:
+            if not stopped.exists():
+                continue
+            count = _bounded_count(stopped)
+        except DatabaseError:
+            continue
+        found.append(checks.Warning(
+            f"Database '{alias}' has {count} pending refund(s) an older release "
+            "stopped polling (last_error 'poll_stopped'): nothing measures them "
+            "and their money may or may not have gone back.",
+            hint="Check each at the provider, then close it with "
+                 "stapel_billing.payments.close_stuck_refund (measured first) or "
+                 "wait for its provider callback.",
+            id="stapel_billing.W111",
+        ))
+    return found

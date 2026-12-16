@@ -523,6 +523,45 @@ def test_w109_the_beat_schedule_polls_with_the_axis_off(settings):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("axis", [False, True])
+def test_w111_refunds_an_older_release_stopped(settings, axis):
+    from django.core.checks import WARNING
+
+    from stapel_billing.checks import check_refunds_stopped_by_an_older_release
+    from stapel_billing.conf import billing_settings
+    from stapel_billing.models import Payment, PaymentRefund
+
+    settings.STAPEL_BILLING = {"BILLING_REFERENCE_PAYMENTS": axis}
+    billing_settings.reload()
+    payment = Payment.objects.create(
+        scope_key="s", payer_id="p", amount_minor=100, currency="USD",
+        status="succeeded", provider="mock", method="card",
+        idempotency_key="k-1", request_fingerprint="f",
+    )
+    refund = PaymentRefund.objects.create(payment=payment, amount_minor=50,
+                                          idempotency_key="r-1", last_error="desk_changed")
+    assert check_refunds_stopped_by_an_older_release(None, databases=["default"]) == []
+    PaymentRefund.objects.filter(pk=refund.pk).update(last_error="poll_stopped")
+    found = check_refunds_stopped_by_an_older_release(None, databases=["default"])
+    assert [(f.id, f.level) for f in found] == [("stapel_billing.W111", WARNING)]
+    assert "1 pending refund(s)" in found[0].msg and "default" in found[0].msg
+    assert "close_stuck_refund" in found[0].hint
+    assert check_refunds_stopped_by_an_older_release(None, databases=None) == []
+    PaymentRefund.objects.filter(pk=refund.pk).update(status="failed")
+    assert check_refunds_stopped_by_an_older_release(None, databases=["default"]) == []
+
+
+def test_w111_is_registered_as_a_database_check():
+    from django.core.checks import registry
+
+    from stapel_billing.checks import check_refunds_stopped_by_an_older_release
+
+    assert check_refunds_stopped_by_an_older_release in registry.registry.get_checks(
+        include_deployment_checks=False)
+    assert "database" in check_refunds_stopped_by_an_older_release.tags
+
+
+@pytest.mark.django_db
 def test_w110_open_payments_while_the_axis_is_off(settings):
     from stapel_billing.checks import check_dormant_reference_payments
     from stapel_billing.conf import billing_settings

@@ -26,7 +26,7 @@
   ERROR log line above: a deploy that only starts gunicorn or celery sees
   no check result.
 - A host that runs `manage.py migrate --skip-checks` does not see `E110`,
-  `E112`, `W109` or the database check `W110` from it. Run
+  `E112`, `W109` or the database checks `W110` / `W111` from it. Run
   `manage.py check --database default` separately.
 - A beat schedule built in the settings module with
   `get_billing_beat_schedule()` leaves `billing-poll-payments` out: inside
@@ -127,7 +127,9 @@ paid"; without one it keeps its state and goes to review.
   owed by that refund until it is measured final. `last_error =
   "poll_stopped"` is no longer written. A pending refund that carries it
   from an older release is still not polled; the poll records its stop
-  (`poll_gave_up_at`) and flags its payment `poll_gave_up`.
+  (`poll_gave_up_at`) and flags its payment `poll_gave_up`, and the new
+  database check `stapel_billing.W111` counts such refunds (axis on or
+  off) until they are final.
 - A re-submit of a lost create that the provider rejects (a payment intent
   whose earlier submit went unanswered; a pending refund re-sent by the
   polling job or a replay) no longer marks the row failed: the provider may

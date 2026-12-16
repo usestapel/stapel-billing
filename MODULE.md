@@ -798,7 +798,9 @@ unmeasured counts against the customer.
 - **Durable evidence, never `last_error`.** `last_error = "poll_stopped"`
   is no longer written. A pending refund that carries it from an older
   release is not polled again: the poll records its stop
-  (`PaymentRefund.poll_gave_up_at`) and flags its payment `poll_gave_up`.
+  (`PaymentRefund.poll_gave_up_at`) and flags its payment `poll_gave_up`,
+  and the database check `W111` counts such refunds until they are final
+  (`close_stuck_refund` measures and closes one).
 
 Known limits: during a rolling deploy a 0.28.0 worker stops a row at its
 horizon, also one already in the tail (an open one is taken back into the
@@ -1017,7 +1019,8 @@ stage; `E109` a merchant naming an unregistered provider or a reference type
 without a quote; `E110` reference settings configured while
 `BILLING_REFERENCE_PAYMENTS` is off; `E112` / `W109` the axis and the beat
 schedule disagree about `poll_payments`; `W110` (database check) open payments
-or pending refunds while the axis is off. `tasks.poll_payments` runs every
+or pending refunds while the axis is off; `W111` (database check) pending
+refunds an older release stopped polling (`last_error = "poll_stopped"`). `tasks.poll_payments` runs every
 minute from `get_billing_beat_schedule()` while the axis is on; each payment
 carries its own `next_check_at` (backoff), one run is bounded and logs
 `handling N, budget S` and its report (`tail_due` / `tail_checked` count
@@ -1159,7 +1162,8 @@ Boot checks: `E110` (`MERCHANTS` / `MERCHANT_RESOLVER` / `REFERENCE_TYPES` /
 `STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"] = True`), `E111` (purchases
 without the wallet), `E112` (axis on, a beat schedule without `poll_payments`),
 `W109` (the reverse), `W110` (database: open payments or pending refunds with
-the axis off). System checks run on `manage.py` commands (`check`, `migrate`
+the axis off), `W111` (database: pending refunds stopped as `poll_stopped`
+by an older release, axis on or off). System checks run on `manage.py` commands (`check`, `migrate`
 unless `--skip-checks`, `runserver`), not when gunicorn, uvicorn or a celery
 worker starts a process: `E110` is also logged at ERROR from
 `AppConfig.ready()` (`stapel_billing.E110: …`, `checks.log_boot_errors`),
