@@ -370,43 +370,20 @@ def test_a_refund_recorded_failed_frees_its_amount_with_who_and_why(setup, event
     assert again.status == "succeeded" and again.amount_minor == p.amount_minor
 
 
-def test_a_refund_recorded_paid_out_counts_as_refunded(setup, events):
+def test_a_paid_out_refund_is_never_recorded_without_its_provider_object(setup, events):
+    """Money that went back has a provider object: it is measured, never
+    taken on a person's word."""
     p = _paid()
     refund = _rejected_resend(p)
-    row = _record(refund, outcome="succeeded", note="paid out on the 3rd")
-    assert row.status == "succeeded"
+    with pytest.raises(ValueError, match="close_stuck_refund"):
+        _record(refund, outcome="succeeded")
+    assert PaymentRefund.objects.get().status == "pending"
     payment = Payment.objects.get(pk=p.pk)
-    assert (payment.refunded_minor, payment.needs_review) == (1000, False)
-    refunded = _facts(events, "payment.refunded")
-    assert [(f["refund_id"], f["refund_amount_minor"], f["refunded_minor"])
-            for f in refunded] == [(str(refund.pk), 1000, 1000)]
-    assert not _facts(events, "payment.refund_failed")
-    recorded = PaymentStatusChange.objects.get(payment_id=p.pk,
-                                               reason=payments.REFUND_OPERATOR_RECORDED)
-    assert (recorded.provider_status, recorded.note) == ("succeeded", "paid out on the 3rd")
-    with pytest.raises(payments.PaymentError) as exc:              # the amount stays taken
-        payments.refund_payment(p.pk, idempotency_key="r-2", amount_minor=p.amount_minor)
-    assert exc.value.data["refundable_minor"] == p.amount_minor - 1000
-
-
-def test_another_paid_out_amount_is_recorded_and_flagged(setup, events):
-    p = _paid()
-    refund = _rejected_resend(p)
-    _record(refund, outcome="succeeded", amount_minor=900)
-    payment = Payment.objects.get(pk=p.pk)
-    assert (payment.refunded_minor, payment.needs_review, payment.review_reason) == (
-        900, True, "refund_amount_mismatch")
-    assert [f["refund_amount_minor"] for f in _facts(events, "payment.refunded")] == [900]
-
-
-def test_a_full_refund_recorded_paid_out_releases_the_reference(setup):
-    p = _paid()
-    refund = _rejected_resend(p, amount_minor=p.amount_minor)
-    _record(refund, outcome="succeeded")
-    second, _ = payments.create_payment(
-        payer_id="u-2", items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-1"}],
-        method="sbp", idempotency_key="k-2")
-    assert second.pk != p.pk
+    assert (payment.refunded_minor, payment.review_reason) == (0, "resubmit_rejected")
+    assert not _facts(events, "payment.refunded")
+    assert not PaymentStatusChange.objects.filter(
+        reason=payments.REFUND_OPERATOR_RECORDED).exists()
+    assert payments.REFUND_RECORDED_OUTCOMES == ("failed",)
 
 
 def test_a_refund_with_a_provider_object_is_measured_not_recorded(setup):
@@ -434,7 +411,7 @@ def test_a_final_refund_is_not_recorded_again(setup):
     p = _paid()
     refund = _rejected_resend(p)
     _record(refund)
-    _not_recorded(refund, "not_open", outcome="succeeded")
+    _not_recorded(refund, "not_open")
     assert PaymentRefund.objects.get().status == "failed"
     assert Payment.objects.get(pk=p.pk).refunded_minor == 0
     assert PaymentStatusChange.objects.filter(
@@ -479,9 +456,8 @@ def test_another_stopped_refund_keeps_the_review(setup, events):
     {"actor": " "},
     {"outcome": "refunded"},
     {"outcome": ""},
-    {"outcome": "failed", "amount_minor": 1000},
-    {"outcome": "succeeded", "amount_minor": 0},
-    {"outcome": "succeeded", "amount_minor": -5},
+    {"outcome": "succeeded"},
+    {"outcome": "canceled"},
 ])
 def test_a_record_needs_an_actor_and_a_known_outcome(setup, kw):
     p = _paid()
@@ -550,6 +526,219 @@ def test_a_record_waits_for_an_answer_being_applied(settings):
         reason=payments.REFUND_OPERATOR_RECORDED).exists()
 
 
+# ─── An intent nobody can measure: a person records it unpaid ────────
+
+
+_PAY_NAMES = ("payment.failed",)
+_PAY_SEEN: list = []
+_PAY_SUBSCRIBED = False
+
+
+@pytest.fixture
+def pay_events(events):
+    global _PAY_SUBSCRIBED
+    if not _PAY_SUBSCRIBED:
+        from stapel_core.comm import subscribe_action
+
+        for name in _PAY_NAMES:
+            subscribe_action(name, lambda e, n=name: _PAY_SEEN.append((n, e.payload)))
+        _PAY_SUBSCRIBED = True
+    _PAY_SEEN.clear()
+    return events, _PAY_SEEN
+
+
+def _stuck_intent(key="k-1", payer="u-1"):
+    """The first submit never answered, its re-submit was rejected: an intent
+    without a provider object that is neither re-sent nor expired."""
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        payments.create_payment(
+            payer_id=payer, method="sbp", idempotency_key=key,
+            items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-1"}])
+    STATE.fail_next = ["reject"]
+    p, _ = payments.create_payment(
+        payer_id=payer, method="sbp", idempotency_key=key,
+        items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-1"}])
+    p = Payment.objects.get(pk=p.pk)
+    assert (p.status, p.provider_ref, p.review_reason) == ("created", "", "resubmit_rejected")
+    assert p.poll_gave_up_at is not None and p.next_check_at is None
+    return p
+
+
+def _second_payer():
+    return payments.create_payment(
+        payer_id="u-2", method="sbp", idempotency_key="k-2",
+        items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-1"}])
+
+
+def _record_payment(p, **kw):
+    return payments.record_payment_outcome(p, actor=kw.pop("actor", "ops@desk"),
+                                           note=kw.pop("note", "no such payment at the provider"),
+                                           outcome=kw.pop("outcome", "failed"), **kw)
+
+
+def _payment_not_recorded(p, why, **kw):
+    with pytest.raises(payments.PaymentNotClosable) as exc:
+        _record_payment(p, **kw)
+    assert exc.value.reason == why
+    return exc.value
+
+
+def test_a_stuck_intent_holds_its_reference_and_has_no_close_path(setup):
+    p = _stuck_intent()
+    _refused(p, "no_provider_object")
+    with pytest.raises(payments.PaymentError) as exc:
+        _second_payer()
+    assert (exc.value.status, exc.value.data["reason"]) == (409, "payment_in_progress")
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+def test_an_intent_recorded_unpaid_frees_its_reference(setup, pay_events, outcome):
+    events, failed = pay_events
+    p = _stuck_intent()
+    asked = len(STATE.calls)
+    row = _record_payment(p, outcome=outcome)
+    assert len(STATE.calls) == asked                              # nobody asked
+    assert (row.status, row.status_reason, row.needs_review, row.review_reason) == (
+        outcome, "operator_recorded", False, "")
+    assert row.poll_gave_up_at is None and row.finished_at is not None
+    recorded = PaymentStatusChange.objects.get(payment_id=p.pk,
+                                               reason=payments.OPERATOR_RECORDED)
+    assert (recorded.actor, recorded.note, recorded.source, recorded.provider_status) == (
+        "ops@desk", "no such payment at the provider", payments.SOURCE_OPERATOR, outcome)
+    assert (recorded.from_status, recorded.to_status, recorded.applied) == (
+        outcome, outcome, False)
+    applied = PaymentStatusChange.objects.get(payment_id=p.pk, applied=True, to_status=outcome)
+    assert applied.source == payments.SOURCE_OPERATOR
+    assert [(f["payment_id"], f["status"]) for _, f in failed] == [(str(p.pk), outcome)]
+    cleared = _facts(events, "payment.review_cleared")
+    assert [(f["cleared_reason"], f["cleared_by"], f["actor"], f["note"]) for f in cleared] == [
+        ("resubmit_rejected", "operator", "ops@desk", "no such payment at the provider")]
+    second, created = _second_payer()                            # the reference is free
+    assert created and second.pk != p.pk
+
+
+def test_a_paid_intent_is_never_recorded_without_its_provider_object(setup):
+    p = _stuck_intent()
+    with pytest.raises(ValueError, match="close_stuck_payment"):
+        _record_payment(p, outcome="succeeded")
+    row = Payment.objects.get(pk=p.pk)
+    assert (row.status, row.review_reason) == ("created", "resubmit_rejected")
+    assert not PaymentStatusChange.objects.filter(reason=payments.OPERATOR_RECORDED).exists()
+    assert payments.PAYMENT_RECORDED_OUTCOMES == ("failed", "cancelled")
+
+
+def test_a_payment_with_a_provider_object_is_measured_not_recorded(setup):
+    p = _create()
+    Payment.objects.filter(pk=p.pk).update(poll_gave_up_at=p.created_at)
+    exc = _payment_not_recorded(p, "has_provider_object")
+    assert "close_stuck_payment" in str(exc)
+    assert Payment.objects.get(pk=p.pk).status in ("created", "pending")
+
+
+def test_an_intent_billing_still_submits_is_not_recorded(setup):
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        _create()
+    p = Payment.objects.get()
+    assert p.poll_gave_up_at is None
+    _payment_not_recorded(p, "not_stopped")
+    assert Payment.objects.get(pk=p.pk).status == "created"
+
+
+def test_a_final_payment_is_not_recorded(setup):
+    p = _stuck_intent()
+    _record_payment(p)
+    _payment_not_recorded(p, "not_open", outcome="cancelled")
+    assert Payment.objects.get(pk=p.pk).status == "failed"
+    assert PaymentStatusChange.objects.filter(reason=payments.OPERATOR_RECORDED).count() == 1
+
+
+def test_a_record_releases_only_its_own_claim(setup):
+    from stapel_billing.models import PaymentReferenceClaim
+
+    host.add_invoice("inv-2", scope=host.SCOPE_B)
+    p = _stuck_intent()
+    other, _ = payments.create_payment(
+        payer_id="u-3", method="sbp", idempotency_key="k-3",
+        items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-2"}])
+    _record_payment(p)
+    assert list(PaymentReferenceClaim.objects.values_list("payment_id", flat=True)) == [other.pk]
+
+
+@pytest.mark.parametrize("kw", [
+    {"actor": " "},
+    {"outcome": ""},
+    {"outcome": "expired"},
+    {"outcome": "succeeded"},
+])
+def test_a_payment_record_needs_an_actor_and_an_unpaid_outcome(setup, kw):
+    p = _stuck_intent()
+    with pytest.raises(ValueError):
+        _record_payment(p, **kw)
+    row = Payment.objects.get(pk=p.pk)
+    assert (row.status, row.review_reason) == ("created", "resubmit_rejected")
+    with pytest.raises(payments.PaymentError):
+        _second_payer()
+
+
+@pytest.mark.skipif(not os.environ.get("STAPEL_TEST_DATABASE_URL"),
+                    reason="needs a real Postgres: set STAPEL_TEST_DATABASE_URL")
+@pytest.mark.django_db(transaction=True)
+def test_the_next_payer_waits_for_a_record_in_progress(settings, monkeypatch):
+    """A person records the stuck intent unpaid while the next payer meets
+    its claim. The record holds the payment row from before it releases the
+    claim (payment, then claim): the next payer waits on that lock, then
+    finds the holder ended and the reference free."""
+    assert connection.vendor == "postgresql"
+    host.reset()
+    STATE.reset()
+    settings.STAPEL_BILLING = host.billing_settings(settings.STAPEL_BILLING)
+    settings.STAPEL_POSTURE = {**host.PROTOTYPE, "OPTIONS": {"stage": "production"}}
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    p = _stuck_intent()
+    releasing = threading.Event()
+    real = payments._release_claims
+    outcome = {}
+
+    def staged(payment):
+        if str(payment.pk) == str(p.pk):
+            releasing.set()
+            time.sleep(0.8)                          # the next payer is waiting by now
+        return real(payment)
+
+    monkeypatch.setattr(payments, "_release_claims", staged)
+
+    def person():
+        try:
+            outcome["record"] = _record_payment(p).status
+        except Exception as exc:  # noqa: BLE001
+            outcome["record"] = repr(exc)
+        finally:
+            connections.close_all()
+
+    def next_payer():
+        try:
+            assert releasing.wait(timeout=10)
+            payment, created = _second_payer()
+            outcome["next"] = ("created", created)
+        except payments.PaymentError as exc:
+            outcome["next"] = (exc.status, (exc.data or {}).get("reason"))
+        except Exception as exc:  # noqa: BLE001
+            outcome["next"] = repr(exc)
+        finally:
+            connections.close_all()
+
+    threads = [threading.Thread(target=person), threading.Thread(target=next_payer)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    assert not any(t.is_alive() for t in threads)
+    assert outcome == {"record": "failed", "next": ("created", True)}
+
+
 def test_the_record_names_are_exported():
-    for name in ("record_refund_outcome", "REFUND_OPERATOR_RECORDED"):
+    for name in ("record_payment_outcome", "OPERATOR_RECORDED", "PAYMENT_RECORDED_OUTCOMES",
+                 "record_refund_outcome", "REFUND_OPERATOR_RECORDED"):
         assert name in payments.__all__
