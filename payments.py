@@ -190,6 +190,10 @@ REFUND_OPERATOR_CLOSED = "refund_operator_closed"
 #: History reason (on the payment) of a person recording the outcome of a
 #: refund billing cannot measure (``record_refund_outcome``).
 REFUND_OPERATOR_RECORDED = "refund_operator_recorded"
+#: History reason of a person recording an intent billing cannot measure as
+#: unpaid (``record_payment_outcome``); the ``status_reason`` it ends with.
+OPERATOR_RECORDED = "operator_recorded"
+RECORDED_BY_OPERATOR = "recorded_by_operator"
 #: History reason of a ``poll_gave_up`` / ``resubmit_rejected`` cleared by a
 #: measurement that left no object owing it.
 POLL_MEASURED = "poll_measured"
@@ -2813,7 +2817,9 @@ class PaymentNotClosable(Exception):
     create never answered), ``unmeasured`` (the provider or the merchant
     could not be asked, or the desk differs), ``not_final`` (the provider
     still answers open), ``paid`` (the provider took the money: the answer
-    is applied as such)."""
+    is applied as such). From ``record_payment_outcome`` also
+    ``has_provider_object`` (there is one to measure: ``close_stuck_payment``)
+    and ``not_stopped`` (billing still submits or expires it)."""
 
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(f"{reason}: {detail}" if detail else reason)
@@ -2941,35 +2947,44 @@ def close_stuck_refund(refund, *, actor: str, note: str = ""):
     raise RefundNotClosable("not_open", f"refund {row.pk} is {row.status}")
 
 
-#: What a person can record about a refund billing cannot measure.
-REFUND_RECORDED_OUTCOMES = ("succeeded", "failed")
+#: What a person can record about a refund billing cannot measure: only that
+#: no money went back. A payout has a provider object, and is measured.
+REFUND_RECORDED_OUTCOMES = ("failed",)
 
 
-def record_refund_outcome(refund, *, actor: str, note: str = "", outcome: str,
-                          amount_minor: Optional[int] = None):
-    """A person records what the provider did with a refund billing cannot
-    measure. Returns the refund.
+def _recorded_outcome(outcome: str, allowed: tuple, measured_by: str) -> None:
+    """Refuse an outcome a person may not record without a provider object."""
+    if outcome in allowed:
+        return
+    if outcome in ("succeeded", "paid", "refunded"):
+        raise ValueError(
+            f"money that moved has a provider object: measure it ({measured_by}); "
+            f"a record without one is only {' or '.join(allowed)}")
+    raise ValueError(f"outcome must be one of {allowed}, not {outcome!r}")
+
+
+def record_refund_outcome(refund, *, actor: str, note: str = "", outcome: str):
+    """A person records that a refund billing cannot measure paid nothing
+    out. Returns the refund.
 
     For a pending refund without a provider object (its create never
     answered) that billing stopped measuring: its re-send was rejected
     (``resubmit_rejected``), the provider's idempotence window passed, or
     an older release stopped it (``poll_stopped``). The person looked at the
-    provider; nothing is asked. *outcome* ``failed``: nothing was paid out —
-    the refund fails with ``payment.refund_failed`` and its amount is
-    refundable again. ``succeeded``: paid out (*amount_minor*, by default
-    the refund's) — applied as a provider's answer would be:
-    ``refunded_minor`` grows, ``payment.refunded``, ``refund_amount_mismatch``
-    review for another amount, the reference released at a full refund.
-    A review the refund owed clears when nothing else owes it (cleared by
-    ``operator``, with *actor* and *note*). A history row on the payment
+    provider; nothing is asked. *outcome* is ``failed`` only: the refund
+    fails with ``payment.refund_failed`` (``refund_reason``
+    ``operator_recorded``) and its amount is refundable again. A payout is
+    never recorded on a person's word: money that went back has a provider
+    object, measured by :func:`close_stuck_refund` once the refund carries
+    it. A review the refund owed clears when nothing else owes it (cleared
+    by ``operator``, with *actor* and *note*). A history row on the payment
     (``refund_operator_recorded``, source ``operator``, *actor*, *note*,
     ``provider_status`` the outcome) records who decided and why.
 
     Raises :class:`RefundNotClosable` with ``not_open`` (final already),
     ``has_provider_object`` (measure it: :func:`close_stuck_refund`) or
     ``not_stopped`` (billing still measures or sends it); ``ValueError``
-    without an *actor*, for another *outcome*, or for an *amount_minor*
-    that is not a positive number of a ``succeeded`` refund.
+    without an *actor* or for another *outcome* (``succeeded`` included).
     """
     from .models import Payment, PaymentRefund, RefundStatus
 
@@ -2977,10 +2992,7 @@ def record_refund_outcome(refund, *, actor: str, note: str = "", outcome: str,
     if not actor:
         raise ValueError("record_refund_outcome needs the actor who read the provider")
     note = str(note or "").strip()
-    if outcome not in REFUND_RECORDED_OUTCOMES:
-        raise ValueError(f"outcome must be one of {REFUND_RECORDED_OUTCOMES}, not {outcome!r}")
-    if amount_minor is not None and (outcome != RefundStatus.SUCCEEDED or int(amount_minor) <= 0):
-        raise ValueError("amount_minor is the positive sum a succeeded refund paid out")
+    _recorded_outcome(outcome, REFUND_RECORDED_OUTCOMES, "close_stuck_refund")
     refund_pk = getattr(refund, "pk", refund)
     with transaction.atomic():
         payment_id = PaymentRefund.objects.filter(pk=refund_pk).values_list(
@@ -2996,15 +3008,75 @@ def record_refund_outcome(refund, *, actor: str, note: str = "", outcome: str,
                 "close_stuck_refund")
         if row.poll_gave_up_at is None and row.last_error != REFUND_POLL_STOPPED:
             raise RefundNotClosable("not_stopped", f"billing still measures refund {row.pk}")
-        amount = row.amount_minor if amount_minor is None else int(amount_minor)
         answer = ProviderRefund(provider_ref="", status=outcome, provider_status="",
-                                amount_minor=amount, reason="operator_recorded")
+                                amount_minor=None, reason="operator_recorded")
         _apply_refund(row.pk, answer, source=SOURCE_OPERATOR, by=(actor, note))
         _record_change(payment, payment.status, payment.status, False, REFUND_OPERATOR_RECORDED,
                        SOURCE_OPERATOR, outcome, actor=actor, note=note)
     logger.warning("billing: refund %s of payment %s recorded %s by %s", row.pk, payment_id,
                    outcome, actor)
     return PaymentRefund.objects.get(pk=row.pk)
+
+
+#: What a person can record about an intent billing cannot measure: only
+#: that it was not paid. A payment that took money has a provider object.
+PAYMENT_RECORDED_OUTCOMES = ("failed", "cancelled")
+
+
+def record_payment_outcome(payment, *, actor: str, note: str = "", outcome: str):
+    """A person records that an intent billing cannot measure was not paid.
+    Returns the payment.
+
+    For an open payment without a provider object (its first submit never
+    answered) that billing stopped submitting: its re-submit was rejected
+    (``resubmit_rejected``) — it is neither re-sent nor expired, and
+    :func:`close_stuck_payment` has nothing to measure. The person looked at
+    the provider; nothing is asked. *outcome* ``failed`` or ``cancelled``:
+    the payment ends so (``status_reason`` ``recorded_by_operator``) with
+    ``payment.failed`` and releases its reference claim — the next payer of
+    the reference is no longer refused. A paid outcome is never recorded on
+    a person's word: a payment that took money has a provider object,
+    measured by :func:`close_stuck_payment` / :func:`refresh_payment` once
+    the row carries it (a callback naming the payment id ties it). The
+    ``resubmit_rejected`` the intent owed clears (cleared by ``operator``,
+    with *actor* and *note*); a history row (``operator_recorded``, source
+    ``operator``, *actor*, *note*, ``provider_status`` the outcome) records
+    who decided and why. The payment row is locked before the claim is
+    released, the order every status change takes.
+
+    Raises :class:`PaymentNotClosable` with ``not_open`` (final already),
+    ``has_provider_object`` (measure it: :func:`close_stuck_payment`) or
+    ``not_stopped`` (billing still submits it, or expires it at its bound);
+    ``ValueError`` without an *actor* or for another *outcome*
+    (``succeeded`` included).
+    """
+    from .models import Payment
+
+    actor = str(actor or "").strip()
+    if not actor:
+        raise ValueError("record_payment_outcome needs the actor who read the provider")
+    note = str(note or "").strip()
+    _recorded_outcome(outcome, PAYMENT_RECORDED_OUTCOMES, "close_stuck_payment")
+    with transaction.atomic():
+        row = Payment.objects.select_for_update().get(pk=getattr(payment, "pk", payment))
+        if row.status not in _OPEN:
+            raise PaymentNotClosable("not_open", f"payment {row.pk} is {row.status}")
+        if row.provider_ref:
+            raise PaymentNotClosable(
+                "has_provider_object",
+                f"payment {row.pk} has provider object {row.provider_ref}: measure it with "
+                "close_stuck_payment")
+        if row.poll_gave_up_at is None:
+            raise PaymentNotClosable("not_stopped", f"billing still submits payment {row.pk}")
+        _transition(row, outcome, SOURCE_OPERATOR, "", RECORDED_BY_OPERATOR)
+        row.poll_gave_up_at = None
+        events = [EVENT_FAILED] + _clear_stop_review(row, SOURCE_OPERATOR, by=(actor, note))
+        _record_change(row, row.status, row.status, False, OPERATOR_RECORDED, SOURCE_OPERATOR,
+                       outcome, actor=actor, note=note)
+        row.save()
+        _emit_facts(row, events)
+    logger.warning("billing: payment %s recorded %s by %s", row.pk, outcome, actor)
+    return row
 
 
 # ─── Listing ──────────────────────────────────────────────────────────
@@ -3156,6 +3228,8 @@ __all__ = [
     "MOCK_REFUND_OUTCOMES",
     "MerchantResolverFailed",
     "OPERATOR_CLOSED",
+    "OPERATOR_RECORDED",
+    "PAYMENT_RECORDED_OUTCOMES",
     "PaymentError",
     "PaymentNotClosable",
     "PaymentScopeProvider",
@@ -3187,6 +3261,7 @@ __all__ = [
     "minor_to_decimal",
     "poll_payments",
     "quote_items",
+    "record_payment_outcome",
     "record_refund_outcome",
     "record_settlement",
     "refresh_payment",

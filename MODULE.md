@@ -817,11 +817,13 @@ unmeasured counts against the customer.
   expired; a refund stays `pending` and is not re-sent), records
   `poll_gave_up_at` and the payment is flagged `resubmit_rejected`
   (`resolution: manual`). A payment's clears when its provider object turns
-  up (a callback naming the payment id ties it, cleared by `measurement`);
-  a refund's when a person checked the provider (the provider's refund
-  carries our refund id as its idempotence key) and recorded what it did
-  with `record_refund_outcome` (below), which also ends the refund and frees
-  or books its amount; `resolve_review` ends the review only. The
+  up (a callback naming the payment id ties it, cleared by `measurement`),
+  or when a person who found none at the provider records the intent
+  unpaid with `record_payment_outcome` (below), which also releases its
+  reference claim; a refund's when a person checked the provider (the
+  provider's refund carries our refund id as its idempotence key) and
+  recorded it failed with `record_refund_outcome` (below), which also frees
+  its amount; `resolve_review` ends the review only. The
   first submit's rejection still fails the row. A refund records its first
   send (`PaymentRefund.submitted`: `False` when written, `True` from just
   before the first provider call; NULL on a row an older release wrote,
@@ -836,8 +838,8 @@ unmeasured counts against the customer.
   (`PaymentRefund.poll_gave_up_at`) and flags its payment `poll_gave_up`,
   and the database check `W111` counts such refunds until they are final;
   its hint names the call for each: `close_stuck_refund` measures and
-  closes one with a provider object, `record_refund_outcome` records what
-  the provider did with one without.
+  closes one with a provider object, `record_refund_outcome(outcome="failed")`
+  records one without that paid nothing out.
 
 Known limits: during a rolling deploy a 0.28.0 worker stops a row at its
 horizon, also one already in the tail (an open one is taken back into the
@@ -970,14 +972,16 @@ A pending refund without a provider object that billing stopped measuring
 idempotence window passed, or an older release stopped it
 (`poll_stopped`) — has nothing to fetch, and its amount stays reserved
 until it is final. A person checks it at the provider (the provider's
-refund carries our refund id as its idempotence key) and records what it
-did: `payments.record_refund_outcome(refund, *, actor, note="", outcome,
-amount_minor=None)`. Nothing is asked. `outcome="failed"`: the refund
-fails with `payment.refund_failed` and its amount is refundable again.
-`outcome="succeeded"`: applied as a provider's answer would be —
-`refunded_minor` grows by `amount_minor` (default the refund's amount),
-`payment.refunded`, `refund_amount_mismatch` review for another sum, the
-reference claim released at a full refund. A `resubmit_rejected` /
+refund carries our refund id as its idempotence key) and, when it paid
+nothing out, records that:
+`payments.record_refund_outcome(refund, *, actor, note="", outcome)`.
+Nothing is asked. `outcome` is `"failed"` only
+(`payments.REFUND_RECORDED_OUTCOMES`): the refund fails with
+`payment.refund_failed` (`refund_reason` `operator_recorded`) and its
+amount is refundable again. A payout is never recorded on a person's word:
+money that went back has a provider object, and only a measurement of it
+(`close_stuck_refund`, the refund callback, the poll) books it — such a
+refund stays pending and its payment in review. A `resubmit_rejected` /
 `poll_gave_up` / `desk_unreachable` the refund owed clears when no other
 object owes it (`payment.review_cleared`, `cleared_by: operator`, with
 `actor` and `note`), and a history row on the payment
@@ -985,8 +989,31 @@ object owes it (`payment.review_cleared`, `cleared_by: operator`, with
 `provider_status` the outcome) records who decided. Refused with
 `RefundNotClosable` `reason` `not_open`, `has_provider_object` (measure it
 with `close_stuck_refund`) or `not_stopped` (billing still sends or
-measures it); `ValueError` without an actor, for another outcome, or for
-an `amount_minor` that is not a positive sum of a `succeeded` refund.
+measures it); `ValueError` without an actor or for another outcome
+(`succeeded` included).
+
+An intent whose re-submit was rejected (`created`, no provider object,
+`resubmit_rejected`, `poll_gave_up_at` set) is neither re-sent nor
+expired, `close_stuck_payment` refuses it (`no_provider_object`), and its
+reference claim refuses every other payer of the reference (`409
+reference_not_payable`, `payment_in_progress`). A person who found no such
+payment at the provider records it unpaid:
+`payments.record_payment_outcome(payment, *, actor, note="", outcome)`,
+`outcome` `"failed"` or `"cancelled"` (`payments.PAYMENT_RECORDED_OUTCOMES`).
+Nothing is asked. The payment ends so (`status_reason`
+`recorded_by_operator`, `payment.failed`), releases its claim — the next
+payer goes through — and clears the `resubmit_rejected` it owed
+(`payment.review_cleared`, `cleared_by: operator`); a history row
+(`operator_recorded`, source `operator`, `actor`, `note`,
+`provider_status` the outcome) records who decided. The payment row is
+locked before the claim is released (payment, then claim: the order the
+next payer's claim check takes). A paid outcome is refused (`ValueError`):
+a payment that took money has a provider object, measured by
+`close_stuck_payment` / `refresh_payment` once a callback naming the
+payment id ties it. Refused with `PaymentNotClosable` `reason` `not_open`,
+`has_provider_object` (measure it with `close_stuck_payment`) or
+`not_stopped` (billing still submits it or expires it at its bound);
+`ValueError` without an actor or for another outcome.
 
 `payment.needs_review` carries `resolution` (`payments.REVIEW_RESOLUTION`):
 `automatic` for `desk_changed` (clears by itself), `manual` for every other
@@ -1037,10 +1064,10 @@ from the refunded payment.
 | Event | When | Extra |
 |---|---|---|
 | `payment.completed` | → `succeeded` with everything matching | — |
-| `payment.failed` | → `failed` / `cancelled` / `expired` | `reason` (provider's word) |
+| `payment.failed` | → `failed` / `cancelled` / `expired`, measured, or an intent without a provider object recorded unpaid by a person (`record_payment_outcome`, Unreleased) | `reason` (provider's word) |
 | `payment.needs_review` | a review reason the payment did not have before in this episode (`desk_changed`: per episode, at most once per 24 h) | `review_reason` (the reason raising it), `resolution` (`automatic` / `manual`), `provider_amount_minor`, `provider_currency` |
 | `payment.review_cleared` (Unreleased) | a reason left the review slot, on every path | `cleared_reason`, `cleared_by` (`measurement` / `desk_matched` / `operator`), `actor` + `note` for `operator`; `needs_review` / `review_reason` describe the row after the clear |
-| `payment.refunded` | a refund succeeded at the provider — once per refund, whichever measurement saw it first (create answer, re-fetch after the refund callback, polling), or a person recorded it paid out (`record_refund_outcome`, Unreleased) | `refund_id`, `refund_amount_minor` (measured or recorded), `refunded_minor` |
+| `payment.refunded` | a refund succeeded at the provider — once per refund, whichever measurement saw it first (create answer, re-fetch after the refund callback, polling) | `refund_id`, `refund_amount_minor` (measured), `refunded_minor` |
 | `payment.refund_failed` (since 0.26.1) | a refund ended without money going back: refused at create, measured `canceled`/`failed` later, or recorded `failed` by a person (`record_refund_outcome`, Unreleased; `refund_reason` `operator_recorded`) | `refund_id`, `refund_amount_minor` (asked), `refunded_minor`, `refund_status`, `refund_reason` |
 
 Pending refunds are finalised from the provider's refund object only: the

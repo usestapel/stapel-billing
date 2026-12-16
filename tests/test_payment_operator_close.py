@@ -600,7 +600,7 @@ def test_an_intent_recorded_unpaid_frees_its_reference(setup, pay_events, outcom
     row = _record_payment(p, outcome=outcome)
     assert len(STATE.calls) == asked                              # nobody asked
     assert (row.status, row.status_reason, row.needs_review, row.review_reason) == (
-        outcome, "operator_recorded", False, "")
+        outcome, "recorded_by_operator", False, "")
     assert row.poll_gave_up_at is None and row.finished_at is not None
     recorded = PaymentStatusChange.objects.get(payment_id=p.pk,
                                                reason=payments.OPERATOR_RECORDED)

@@ -548,6 +548,7 @@ def test_w111_refunds_an_older_release_stopped(settings, axis):
     assert "close_stuck_refund" not in found[0].hint          # nothing to measure
     assert "record_refund_outcome" in found[0].hint
     assert "1 without a provider object" in found[0].hint
+    assert "outcome='failed'" in found[0].hint                  # a payout is never recorded
     PaymentRefund.objects.filter(pk=refund.pk).update(provider_ref="re-1")
     found = check_refunds_stopped_by_an_older_release(None, databases=["default"])
     assert "close_stuck_refund" in found[0].hint and "record_refund_outcome" not in found[0].hint

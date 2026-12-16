@@ -605,8 +605,11 @@ def check_refunds_stopped_by_an_older_release(app_configs, databases=None, **kwa
             if blind.exists():
                 hints.append(
                     f"{_bounded_count(blind)} without a provider object (the create never "
-                    "answered): nothing can measure them; check each at the provider and "
-                    "record what it did with stapel_billing.payments.record_refund_outcome.")
+                    "answered): nothing can measure them; check each at the provider, and "
+                    "if it paid nothing out record that with "
+                    "stapel_billing.payments.record_refund_outcome(outcome='failed'). A "
+                    "payout is never recorded without its provider object: one the provider "
+                    "did pay out stays pending, its payment in review.")
         except DatabaseError:
             continue
         found.append(checks.Warning(
