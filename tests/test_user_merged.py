@@ -321,6 +321,71 @@ class TestSubscriptions:
 
 
 @pytest.mark.django_db
+class TestSubscriptionsAndWalletsTogether:
+    """Both halves of a merge in one transaction.
+
+    On PostgreSQL the lock-order recorder (tests/lock_order.py) watches
+    these: the subscription rows are locked before any wallet.
+    """
+
+    def test_credits_and_the_plan_move_together(self, guest, survivor):
+        _fund(guest, 120)
+        _fund(survivor, 30)
+        Subscription.objects.create(user=guest, plan=Plan.PRO)
+
+        counts = services.merge_wallets(
+            from_user_id=str(guest.id), into_user_id=str(survivor.id)
+        )
+
+        assert counts["subscriptions"] == 1
+        assert counts["credits"] == 120
+        assert Subscription.objects.get(user=survivor).plan == Plan.PRO
+        assert Wallet.objects.get(user=survivor).balance == 150
+
+    def test_the_survivors_plan_wins_and_the_guests_row_detaches(
+        self, guest, survivor
+    ):
+        _fund(guest, 120)
+        _fund(survivor, 30)
+        detached = Subscription.objects.create(user=guest, plan=Plan.FREE)
+        Subscription.objects.create(user=survivor, plan=Plan.PRO)
+
+        counts = services.merge_wallets(
+            from_user_id=str(guest.id), into_user_id=str(survivor.id)
+        )
+
+        assert counts["subscriptions"] == 1
+        assert Subscription.objects.get(user=survivor).plan == Plan.PRO
+        detached.refresh_from_db()
+        assert detached.user_id is None
+        assert Wallet.objects.get(user=survivor).balance == 150
+
+    def test_a_redelivery_touches_no_subscription(self, guest, survivor):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        _fund(guest, 120)
+        _fund(survivor, 30)
+        Subscription.objects.create(user=guest, plan=Plan.PRO)
+        services.merge_wallets(
+            from_user_id=str(guest.id), into_user_id=str(survivor.id)
+        )
+        before = Subscription.objects.get(user=survivor).updated_at
+
+        with CaptureQueriesContext(connection) as queries:
+            again = services.merge_wallets(
+                from_user_id=str(guest.id), into_user_id=str(survivor.id)
+            )
+
+        assert set(again.values()) == {0}
+        assert not [
+            q["sql"] for q in queries.captured_queries
+            if "billing_subscription" in q["sql"]
+        ]
+        assert Subscription.objects.get(user=survivor).updated_at == before
+
+
+@pytest.mark.django_db
 class TestBadInputAndStrangers:
     def test_users_this_app_holds_nothing_for_do_nothing(self, guest, survivor):
         """No wallet either side — a quiet no-op, not an error."""
