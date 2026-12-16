@@ -181,6 +181,9 @@ DESK_MEASURED = "desk_measured"
 OPERATOR_RESOLVED = "review_resolved"
 #: History reason of a person closing a stuck payment (``close_stuck_payment``).
 OPERATOR_CLOSED = "operator_closed"
+#: History reason (on the payment) of a person closing a stuck refund
+#: (``close_stuck_refund``).
+REFUND_OPERATOR_CLOSED = "refund_operator_closed"
 #: History reason of a ``poll_gave_up`` / ``resubmit_rejected`` cleared by a
 #: measurement that left no object owing it.
 POLL_MEASURED = "poll_measured"
@@ -2129,7 +2132,7 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
             if amount_minor is not None and int(amount_minor) != existing.amount_minor:
                 raise PaymentError(409, "error.409.idempotency_key_reused")
             refund = existing
-            if (refund.status == RefundStatus.PENDING
+            if (refund.status == RefundStatus.PENDING and refund.submitted is not False
                     and timezone.now() - refund.created_at > RESUBMIT_WINDOW):
                 # The provider no longer remembers this key: re-sending
                 # could pay the refund out twice. A person checks it.
@@ -2168,6 +2171,7 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
                 refund = PaymentRefund.objects.create(
                     payment=payment, amount_minor=amount, idempotency_key=key,
                     requested_by=str(requested_by)[:64], reason=str(reason)[:255],
+                    submitted=False,
                 )
     if blocked_by is not None:
         _refuse_refund_for_desk()
@@ -2185,6 +2189,7 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
         raise PaymentError(409, "error.409.payments_unavailable", "not_configured",
                            data={"reason": "not_configured"})
     provider = get_reference_provider(payment.provider)
+    first = _claim_first_send(refund)
     try:
         result = provider.refund_payment(
             merchant=merchant,
@@ -2197,7 +2202,7 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
         PaymentRefund.objects.filter(pk=refund.pk).update(last_error=str(exc)[:255])
         raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
     except ProviderRejected as exc:
-        if existing is not None and not refund.provider_ref:
+        if not first and not refund.provider_ref:
             # A replay re-sends a refund whose first answer never arrived: the
             # rejection says nothing about the refund that send may have made.
             _give_up_refund(refund, f"the provider rejected its re-send ({exc.code})",
@@ -2207,6 +2212,18 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
     else:
         _apply_refund(refund.pk, result, source=SOURCE_CREATE)
     return PaymentRefund.objects.get(pk=refund.pk)
+
+
+def _claim_first_send(refund) -> bool:
+    """Record, before the provider call, that *refund* is sent. True when
+    this is its first send (the row was written unsent and nobody sent it
+    since): only then does a rejection fail it. A row an older release
+    wrote (``submitted`` NULL) is taken as sent."""
+    from .models import PaymentRefund, RefundStatus
+
+    return bool(PaymentRefund.objects.filter(
+        pk=refund.pk, status=RefundStatus.PENDING, submitted=False,
+    ).update(submitted=True, updated_at=timezone.now()))
 
 
 #: Provider refund words billing reads as "the refund will not happen".
@@ -2313,8 +2330,10 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
     past it the refund is left to a person (``unsubmitted``: its payment is
     flagged ``poll_gave_up``, and ``desk_unreachable`` when the refund
     carries desk evidence: a mismatch seen and no answer for it since). A
-    re-send the provider rejects leaves the refund pending and flags the
-    payment ``resubmit_rejected`` (answered ``resubmit_rejected``). Raises
+    refund never sent (``submitted`` False) is sent at any age, and the
+    rejection of that first send fails it. A re-send the provider rejects
+    leaves the refund pending and flags the payment ``resubmit_rejected``
+    (answered ``resubmit_rejected``). Raises
     ``ProviderUnavailable`` when the provider cannot be asked, and
     :class:`ProviderCallInTransaction` inside a caller's transaction. While
     the desk differs (as in ``refund_payment``) nothing is asked and the
@@ -2343,10 +2362,12 @@ def _refresh_refund(refund, *, source: str, polled: bool) -> str:
     _refund_desk_matches(refund)
     provider = get_reference_provider(payment.provider)
     if not refund.provider_ref:
-        if timezone.now() - refund.created_at > RESUBMIT_WINDOW:
+        unsent = PaymentRefund.objects.filter(pk=refund.pk, submitted=False).exists()
+        if not unsent and timezone.now() - refund.created_at > RESUBMIT_WINDOW:
             _give_up_refund(refund, "its create never answered and the provider's "
                                     "idempotence window has passed", source)
             return "unsubmitted"
+        first = _claim_first_send(refund)
         try:
             result = provider.refund_payment(
                 merchant=merchant, provider_ref=payment.provider_ref,
@@ -2356,6 +2377,8 @@ def _refresh_refund(refund, *, source: str, polled: bool) -> str:
         except ProviderRejected as exc:
             _journal(payment.provider, payment, "", "refund", source, None, True,
                      "rejected", exc.code)
+            if first:
+                return _apply_refund(refund.pk, None, source=source, rejected=exc.code)
             _give_up_refund(refund, f"the provider rejected its re-send ({exc.code})", source,
                             REVIEW_RESUBMIT_REJECTED)
             return REVIEW_RESUBMIT_REJECTED
@@ -2744,6 +2767,74 @@ def close_stuck_payment(payment, *, actor: str, note: str = ""):
     raise PaymentNotClosable("not_open", f"payment {row.pk} is {row.status}")
 
 
+class RefundNotClosable(PaymentNotClosable):
+    """``close_stuck_refund`` closed nothing. ``reason``: ``not_open`` (the
+    refund is final already), ``no_provider_object`` (nothing to measure: its
+    create never answered), ``unmeasured`` (the provider or the merchant
+    could not be asked, or the desk differs), ``not_final`` (the provider
+    still answers open), ``refunded`` (the provider paid it out: the answer
+    is applied as such)."""
+
+
+def close_stuck_refund(refund, *, actor: str, note: str = ""):
+    """A person closes a pending refund that is stuck. Returns the refund.
+
+    The rule of :func:`close_stuck_payment`: the provider's refund object is
+    measured first (``fetch_refund`` through the payment's desk, source
+    ``operator``) and applied by the usual rules; the refund closes only when
+    that answer is final "not refunded" (``failed``, ``canceled``,
+    ``rejected``), with ``payment.refund_failed``, its amount refundable
+    again, and a history row on the payment (``refund_operator_closed``,
+    source ``operator``, *actor*, *note*). Anything else closes nothing and
+    raises :class:`RefundNotClosable`. ``ValueError`` without an *actor*;
+    :class:`ProviderCallInTransaction` inside a caller's transaction.
+    """
+    from .models import Payment, PaymentRefund, RefundStatus
+
+    actor = str(actor or "").strip()
+    if not actor:
+        raise ValueError("close_stuck_refund needs the actor who closes the refund")
+    note = str(note or "").strip()
+    _refuse_inside_transaction("close_stuck_refund")
+    row = PaymentRefund.objects.select_related("payment").get(pk=getattr(refund, "pk", refund))
+    if row.status != RefundStatus.PENDING:
+        raise RefundNotClosable("not_open", f"refund {row.pk} is {row.status}")
+    if not row.provider_ref:
+        raise RefundNotClosable("no_provider_object", f"refund {row.pk} has no provider object")
+    payment = row.payment
+    try:
+        merchant = _caller_merchant(payment.scope_key)
+        if _desk_changed(payment, merchant):
+            _refund_desk_mismatch(row)
+            raise RefundNotClosable("unmeasured", "the merchant's desk differs")
+        if merchant is None:
+            raise RefundNotClosable("unmeasured", "no merchant for the payment's scope")
+        _refund_desk_matches(row)
+        result = get_reference_provider(payment.provider).fetch_refund(
+            merchant=merchant, provider_ref=row.provider_ref)
+    except (ProviderUnavailable, ProviderNotConfiguredError, ReferencePaymentsUnsupported) as exc:
+        _journal(payment.provider, payment, row.provider_ref, "refund.fetch", SOURCE_OPERATOR,
+                 None, False, "error", str(exc))
+        raise RefundNotClosable("unmeasured", str(exc)) from exc
+    with transaction.atomic():
+        outcome = _apply_refund(row.pk, result, source=SOURCE_OPERATOR)
+        _journal(payment.provider, payment, row.provider_ref, "refund.fetch", SOURCE_OPERATOR,
+                 None, True, outcome[:16], "", result.provider_status)
+        row = PaymentRefund.objects.get(pk=row.pk)
+        if outcome == "applied" and row.status == RefundStatus.FAILED:
+            locked = Payment.objects.select_for_update().get(pk=payment.pk)
+            _record_change(locked, locked.status, locked.status, False, REFUND_OPERATOR_CLOSED,
+                           SOURCE_OPERATOR, result.provider_status, actor=actor, note=note)
+            return row
+    if outcome == "rejected":
+        raise RefundNotClosable("unmeasured", "the provider object is not this refund's")
+    if row.status == RefundStatus.SUCCEEDED:
+        raise RefundNotClosable("refunded", f"the provider answers {result.provider_status}")
+    if row.status == RefundStatus.PENDING:
+        raise RefundNotClosable("not_final", f"the provider answers {result.provider_status}")
+    raise RefundNotClosable("not_open", f"refund {row.pk} is {row.status}")
+
+
 # ─── Listing ──────────────────────────────────────────────────────────
 
 ORDERINGS = {
@@ -2897,14 +2988,17 @@ __all__ = [
     "ProviderCallInTransaction",
     "QuoteSet",
     "REASON_PROVIDER_UNCONFIRMED",
+    "REFUND_OPERATOR_CLOSED",
     "RESUBMIT_WINDOW",
     "REVIEW_PRECEDENCE",
     "REVIEW_RESOLUTION",
+    "RefundNotClosable",
     "ReviewNotOpen",
     "StaffPaymentScopeProvider",
     "apply_snapshot",
     "can_view_payment",
     "close_stuck_payment",
+    "close_stuck_refund",
     "create_payment",
     "decimal_to_minor",
     "drive_mock",

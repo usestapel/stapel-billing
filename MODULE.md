@@ -787,7 +787,14 @@ unmeasured counts against the customer.
   up (a callback naming the payment id ties it, cleared by `measurement`);
   a refund's by `resolve_review` after a person checked the provider (the
   provider's refund carries our refund id as its idempotence key). The
-  first submit's rejection still fails the row.
+  first submit's rejection still fails the row. A refund records its first
+  send (`PaymentRefund.submitted`: `False` when written, `True` from just
+  before the first provider call; NULL on a row an older release wrote,
+  taken as sent): a row written and never sent — `refund_payment` wrote it
+  and could not ask the provider, for example its merchant resolver raised
+  on the second desk check — fails on the rejection of its first send,
+  whoever sends it (a replay, the polling job), and is sent past the
+  idempotence window too.
 - **Durable evidence, never `last_error`.** `last_error = "poll_stopped"`
   is no longer written. A pending refund that carries it from an older
   release is not polled again: the poll records its stop
@@ -904,6 +911,18 @@ provider took or holds the money; the success is applied as measured).
 `ValueError` without an actor. `payments.RESUBMIT_WINDOW` (23h) is
 public: the bound for re-sending a create or a refund with its key.
 
+A stuck pending refund closes the same way:
+`payments.close_stuck_refund(refund, *, actor, note="")` fetches its
+provider refund object through the payment's desk (source `operator`),
+applies the answer, and closes the refund only on a final "not refunded"
+(`failed` / `canceled` / `rejected`): `payment.refund_failed`, the amount
+refundable again, a cleared `poll_gave_up` / `resubmit_rejected` it owed,
+and a history row on the payment (`refund_operator_closed`, source
+`operator`, `actor`, `note`). Otherwise `payments.RefundNotClosable` (a
+`PaymentNotClosable`) with `reason` `not_open`, `no_provider_object` (the
+create never answered: nothing to fetch), `unmeasured`, `not_final` or
+`refunded` (the payout is applied as measured).
+
 `payment.needs_review` carries `resolution` (`payments.REVIEW_RESOLUTION`):
 `automatic` for `desk_changed` (clears by itself), `manual` for every other
 reason (`desk_unreachable` also clears when a measurement through the desk
@@ -964,7 +983,8 @@ refund callback is re-fetched (`fetch_refund`, the body is never read for
 status or amount), and `poll_payments` re-measures pending refunds (back-off:
 half the refund's age between looks, within the poll interval bounds, kept
 in `PaymentRefund.next_check_at` after the first look; a refund whose create
-answer was lost is re-sent with its key inside the idempotence window). Past
+answer was lost is re-sent with its key inside the idempotence window, one
+never sent at any age). Past
 `PAYMENT_POLL_GIVE_UP_SECONDS` a refund enters the polling tail and at its
 end flags its payment `poll_gave_up` (with `desk_unreachable` on the payment
 when the refund carries desk evidence; see "Polling never stops silently").

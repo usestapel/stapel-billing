@@ -1311,6 +1311,12 @@ class PaymentRefund(models.Model):
     #: payment's ``poll_gave_up`` / ``resubmit_rejected`` review is owed by it
     #: until the refund is final or a person resolves that review.
     poll_gave_up_at = models.DateTimeField(null=True, blank=True)
+    #: Whether billing has sent this refund to the provider: ``False`` —
+    #: written and never sent (a rejection of its first send fails it, and
+    #: the provider's idempotence window does not apply to it); ``True`` —
+    #: sent at least once (recorded before each first send); NULL — written
+    #: by an older release that did not record it, taken as sent.
+    submitted = models.BooleanField(null=True, blank=True)
 
     class Meta:
         db_table = "billing_payment_refund"

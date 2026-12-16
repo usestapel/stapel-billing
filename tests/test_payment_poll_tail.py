@@ -587,6 +587,86 @@ def test_a_rejected_resend_of_a_lost_refund_is_flagged_not_failed(setup, clock, 
     assert not [c for c in STATE.calls if c["op"] == "refund"]
 
 
+def _refund_left_unsent(setup):
+    """The refund row is committed, then the resolver raises on the second
+    desk check: nothing was sent, the caller got a 502."""
+    from stapel_billing.merchants import settings_merchant_resolver
+
+    calls = []
+
+    def second_call_raises(scope_key):
+        calls.append(scope_key)
+        if len(calls) == 2:
+            raise RuntimeError("resolver backend down")
+        return settings_merchant_resolver(scope_key)
+
+    healthy = dict(setup.STAPEL_BILLING)
+    _conf(setup, MERCHANT_RESOLVER=second_call_raises)
+    with pytest.raises(payments.PaymentError) as exc:
+        payments.refund_payment(Payment.objects.get().pk, idempotency_key="r-1",
+                                amount_minor=1000)
+    assert exc.value.status == 502
+    setup.STAPEL_BILLING = healthy
+    refund = PaymentRefund.objects.get()
+    assert (refund.status, refund.submitted) == ("pending", False)
+    assert not [c for c in STATE.calls if c["op"] == "refund"]
+    return refund
+
+
+@pytest.mark.parametrize("path", ["poll", "replay"])
+def test_a_rejected_first_send_of_an_unsent_refund_fails_it(setup, clock, events, path):
+    p = _paid(clock)
+    _refund_left_unsent(setup)
+    clock.advance(120)
+    STATE.fail_next = ["reject"]
+    if path == "poll":
+        payments.poll_payments()
+    else:
+        payments.refund_payment(p.pk, idempotency_key="r-1", amount_minor=1000)
+    refund = PaymentRefund.objects.get()
+    assert (refund.status, refund.submitted) == ("failed", True)
+    assert len(_facts(events, "payment.refund_failed")) == 1
+    row = Payment.objects.get(pk=p.pk)
+    assert (row.needs_review, row.review_reason) == (False, "")
+    again = payments.refund_payment(p.pk, idempotency_key="r-2")      # the amount is free
+    assert again.status == "succeeded" and again.amount_minor == p.amount_minor
+
+
+def test_a_refund_written_by_an_older_release_is_taken_as_sent(setup, clock, events):
+    p = _paid(clock)
+    _refund_left_unsent(setup)
+    PaymentRefund.objects.update(submitted=None)          # 0.28.0 wrote no such fact
+    clock.advance(120)
+    STATE.fail_next = ["reject"]
+    payments.poll_payments()
+    refund = PaymentRefund.objects.get()
+    assert refund.status == "pending" and refund.poll_gave_up_at is not None
+    assert Payment.objects.get(pk=p.pk).review_reason == "resubmit_rejected"
+    assert not _facts(events, "payment.refund_failed")
+
+
+@pytest.mark.parametrize("path", ["poll", "replay"])
+def test_an_unsent_refund_is_sent_after_the_idempotence_window(setup, clock, events, path):
+    p = _paid(clock)
+    _refund_left_unsent(setup)
+    clock.advance(payments.RESUBMIT_WINDOW.total_seconds() + H)
+    if path == "poll":
+        payments.poll_payments()
+    else:
+        payments.refund_payment(p.pk, idempotency_key="r-1", amount_minor=1000)
+    refund = PaymentRefund.objects.get()
+    assert (refund.status, refund.submitted) == ("succeeded", True)
+    assert not Payment.objects.get(pk=p.pk).needs_review
+
+
+def test_a_sent_refund_records_it(setup, clock):
+    p = _paid(clock)
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        payments.refund_payment(p.pk, idempotency_key="r-1", amount_minor=1000)
+    assert PaymentRefund.objects.get().submitted is True
+
+
 def test_a_rejected_replay_of_a_lost_refund_is_flagged_not_failed(setup, clock, events):
     p = _paid(clock)
     STATE.fail_next = ["lost"]

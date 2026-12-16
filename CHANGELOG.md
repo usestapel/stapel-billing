@@ -170,6 +170,34 @@ paid"; without one it keeps its state and goes to review.
   `not_open`, `no_provider_object`, `unmeasured`, `not_final`, `paid`).
   Works in every posture. `payments.RESUBMIT_WINDOW` and
   `payments.OPERATOR_CLOSED` join `__all__`.
+- `payments.close_stuck_refund(refund, *, actor, note="")`, the same rule
+  for a pending refund: its provider refund object is measured first
+  (`fetch_refund` through the payment's desk) and the refund closes only on
+  a final "not refunded" answer (`failed` / `canceled` / `rejected`), with
+  `payment.refund_failed`, its amount refundable again, and a history row on
+  the payment `refund_operator_closed` (source `operator`, `actor`,
+  `note`). Otherwise `payments.RefundNotClosable` (a `PaymentNotClosable`;
+  `reason`: `not_open`, `no_provider_object`, `unmeasured`, `not_final`,
+  `refunded` — a paid-out answer is applied as such).
+
+### Fixed — a refund's first send is recorded
+
+- `PaymentRefund.submitted` (migration `0015_refund_submitted`, one
+  nullable column, expand-only): `False` when the row is written, `True`
+  from just before its first provider call. The rejection of a refund's
+  first send fails it (`payment.refund_failed`, the amount refundable
+  again), whichever path sends it — the request itself, a payer's replay or
+  the polling job. Before, a refund row that `refund_payment` wrote and then
+  could not send (the merchant resolver raising on its second desk check)
+  was flagged `resubmit_rejected` when the provider refused its first send,
+  and its amount stayed reserved. A rejected re-send of a refund that was
+  sent stays `resubmit_rejected`.
+- A refund never sent is sent past the provider's idempotence window too
+  (there is no earlier send for the provider to remember); one that was sent
+  is still left to a person there.
+- A row written by 0.28.0 (`submitted` NULL) is taken as sent. During a
+  rolling deploy a 0.28.0 worker that sends a row this release wrote does
+  not record the send; if a later re-send is rejected, the refund fails.
 
 ### Changed
 
