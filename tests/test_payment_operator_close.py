@@ -634,6 +634,8 @@ def test_a_payment_with_a_provider_object_is_measured_not_recorded(setup):
     exc = _payment_not_recorded(p, "has_provider_object")
     assert "close_stuck_payment" in str(exc)
     assert Payment.objects.get(pk=p.pk).status in ("created", "pending")
+    with pytest.raises(payments.PaymentError):                   # the claim is kept
+        _second_payer()
 
 
 def test_an_intent_billing_still_submits_is_not_recorded(setup):
@@ -644,6 +646,8 @@ def test_an_intent_billing_still_submits_is_not_recorded(setup):
     assert p.poll_gave_up_at is None
     _payment_not_recorded(p, "not_stopped")
     assert Payment.objects.get(pk=p.pk).status == "created"
+    with pytest.raises(payments.PaymentError):                   # the claim is kept
+        _second_payer()
 
 
 def test_a_final_payment_is_not_recorded(setup):
