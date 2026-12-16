@@ -684,7 +684,7 @@ def _claim_references(payment, pairs) -> None:
     for ref_type, ref_key in sorted(pairs):
         if allows_repeat_payments(ref_type):
             continue
-        if _paid_elsewhere(ref_type, ref_key, besides=payment.pk):
+        if _paid_on(ref_type, ref_key):
             raise PaymentError(
                 409, "error.409.reference_not_payable", f"{ref_type}:{ref_key}",
                 data={"reason": CLAIM_PAID, "reference_type": ref_type,
@@ -696,7 +696,7 @@ def _claim_references(payment, pairs) -> None:
                     _insert_claim(payment, ref_type, ref_key)
                 break
             except IntegrityError:
-                reason = _claim_holder_verdict(ref_type, ref_key, claimant=payment.pk)
+                reason = _claim_holder_verdict(ref_type, ref_key)
                 if reason or attempt:
                     raise PaymentError(
                         409, "error.409.reference_not_payable", f"{ref_type}:{ref_key}",
@@ -712,17 +712,17 @@ def _insert_claim(payment, ref_type: str, ref_key: str) -> None:
                                          payment=payment)
 
 
-def _claim_holder_verdict(ref_type: str, ref_key: str, *, claimant=None) -> str:
+def _claim_holder_verdict(ref_type: str, ref_key: str) -> str:
     """Why the reference cannot be claimed now, or ``""`` to try again.
 
     The holder's row is locked first (the order every status change takes:
     payment row, then its claim), then read as committed: ``created`` /
-    ``pending`` is ``payment_in_progress``; ``succeeded`` and not refunded in
-    full (:func:`_captured_minor`) is ``paid``. A holder that ended does not
-    free the reference while any other payment for it (besides *claimant*)
-    is paid: ``paid`` too. Otherwise the holder ended without releasing its
-    claim (a release older than the claim): the claim is deleted here, in
-    the caller's transaction. A claim already gone answers ``""`` as well.
+    ``pending`` is ``payment_in_progress``. Any payment for the reference —
+    the holder or another — that ``succeeded`` and is not refunded in full
+    (:func:`_paid_on`) makes it ``paid``. Otherwise the holder ended without
+    releasing its claim (a release older than the claim): the claim is
+    deleted here, in the caller's transaction. A claim already gone answers
+    ``""`` as well.
     """
     from .models import Payment, PaymentReferenceClaim
 
@@ -733,12 +733,9 @@ def _claim_holder_verdict(ref_type: str, ref_key: str, *, claimant=None) -> str:
         return ""
     claim_pk, holder_pk = claim
     holder = Payment.objects.select_for_update().filter(pk=holder_pk).first()
-    if holder is not None:
-        if holder.status in _OPEN:
-            return CLAIM_IN_PROGRESS
-        if holder.status == "succeeded" and holder.refunded_minor < _captured_minor(holder):
-            return CLAIM_PAID
-    if _paid_elsewhere(ref_type, ref_key, besides=claimant):
+    if holder is not None and holder.status in _OPEN:
+        return CLAIM_IN_PROGRESS
+    if _paid_on(ref_type, ref_key):
         return CLAIM_PAID
     PaymentReferenceClaim.objects.filter(pk=claim_pk, payment_id=holder_pk).delete()
     return ""
@@ -752,10 +749,12 @@ def _captured_minor(payment) -> int:
     return payment.amount_minor
 
 
-def _paid_elsewhere(ref_type: str, ref_key: str, *, besides=None) -> bool:
-    """A payment for the reference (other than *besides*) succeeded and is
-    not refunded in full — whether or not it holds the claim (paid before
-    the claim existed, or a claim taken by another payment meanwhile)."""
+def _paid_on(ref_type: str, ref_key: str) -> bool:
+    """A payment for the reference succeeded and is not refunded in full
+    (:func:`_captured_minor`) — whether or not it holds the claim (paid
+    before the claim existed, or a claim taken by another payment). Read as
+    committed: a payment being moved to ``succeeded`` right now is not
+    counted (a late success writes its status after taking its claim)."""
     from django.db.models import F
     from django.db.models.functions import Coalesce
 
@@ -763,7 +762,7 @@ def _paid_elsewhere(ref_type: str, ref_key: str, *, besides=None) -> bool:
 
     ids = PaymentItem.objects.filter(reference_type=ref_type, reference_key=ref_key
                                      ).values_list("payment_id", flat=True)
-    paid = Payment.objects.filter(pk__in=ids, status="succeeded").exclude(pk=besides)
+    paid = Payment.objects.filter(pk__in=ids, status="succeeded")
     return paid.filter(refunded_minor__lt=Coalesce(F("provider_amount_minor"),
                                                     F("amount_minor"))).exists()
 
@@ -787,7 +786,7 @@ def _reclaim(payment) -> None:
             except IntegrityError:
                 if _holds_claim(payment, ref_type, ref_key):
                     break
-                if _claim_holder_verdict(ref_type, ref_key, claimant=payment.pk):
+                if _claim_holder_verdict(ref_type, ref_key):
                     logger.error(
                         "billing: payment %s succeeded late; reference %s:%s is held by "
                         "another payment — left with it, a person reconciles the pair",

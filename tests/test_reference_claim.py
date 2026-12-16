@@ -350,6 +350,41 @@ def test_a_late_success_leaves_a_reference_another_payment_took(setup):
     assert (b.needs_review, b.review_reason) == (True, "repeat_reference_payment")
 
 
+def test_a_late_success_that_kept_its_claim_keeps_it_quietly(setup, caplog):
+    """An older pod ended A without releasing its claim; A's late success
+    finds its own claim and reports no conflict."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    STATE.fail_next = ["lost"]
+    with pytest.raises(payments.PaymentError):
+        _create(payer="u-1", key="k-a")
+    a = Payment.objects.get()
+    Payment.objects.filter(pk=a.pk).update(status="expired", finished_at=timezone.now())
+    assert _held_by(a)
+    [ref] = list(STATE.objects)
+    with caplog.at_level("ERROR", logger="stapel_billing.payments"):
+        _late_success(a, ref)
+    assert _held_by(a) and _claims().count() == 1
+    assert "held by another payment" not in caplog.text
+
+
+def test_the_holder_verdict_counts_a_paid_payment_that_holds_no_claim(setup):
+    """The verdict on a conflict: the holder ended, but another payment for
+    the reference is paid — the reference is paid and the stale claim stays."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    paid, _ = _create(payer="u-1", key="k-a")
+    _settle(paid, "succeeded")
+    _claims().all().delete()
+    stale = Payment.objects.create(
+        payer_id="u-9", scope_key=host.SCOPE_B, provider="fake", method="sbp", currency="RUB",
+        amount_minor=450000, idempotency_key="k-z", request_fingerprint="x", status="failed")
+    _claims().create(reference_type=host.REFERENCE_TYPE, reference_key="inv-1", payment=stale)
+    assert payments._claim_holder_verdict(host.REFERENCE_TYPE, "inv-1") == "paid"
+    assert _held_by(stale)
+    Payment.objects.filter(pk=paid.pk).update(refunded_minor=450000)
+    assert payments._claim_holder_verdict(host.REFERENCE_TYPE, "inv-1") == ""
+    assert not _claims().exists()
+
+
 def test_a_late_success_collects_a_claim_its_holder_never_released(setup):
     host.add_invoice("inv-1", scope=host.SCOPE_B)
     a, ref = _expired_with_object()
@@ -402,6 +437,8 @@ def test_an_overpaid_payment_keeps_its_reference_until_the_captured_sum_is_back(
     first.refresh_from_db()
     assert first.refunded_minor == 450000
     assert _held_by(first)
+    assert _refused(payer="u-2", key="k-b") == "paid"
+    _claims().all().delete()                                    # paid without a claim, too
     assert _refused(payer="u-2", key="k-b") == "paid"
     payments.refund_payment(first.id, idempotency_key="r-2", amount_minor=50000)
     assert not _claims().exists()
@@ -466,6 +503,53 @@ def test_the_backfill_gives_a_contested_reference_to_the_oldest_open_payment(set
     assert _held_by(older) and not _held_by(newer)
     assert str(newer.pk) in out and "contested 1" in out
     assert "contested 1" in _backfill() and _claims().count() == 1
+
+
+def test_the_backfill_survives_a_claim_taken_meanwhile(setup, monkeypatch):
+    """The backfill's INSERT meets a conflicting claim: the conflict is
+    reported and the backfill goes on with the next payment. Its INSERT
+    runs in a savepoint: without one, Postgres aborts the whole run (and
+    SQLite keeps the half-written conflict)."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    host.add_invoice("inv-2", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    later, _ = _create(payer="u-2", keys=("inv-2",), key="k-b")
+    _claims().all().delete()
+    other = Payment.objects.create(
+        payer_id="u-9", scope_key=host.SCOPE_B, provider="fake", method="sbp", currency="RUB",
+        amount_minor=450000, idempotency_key="k-z", request_fingerprint="x")
+    real = payments._insert_claim
+
+    def racing(payment, ref_type, ref_key):
+        if payment.pk == first.pk:
+            _claims().create(reference_type=ref_type, reference_key=ref_key, payment=other)
+        return real(payment, ref_type, ref_key)
+
+    Payment.objects.filter(pk=later.pk).update(created_at=timezone.now() + timedelta(seconds=1))
+    monkeypatch.setattr(payments, "_insert_claim", racing)
+    out = _backfill()
+    assert "claimed it meanwhile" in out and "claimed 1, contested 1" in out
+    assert set(_claims().values_list("reference_key", "payment_id")) == {("inv-2", later.pk)}
+
+
+def test_the_backfill_rechecks_a_payment_that_ended_meanwhile(setup, monkeypatch):
+    """The payment is read again under its row lock: one that ended after the
+    backfill listed it is not claimed."""
+    host.add_invoice("inv-1", scope=host.SCOPE_B)
+    host.add_invoice("inv-2", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", key="k-a")
+    later, _ = _create(payer="u-2", keys=("inv-2",), key="k-b")
+    Payment.objects.filter(pk=later.pk).update(created_at=timezone.now() + timedelta(seconds=1))
+    _claims().all().delete()
+    real = payments._insert_claim
+
+    def ending_the_other(payment, ref_type, ref_key):
+        Payment.objects.filter(pk=later.pk).update(status="failed")
+        return real(payment, ref_type, ref_key)
+
+    monkeypatch.setattr(payments, "_insert_claim", ending_the_other)
+    assert "claimed 1, contested 0" in _backfill()
+    assert _held_by(first) and not _held_by(later, "inv-2")
 
 
 def test_the_backfill_dry_run_writes_nothing(setup):
