@@ -37,5 +37,8 @@ class BillingConfig(AppConfig):
         from . import entitlements
         entitlements.register()
 
-        # Configuration that must fail the deploy, not the customer.
-        from . import checks  # noqa: F401
+        # Configuration that must fail the deploy, not the customer. A process
+        # started without manage.py runs no system check: E110 is logged too.
+        from . import checks
+
+        checks.log_boot_errors()

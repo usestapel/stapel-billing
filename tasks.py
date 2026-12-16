@@ -214,8 +214,9 @@ def get_billing_beat_schedule(*, reference_payments: bool | None = None) -> dict
             **get_billing_beat_schedule(reference_payments=REFERENCE_PAYMENTS),
         }
 
-    A mismatch is a boot finding: E112 (axis on, no entry) or W109 (entry,
-    axis off).
+    A mismatch is a system check finding: E112 (axis on, no entry) or W109
+    (entry, axis off), seen by ``manage.py check`` (not when a worker
+    starts).
     """
     try:
         from celery.schedules import crontab

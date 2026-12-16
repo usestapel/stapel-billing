@@ -1139,7 +1139,12 @@ Boot checks: `E110` (`MERCHANTS` / `MERCHANT_RESOLVER` / `REFERENCE_TYPES` /
 `STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"] = True`), `E111` (purchases
 without the wallet), `E112` (axis on, a beat schedule without `poll_payments`),
 `W109` (the reverse), `W110` (database: open payments or pending refunds with
-the axis off).
+the axis off). System checks run on `manage.py` commands (`check`, `migrate`
+unless `--skip-checks`, `runserver`), not when gunicorn, uvicorn or a celery
+worker starts a process: `E110` is also logged at ERROR from
+`AppConfig.ready()` (`stapel_billing.E110: …`, `checks.log_boot_errors`),
+and the process starts. Run `manage.py check --database default` in the
+deploy to see the rest.
 
 The suite and `make contract` run with every axis on
 (`_codegen_settings.FULL_SURFACE`; `conftest.py` overlays

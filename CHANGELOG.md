@@ -13,7 +13,26 @@
   `reference_payments=True` to `get_billing_beat_schedule()` when it builds
   the schedule in its settings module). A host that configures `MERCHANTS`,
   `MERCHANT_RESOLVER`, `REFERENCE_TYPES` or `REFERENCE_PROVIDERS` without it
-  fails the boot with `stapel_billing.E110`.
+  gets the system check error `stapel_billing.E110`, which fails
+  `manage.py check` and the `manage.py` commands that run checks
+  (`migrate`, `runserver`). System checks do not run when gunicorn, uvicorn
+  or a celery worker starts a process: there the same condition is one
+  ERROR log line (`stapel_billing.E110: …`) from `AppConfig.ready()`, and
+  the process starts.
+
+### Upgrade notes
+
+- Run `manage.py check --database default` in the deploy, or read the
+  ERROR log line above: a deploy that only starts gunicorn or celery sees
+  no check result.
+- A host that runs `manage.py migrate --skip-checks` does not see `E110`,
+  `E112`, `W109` or the database check `W110` from it. Run
+  `manage.py check --database default` separately.
+- A beat schedule built in the settings module with
+  `get_billing_beat_schedule()` leaves `billing-poll-payments` out: inside
+  a settings module Django is not configured yet, so the axis reads its
+  default (off) even when the same settings turn it on. Pass
+  `reference_payments=True` explicitly.
 
 ### Added — route off-switch axes
 

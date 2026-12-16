@@ -463,6 +463,41 @@ def test_e110_reads_a_flat_setting(settings):
     assert _ids(settings, {}, MERCHANTS={"*": {"provider": "mock"}}) == ["stapel_billing.E110"]
 
 
+_BOOT = """
+import json, logging, sys
+logging.basicConfig(level=logging.WARNING, stream=sys.stdout, format="%(levelname)s %(message)s")
+from django.conf import settings
+from stapel_billing._codegen_settings import settings_kwargs
+kwargs = settings_kwargs()
+kwargs["STAPEL_BILLING"] = json.loads(sys.argv[1])
+settings.configure(**kwargs)
+import django
+django.setup()
+"""
+
+
+def _boot_log(billing: dict) -> list[str]:
+    """What a process logs when it starts, without ``manage.py check``
+    (gunicorn, a celery worker): ``django.setup()`` in a clean interpreter."""
+    proc = subprocess.run(
+        [sys.executable, "-c", _BOOT, json.dumps(billing)],
+        capture_output=True, text=True, cwd=str(Path(__file__).resolve().parent.parent),
+    )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    return [line for line in proc.stdout.splitlines() if "stapel_billing.E110" in line]
+
+
+def test_e110_is_logged_when_a_process_starts():
+    """System checks do not run when gunicorn or a celery worker starts."""
+    lines = _boot_log({"MERCHANTS": {"*": {"provider": "mock", "account_id": "a"}}})
+    assert len(lines) == 1 and lines[0].startswith("ERROR ")
+    assert "STAPEL_BILLING['MERCHANTS']" in lines[0]
+    assert 'STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"] = True' in lines[0]
+    assert _boot_log({"MERCHANTS": {"*": {"provider": "mock", "account_id": "a"}},
+                      "BILLING_REFERENCE_PAYMENTS": True}) == []
+    assert _boot_log({}) == []
+
+
 def test_e111_purchases_need_the_wallet(settings):
     assert _ids(settings, {"BILLING_CREDITS": False}) == ["stapel_billing.E111"]
     assert _ids(settings, {"BILLING_CREDITS": False,

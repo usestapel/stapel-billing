@@ -6,7 +6,11 @@ paid features; a key nobody recognises in there is a typo that silently
 changes a paywall, and the honest moment to find it is deploy, not the
 first customer support ticket.
 """
+import logging
+
 from django.core import checks
+
+logger = logging.getLogger(__name__)
 
 
 @checks.register(checks.Tags.compatibility)
@@ -399,6 +403,45 @@ def _set_by_host(key: str) -> bool:
     return bool(value) and value != DEFAULTS[key]
 
 
+def reference_settings_without_axis() -> list[str]:
+    """The E110 condition: the reference-payment settings the host
+    configured while ``BILLING_REFERENCE_PAYMENTS`` is off."""
+    from .conf import reference_payments_on
+
+    if reference_payments_on():
+        return []
+    return [key for key in _REFERENCE_PAYMENT_SETTINGS if _set_by_host(key)]
+
+
+def _e110_message(configured) -> str:
+    return (", ".join(f"STAPEL_BILLING[{k!r}]" for k in configured)
+            + " configured, but STAPEL_BILLING['BILLING_REFERENCE_PAYMENTS'] "
+            "is off: the payments/... routes, the provider callbacks and the "
+            "poll are not served, so no reference payment can be taken or "
+            "finished.")
+
+
+_E110_HINT = (f"Set {_TURN_ON_REFERENCE_PAYMENTS} (off by default since 0.29.0), "
+              "or remove the settings named above.")
+
+
+def log_boot_errors() -> None:
+    """Log the E110 condition at ERROR when a process starts.
+
+    System checks run on ``manage.py`` commands (``check``, ``migrate``,
+    ``runserver``), not when gunicorn, uvicorn or a celery worker imports
+    the project, so a host that deploys without them would never see E110.
+    Called from ``AppConfig.ready()``; never raises.
+    """
+    try:
+        configured = reference_settings_without_axis()
+    except Exception:  # noqa: BLE001 — a log line must never fail the boot
+        logger.exception("stapel_billing: could not evaluate the route axes")
+        return
+    if configured:
+        logger.error("stapel_billing.E110: %s %s", _e110_message(configured), _E110_HINT)
+
+
 @checks.register(checks.Tags.compatibility)
 def check_route_axes(app_configs, **kwargs):
     """Combinations of the ``BILLING_*`` route axes that cannot work.
@@ -426,19 +469,10 @@ def check_route_axes(app_configs, **kwargs):
 
     found = []
     reference = reference_payments_on()
-    if not reference:
-        configured = [key for key in _REFERENCE_PAYMENT_SETTINGS if _set_by_host(key)]
-        if configured:
-            found.append(checks.Error(
-                ", ".join(f"STAPEL_BILLING[{k!r}]" for k in configured)
-                + " configured, but STAPEL_BILLING['BILLING_REFERENCE_PAYMENTS'] "
-                "is off: the payments/... routes, the provider callbacks and the "
-                "poll are not served, so no reference payment can be taken or "
-                "finished.",
-                hint=f"Set {_TURN_ON_REFERENCE_PAYMENTS} (off by default since "
-                     "0.29.0), or remove the settings named above.",
-                id="stapel_billing.E110",
-            ))
+    configured = reference_settings_without_axis()
+    if configured:
+        found.append(checks.Error(_e110_message(configured), hint=_E110_HINT,
+                                  id="stapel_billing.E110"))
     if axis_on("BILLING_CREDIT_PURCHASES") and not axis_on("BILLING_CREDITS"):
         found.append(checks.Error(
             "STAPEL_BILLING['BILLING_CREDIT_PURCHASES'] is on but "
