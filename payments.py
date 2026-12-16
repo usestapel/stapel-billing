@@ -1310,7 +1310,11 @@ def _submit(payment, merchant: Merchant) -> None:
     except PaymentBusy as exc:
         # The answer is not tied yet; the intent stays as it is, its lease let
         # go: the next resume or poll re-sends with the same key and the
-        # provider answers with this same object.
+        # provider answers with this same object. Journalled as an error, so
+        # that send counts as a re-submit: a rejection of it keeps the intent
+        # (resubmit_rejected) instead of failing a payment whose object exists.
+        _journal(payment.provider, payment, snapshot.provider_ref, "create", SOURCE_CREATE,
+                 None, True, "error", str(exc), snapshot.provider_status)
         _release_submit(payment, str(exc))
 
 
