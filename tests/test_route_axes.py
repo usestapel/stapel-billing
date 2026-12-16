@@ -545,7 +545,19 @@ def test_w111_refunds_an_older_release_stopped(settings, axis):
     found = check_refunds_stopped_by_an_older_release(None, databases=["default"])
     assert [(f.id, f.level) for f in found] == [("stapel_billing.W111", WARNING)]
     assert "1 pending refund(s)" in found[0].msg and "default" in found[0].msg
-    assert "close_stuck_refund" in found[0].hint
+    assert "close_stuck_refund" not in found[0].hint          # nothing to measure
+    assert "record_refund_outcome" in found[0].hint
+    assert "1 without a provider object" in found[0].hint
+    PaymentRefund.objects.filter(pk=refund.pk).update(provider_ref="re-1")
+    found = check_refunds_stopped_by_an_older_release(None, databases=["default"])
+    assert "close_stuck_refund" in found[0].hint and "record_refund_outcome" not in found[0].hint
+    assert "1 with a provider object" in found[0].hint
+    PaymentRefund.objects.create(payment=payment, amount_minor=20, idempotency_key="r-2",
+                                 last_error="poll_stopped")
+    found = check_refunds_stopped_by_an_older_release(None, databases=["default"])
+    assert "2 pending refund(s)" in found[0].msg
+    assert "close_stuck_refund" in found[0].hint and "record_refund_outcome" in found[0].hint
+    PaymentRefund.objects.filter(idempotency_key="r-2").delete()
     assert check_refunds_stopped_by_an_older_release(None, databases=None) == []
     PaymentRefund.objects.filter(pk=refund.pk).update(status="failed")
     assert check_refunds_stopped_by_an_older_release(None, databases=["default"]) == []

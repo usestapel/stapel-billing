@@ -265,3 +265,229 @@ def test_closing_a_refund_given_up_on_clears_its_payments_review(setup):
     _close_refund(refund)
     row = Payment.objects.get(pk=p.pk)
     assert (row.needs_review, row.review_reason) == (False, "")
+
+
+# ─── A refund nobody can measure: a person records its outcome ───────
+
+
+_NAMES = ("payment.refunded", "payment.refund_failed", "payment.needs_review",
+          "payment.review_cleared")
+_SEEN: list = []
+_SUBSCRIBED = False
+
+
+@pytest.fixture
+def events():
+    global _SUBSCRIBED
+    if not _SUBSCRIBED:
+        from stapel_core.comm import subscribe_action
+
+        for name in _NAMES:
+            subscribe_action(name, lambda e, n=name: _SEEN.append((n, e.payload)))
+        _SUBSCRIBED = True
+    _SEEN.clear()
+    return _SEEN
+
+
+def _facts(seen, name):
+    return [p for n, p in seen if n == name and p.get("payment_id")]
+
+
+def _paid():
+    p = _create()
+    STATE.set_status(p.provider_ref, "succeeded")
+    payments.refresh_payment(p)
+    return Payment.objects.get(pk=p.pk)
+
+
+def _rejected_resend(p, key="r-1", amount_minor=1000):
+    """The first send never answered, the re-send was rejected: no provider
+    object, billing stopped measuring it, the payment in review."""
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        payments.refund_payment(p.pk, idempotency_key=key, amount_minor=amount_minor)
+    refund = PaymentRefund.objects.get(payment_id=p.pk, idempotency_key=key)
+    STATE.fail_next = ["reject"]
+    assert payments.refresh_refund(refund) == payments.REVIEW_RESUBMIT_REJECTED
+    refund.refresh_from_db()
+    assert (refund.status, refund.provider_ref) == ("pending", "")
+    assert refund.poll_gave_up_at is not None
+    return refund
+
+
+def _record(refund, **kw):
+    return payments.record_refund_outcome(refund, actor=kw.pop("actor", "ops@desk"),
+                                          note=kw.pop("note", "not in the provider's list"),
+                                          outcome=kw.pop("outcome", "failed"), **kw)
+
+
+def _not_recorded(refund, why, **kw):
+    with pytest.raises(payments.RefundNotClosable) as exc:
+        _record(refund, **kw)
+    assert exc.value.reason == why
+    return exc.value
+
+
+def test_a_rejected_resend_without_a_provider_object_has_no_close_path(setup):
+    p = _paid()
+    refund = _rejected_resend(p)
+    _refund_refused(refund, "no_provider_object")
+    with pytest.raises(payments.PaymentError) as exc:            # the amount is held
+        payments.refund_payment(p.pk, idempotency_key="r-2", amount_minor=p.amount_minor)
+    assert exc.value.data["refundable_minor"] == p.amount_minor - 1000
+
+
+def test_a_refund_recorded_failed_frees_its_amount_with_who_and_why(setup, events):
+    p = _paid()
+    refund = _rejected_resend(p)
+    assert Payment.objects.get(pk=p.pk).review_reason == "resubmit_rejected"
+    asked = len(STATE.calls)
+    row = _record(refund, outcome="failed")
+    assert len(STATE.calls) == asked                              # nobody asked
+    assert row.status == "failed" and row.pk == refund.pk
+    recorded = PaymentStatusChange.objects.get(payment_id=p.pk,
+                                               reason=payments.REFUND_OPERATOR_RECORDED)
+    assert (recorded.actor, recorded.note, recorded.source, recorded.provider_status) == (
+        "ops@desk", "not in the provider's list", payments.SOURCE_OPERATOR, "failed")
+    assert (recorded.from_status, recorded.to_status, recorded.applied) == (
+        "succeeded", "succeeded", False)
+    failed = _facts(events, "payment.refund_failed")
+    assert [(f["refund_id"], f["refund_amount_minor"], f["refund_reason"]) for f in failed] == [
+        (str(refund.pk), 1000, "operator_recorded")]
+    assert not _facts(events, "payment.refunded")
+    payment = Payment.objects.get(pk=p.pk)
+    assert (payment.needs_review, payment.review_reason, payment.refunded_minor) == (
+        False, "", 0)
+    cleared = _facts(events, "payment.review_cleared")
+    assert [(f["cleared_reason"], f["cleared_by"], f["actor"], f["note"]) for f in cleared] == [
+        ("resubmit_rejected", "operator", "ops@desk", "not in the provider's list")]
+    again = payments.refund_payment(p.pk, idempotency_key="r-2")  # the amount is free
+    assert again.status == "succeeded" and again.amount_minor == p.amount_minor
+
+
+def test_a_refund_recorded_paid_out_counts_as_refunded(setup, events):
+    p = _paid()
+    refund = _rejected_resend(p)
+    row = _record(refund, outcome="succeeded", note="paid out on the 3rd")
+    assert row.status == "succeeded"
+    payment = Payment.objects.get(pk=p.pk)
+    assert (payment.refunded_minor, payment.needs_review) == (1000, False)
+    refunded = _facts(events, "payment.refunded")
+    assert [(f["refund_id"], f["refund_amount_minor"], f["refunded_minor"])
+            for f in refunded] == [(str(refund.pk), 1000, 1000)]
+    assert not _facts(events, "payment.refund_failed")
+    recorded = PaymentStatusChange.objects.get(payment_id=p.pk,
+                                               reason=payments.REFUND_OPERATOR_RECORDED)
+    assert (recorded.provider_status, recorded.note) == ("succeeded", "paid out on the 3rd")
+    with pytest.raises(payments.PaymentError) as exc:              # the amount stays taken
+        payments.refund_payment(p.pk, idempotency_key="r-2", amount_minor=p.amount_minor)
+    assert exc.value.data["refundable_minor"] == p.amount_minor - 1000
+
+
+def test_another_paid_out_amount_is_recorded_and_flagged(setup, events):
+    p = _paid()
+    refund = _rejected_resend(p)
+    _record(refund, outcome="succeeded", amount_minor=900)
+    payment = Payment.objects.get(pk=p.pk)
+    assert (payment.refunded_minor, payment.needs_review, payment.review_reason) == (
+        900, True, "refund_amount_mismatch")
+    assert [f["refund_amount_minor"] for f in _facts(events, "payment.refunded")] == [900]
+
+
+def test_a_full_refund_recorded_paid_out_releases_the_reference(setup):
+    p = _paid()
+    refund = _rejected_resend(p, amount_minor=p.amount_minor)
+    _record(refund, outcome="succeeded")
+    second, _ = payments.create_payment(
+        payer_id="u-2", items=[{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-1"}],
+        method="sbp", idempotency_key="k-2")
+    assert second.pk != p.pk
+
+
+def test_a_refund_with_a_provider_object_is_measured_not_recorded(setup):
+    _, refund = _pending_refund()
+    PaymentRefund.objects.filter(pk=refund.pk).update(poll_gave_up_at=refund.created_at)
+    exc = _not_recorded(refund, "has_provider_object")
+    assert "close_stuck_refund" in str(exc)
+    assert PaymentRefund.objects.get().status == "pending"
+    assert not PaymentStatusChange.objects.filter(
+        reason=payments.REFUND_OPERATOR_RECORDED).exists()
+
+
+def test_a_refund_billing_still_measures_is_not_recorded(setup):
+    p = _paid()
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        payments.refund_payment(p.pk, idempotency_key="r-1", amount_minor=1000)
+    refund = PaymentRefund.objects.get()
+    assert refund.poll_gave_up_at is None
+    _not_recorded(refund, "not_stopped")
+    assert PaymentRefund.objects.get().status == "pending"
+
+
+def test_a_final_refund_is_not_recorded_again(setup):
+    p = _paid()
+    refund = _rejected_resend(p)
+    _record(refund)
+    _not_recorded(refund, "not_open", outcome="succeeded")
+    assert PaymentRefund.objects.get().status == "failed"
+    assert Payment.objects.get(pk=p.pk).refunded_minor == 0
+    assert PaymentStatusChange.objects.filter(
+        reason=payments.REFUND_OPERATOR_RECORDED).count() == 1
+
+
+def test_a_refund_an_older_release_stopped_is_recorded(setup):
+    p = _paid()
+    STATE.fail_next = ["transport"]
+    with pytest.raises(payments.PaymentError):
+        payments.refund_payment(p.pk, idempotency_key="r-1", amount_minor=1000)
+    PaymentRefund.objects.update(last_error=payments.REFUND_POLL_STOPPED)
+    assert _record(PaymentRefund.objects.get()).status == "failed"
+
+
+def test_a_recorded_refund_owes_its_desk_review_no_more(setup, events):
+    p = _paid()
+    refund = _rejected_resend(p)
+    PaymentRefund.objects.filter(pk=refund.pk).update(desk_changed_at=refund.created_at)
+    Payment.objects.filter(pk=p.pk).update(review_reason="desk_unreachable")
+    _record(refund, actor="ops@desk", note="checked")
+    payment = Payment.objects.get(pk=p.pk)
+    assert (payment.needs_review, payment.review_reason) == (False, "")
+    assert PaymentRefund.objects.get().desk_changed_at is None
+    cleared = _facts(events, "payment.review_cleared")
+    assert [(f["cleared_reason"], f["cleared_by"], f["actor"]) for f in cleared] == [
+        ("desk_unreachable", "operator", "ops@desk"),
+        ("resubmit_rejected", "operator", "ops@desk")]
+
+
+def test_another_stopped_refund_keeps_the_review(setup, events):
+    p = _paid()
+    first = _rejected_resend(p, key="r-1")
+    _rejected_resend(p, key="r-2")
+    _record(first)
+    payment = Payment.objects.get(pk=p.pk)
+    assert (payment.needs_review, payment.review_reason) == (True, "resubmit_rejected")
+    assert not _facts(events, "payment.review_cleared")
+
+
+@pytest.mark.parametrize("kw", [
+    {"actor": " "},
+    {"outcome": "refunded"},
+    {"outcome": ""},
+    {"outcome": "failed", "amount_minor": 1000},
+    {"outcome": "succeeded", "amount_minor": 0},
+    {"outcome": "succeeded", "amount_minor": -5},
+])
+def test_a_record_needs_an_actor_and_a_known_outcome(setup, kw):
+    p = _paid()
+    refund = _rejected_resend(p)
+    with pytest.raises(ValueError):
+        _record(refund, **kw)
+    row = PaymentRefund.objects.get()
+    assert row.status == "pending"
+    assert Payment.objects.get(pk=p.pk).review_reason == "resubmit_rejected"
+
+
+def test_the_record_names_are_exported():
+    for name in ("record_refund_outcome", "REFUND_OPERATOR_RECORDED"):
+        assert name in payments.__all__
