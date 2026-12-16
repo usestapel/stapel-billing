@@ -458,9 +458,10 @@ def check_route_axes(app_configs, **kwargs):
     W109  the beat schedule polls payments while BILLING_REFERENCE_PAYMENTS
           is off.
 
-    E112 and W109 look only at hosts that drive a ``CELERY_BEAT_SCHEDULE``;
-    a host without one runs the plain callables from its own scheduler, which
-    nothing here can see.
+    E112 and W109 look only at hosts that drive a ``CELERY_BEAT_SCHEDULE``
+    setting; a host without one runs the plain callables from its own
+    scheduler, or keeps its schedule in the database (django-celery-beat's
+    ``DatabaseScheduler``), which nothing here can see.
     """
     from django.conf import settings
 

@@ -806,8 +806,11 @@ Known limits: during a rolling deploy a 0.28.0 worker stops a row at its
 horizon, also one already in the tail (an open one is taken back into the
 tail by the next 0.29 run, or given up there when its tail has ended; a
 late row or re-measurement it stopped stays stopped), stops a pending
-refund as `poll_stopped` (the next 0.29 run flags its payment), and expires
-an intent whose re-submit was rejected. A payment
+refund as `poll_stopped` (the next 0.29 run flags its payment), does not
+record a refund's first send, and expires an intent whose re-submit was
+rejected (`resubmit_rejected`) at its bound although its provider object
+may exist — such a payment ends `expired` (`provider_unconfirmed`), and an
+object that turns up later raises `late_submit` / `late_success`. A payment
 intent with no provider answer still ends by expiry at its bound
 (`provider_unconfirmed`): it has no provider object to measure.
 
@@ -1156,6 +1159,10 @@ the prototype posture stage (the mock routes answer there only).
 `BILLING_REFERENCE_PAYMENTS` also decides the `billing-poll-payments` entry of
 `get_billing_beat_schedule()`. In a settings module pass the same value:
 `get_billing_beat_schedule(reference_payments=REFERENCE_PAYMENTS)`.
+`E112` / `W109` read `settings.CELERY_BEAT_SCHEDULE` only: a schedule kept
+in the database (django-celery-beat's `DatabaseScheduler`) or in the host's
+own cron is invisible to them, so such a host checks there that
+`stapel_billing.tasks.poll_payments` runs every minute.
 
 Boot checks: `E110` (`MERCHANTS` / `MERCHANT_RESOLVER` / `REFERENCE_TYPES` /
 `REFERENCE_PROVIDERS` configured, axis off — the fix is

@@ -33,6 +33,20 @@
   a settings module Django is not configured yet, so the axis reads its
   default (off) even when the same settings turn it on. Pass
   `reference_payments=True` explicitly.
+- `E112` and `W109` read `settings.CELERY_BEAT_SCHEDULE` only. A host whose
+  schedule lives in the database (django-celery-beat's
+  `DatabaseScheduler`, periodic tasks edited in the admin) or in its own
+  cron gets neither: check there that `stapel_billing.tasks.poll_payments`
+  runs every minute while reference payments are on.
+- While 0.28.0 workers still run (a rolling deploy, or a rollback after
+  `0014` was applied) they do not know `poll_gave_up_at`: a 0.28.0 poll
+  expires an intent flagged `resubmit_rejected` at its bound
+  (`provider_unconfirmed`, `payment.failed`) although its provider object
+  may exist, stops tail rows and refunds (the next 0.29 run picks them up,
+  see "Polling never stops silently"), and does not record a refund's first
+  send. Keep the window short, and look at payments flagged
+  `resubmit_rejected` that ended `expired` in it: a provider object that
+  turns up later still raises `late_submit` / `late_success`.
 
 ### Added — route off-switch axes
 
