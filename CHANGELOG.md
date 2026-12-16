@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+No migration, no consumer edit.
+
+### Fixed — lock order of the credit and plan lane
+
+- The lane follows a set of forbidden edges (`MODULE.md`, "Lock order"):
+  after a wallet, never a subscription; after a lot or debt, never a
+  wallet; after an `invoice`, `checkout_session` or `plan_checkout` claim,
+  never a subscription; the webhook event row first.
+- `merge_wallets` locks the subscription rows of both users and moves the
+  subscription before it locks the wallets. The replay check stays first;
+  what a merge moves and returns is unchanged.
+- `handle_checkout_completed` creates (when missing) and locks the buyer's
+  subscription row before it claims a plan session. A row created there is
+  removed when the claim is lost, so no session leaves a row that 0.29.0
+  would not have written.
+- `_stamp_subscription_period` locks the user's existing wallet before it
+  dates lots, and still creates no wallet.
+- Explicit subscription locks are `select_for_update(no_key=True)`.
+
+### Tests
+
+- `tests/lock_order.py`: a runtime recorder on PostgreSQL that fails any
+  test whose transaction takes a forbidden edge and prints
+  `checked N transactions`. `tests/test_user_merged.py`,
+  `tests/test_plan_bundles.py` and `tests/test_lock_order.py` join the
+  PostgreSQL CI job.
+
 ## [0.29.0] — 2026-12-17
 
 ### Breaking — reference payments are off by default
