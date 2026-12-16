@@ -318,6 +318,28 @@ def get_reference_provider(name: str) -> PaymentProvider:
     return provider
 
 
+#: ``payments/options`` ``reason`` while the merchant resolver raises.
+RESOLVER_UNAVAILABLE = "resolver_unavailable"
+
+
+class MerchantResolverFailed(ProviderUnavailable):
+    """``MERCHANT_RESOLVER`` raised on a caller's path: nothing can be asked
+    now. A transient condition, answered as "unavailable"."""
+
+
+def _caller_merchant(scope_key: str) -> Optional[Merchant]:
+    """:func:`resolve_merchant` for a caller's path: a resolver that raises
+    is logged once with the scope and becomes
+    :class:`MerchantResolverFailed`. The poll and the callbacks call the
+    resolver directly and keep their own handling."""
+    try:
+        return resolve_merchant(scope_key)
+    except Exception as exc:  # noqa: BLE001 — a failed lookup is transient
+        logger.error("billing: merchant resolver failed for scope %s: %s", scope_key,
+                     type(exc).__name__, exc_info=True)
+        raise MerchantResolverFailed(f"merchant resolver failed: {type(exc).__name__}") from exc
+
+
 def merchant_unavailable_reason(merchant: Optional[Merchant]) -> str:
     """Why *merchant* cannot take a payment now, or ``""`` when it can."""
     if merchant is None:
@@ -450,7 +472,10 @@ def quote_items(items: Iterable[Mapping], *, payer_id: str) -> QuoteSet:
         raise PaymentError(400, "error.400.payment_items_mixed")
     scope_key = scopes.pop()
     currency = currencies.pop()
-    merchant = resolve_merchant(scope_key)
+    try:
+        merchant = _caller_merchant(scope_key)
+    except MerchantResolverFailed as exc:
+        raise PaymentError(503, "error.503.quote_unavailable") from exc
     reason = merchant_unavailable_reason(merchant)
     if not reason and merchant is not None and merchant.currency != currency:
         reason = "currency_not_supported"
@@ -631,7 +656,10 @@ def _resume(payment, fingerprint: str):
             _expire_unconfirmed(payment.id, SOURCE_CREATE)
             payment.refresh_from_db()
             return payment
-        merchant = resolve_merchant(payment.scope_key)
+        try:
+            merchant = _caller_merchant(payment.scope_key)
+        except MerchantResolverFailed as exc:
+            raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
         if _desk_changed(payment, merchant):
             _desk_mismatch(payment.id, SOURCE_CREATE)
         elif merchant is None:
@@ -1717,7 +1745,8 @@ def refresh_payment(payment, *, source: str = SOURCE_REFRESH) -> str:
         if timezone.now() - payment.created_at > _intent_bound():
             # A re-submit now could open a second provider payment.
             return _expire_unconfirmed(payment.id, SOURCE_POLL)
-    merchant = resolve_merchant(payment.scope_key)
+    merchant = (resolve_merchant(payment.scope_key) if source == SOURCE_POLL
+                else _caller_merchant(payment.scope_key))
     if _desk_changed(payment, merchant):
         return _desk_mismatch(payment.id, source)
     if merchant is None:
@@ -2076,7 +2105,10 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
                                    data={"refundable_minor": max(remaining, 0)})
             # No row without a merchant: a pending row is what the polling
             # job re-sends, and this caller is told nothing was refunded.
-            merchant = resolve_merchant(payment.scope_key)
+            try:
+                merchant = _caller_merchant(payment.scope_key)
+            except MerchantResolverFailed as exc:
+                raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
             if _desk_changed(payment, merchant):
                 blocked_by = True
             elif merchant is None:
@@ -2091,7 +2123,10 @@ def refund_payment(payment_id, *, idempotency_key: str, amount_minor: Optional[i
         _refuse_refund_for_desk()
     if refund.status != RefundStatus.PENDING:
         return refund
-    merchant = resolve_merchant(payment.scope_key)
+    try:
+        merchant = _caller_merchant(payment.scope_key)
+    except MerchantResolverFailed as exc:
+        raise PaymentError(502, "error.502.payment_provider_unavailable") from exc
     if _desk_changed(payment, merchant):
         if existing is not None:
             _refund_desk_mismatch(refund)        # a replay met the mismatch
@@ -2233,15 +2268,23 @@ def refresh_refund(refund, *, source: str = SOURCE_POLL) -> str:
     ``ProviderUnavailable`` when the provider cannot be asked, and
     :class:`ProviderCallInTransaction` inside a caller's transaction. While
     the desk differs (as in ``refund_payment``) nothing is asked and the
-    refund is measured again later (``desk_changed``).
+    refund is measured again later (``desk_changed``). A merchant resolver
+    that raises is ``ProviderUnavailable`` too (logged with the scope).
     """
+    return _refresh_refund(refund, source=source, polled=False)
+
+
+def _refresh_refund(refund, *, source: str, polled: bool) -> str:
+    """:func:`refresh_refund`; the poll (*polled*) meets a raising resolver
+    as a plain error of that row, like every other error of the sweep."""
     from .models import PaymentRefund, RefundStatus
 
     _refuse_inside_transaction("refresh_refund")
     if refund.status != RefundStatus.PENDING:
         return "duplicate"
     payment = refund.payment
-    merchant = resolve_merchant(payment.scope_key)
+    merchant = (resolve_merchant(payment.scope_key) if polled
+                else _caller_merchant(payment.scope_key))
     if _desk_changed(payment, merchant):
         _refund_desk_mismatch(refund)
         return REVIEW_DESK_CHANGED
@@ -2439,7 +2482,7 @@ def _ask_refunds(rows, report: dict, over_budget, *, tail: bool = False) -> None
             report["truncated"] = True
             break
         try:
-            outcome = refresh_refund(refund, source=SOURCE_POLL)
+            outcome = _refresh_refund(refund, source=SOURCE_POLL, polled=True)
             report["refunds_checked"] += 1
             if outcome == "applied":
                 report["refunds_changed"] += 1
@@ -2732,6 +2775,7 @@ __all__ = [
     "EVENT_REVIEW_CLEARED",
     "MOCK_OUTCOMES",
     "MOCK_REFUND_OUTCOMES",
+    "MerchantResolverFailed",
     "PaymentError",
     "PaymentScopeProvider",
     "ProviderCallInTransaction",

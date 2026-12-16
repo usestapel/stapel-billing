@@ -34,7 +34,6 @@ from .errors import (
     ERR_403_PAYMENTS_FORBIDDEN,
     ERR_404_PAYMENT_NOT_FOUND,
 )
-from .merchants import resolve_merchant
 from .payment_dto import (
     PaymentCallbackResponse,
     PaymentConfirmationResponse,
@@ -317,8 +316,11 @@ class PaymentOptionsView(SerializerSeamMixin, GuestDeniedMixin, APIView):
     )
     def get(self, request):  # noqa: R007
         scope_key = request.query_params.get("scope_key") or ""
-        merchant = resolve_merchant(scope_key) if scope_key else None
-        reason = payments.merchant_unavailable_reason(merchant)
+        try:
+            merchant = payments._caller_merchant(scope_key) if scope_key else None
+            reason = payments.merchant_unavailable_reason(merchant)
+        except payments.MerchantResolverFailed:
+            merchant, reason = None, payments.RESOLVER_UNAVAILABLE
         response_cls = self.get_response_serializer_class()
         return StapelResponse(response_cls(PaymentOptionsResponse(
             scope_key=scope_key,

@@ -119,6 +119,21 @@ paid"; without one it keeps its state and goes to review.
   re-submit was rejected.
 - The poll report gains `tail_due` and `tail_checked`.
 
+### Fixed — a raising merchant resolver answers "unavailable" to callers
+
+- `MERCHANT_RESOLVER` raising on a caller's path no longer escapes as an
+  unhandled error (HTTP 500): `quote_items` / `create_payment` (and
+  `POST payments/quote`, `POST payments`) answer 503 `quote_unavailable`;
+  a payer's replay of an unanswered payment and `refund_payment` (both of
+  its desk checks; `POST payments/{id}/refund`) answer 502
+  `payment_provider_unavailable`; `refresh_payment` / `refresh_refund`
+  raise `payments.MerchantResolverFailed`, a `ProviderUnavailable`
+  (`GET payments/{id}?refresh=true` returns the stored answer);
+  `GET payments/options` answers `available: false`,
+  `reason: "resolver_unavailable"`. Nothing is written; one ERROR log line
+  names the scope. The poll and the provider callbacks keep treating a
+  raise as a transient error of that row (unchanged).
+
 ### Changed
 
 - `W108` (reference types without a scheduled poll) is retired: `E110` and

@@ -679,12 +679,19 @@ breaks a rule) is the same condition as another desk for a payment that
 recorded its `desk_ref`: evidence, marker, grace flag, horizons,
 `desk_unreachable`, the grace flag clearing when a usable merchant for the
 desk returns. A resolver that raises is a transient error in the poll and
-in callbacks: a poll run logs it, reschedules the row (a refund at its
-give-up is stopped without a stamp) and goes on with the rest of the
+in callbacks: a poll run logs it, reschedules the row (no stamp) and goes
+on with the rest of the
 batch; a callback is answered 503. Nothing is stamped from a raise. On a
-caller's path (`create_payment`, a payer's replay, `refresh_payment`,
-`refund_payment`, `refresh_refund`) the exception propagates to the
-caller and nothing changes. A resolver that raises at every poll through
+caller's path it is the documented "unavailable", never an unhandled
+error, nothing changes and one ERROR line names the scope:
+`quote_items` / `create_payment` answer 503 `quote_unavailable` (nothing
+written), a payer's replay of an intent and `refund_payment` (either
+check; no refund row is written by the first) answer 502
+`payment_provider_unavailable` (retry with the same key),
+`refresh_payment` / `refresh_refund` raise
+`payments.MerchantResolverFailed` (a `ProviderUnavailable`; the detail
+view's `?refresh=true` returns the stored answer), and `payments/options`
+answers `available: false`, `reason: "resolver_unavailable"`. A resolver that raises at every poll through
 a row's horizon moves it into the tail, and through the tail's end into
 `poll_gave_up` (no desk flag: nothing was stamped).
 
