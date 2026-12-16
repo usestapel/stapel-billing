@@ -175,6 +175,10 @@
       "type": "string",
       "maxLength": 64,
       "description": "Reference payment: the host's opaque id of the cash desk the payment was created through, frozen at creation. Empty = not recorded."
+    },
+    "funds_captured": {
+      "type": "boolean",
+      "description": "Reference payment: the provider was measured taking the money (status succeeded, set only from a fetched provider success). Always true on this fact."
     }
   },
   "additionalProperties": true

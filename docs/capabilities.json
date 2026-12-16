@@ -16,6 +16,97 @@
         "summary": "Which payment backend handles checkout, subscriptions and webhooks. Stripe out of the box; any other processor plugs in as a host-project provider class.",
         "business_label": "Payment processor"
       }
+    },
+    {
+      "key": "BILLING_CREDITS",
+      "kind": "bool",
+      "default": true,
+      "group": "billing.credits",
+      "gates": {
+        "operations": [
+          "billing_api_v1_wallet_partial_update",
+          "billing_api_v1_wallet_retrieve",
+          "billing_api_v1_wallet_transactions_retrieve"
+        ],
+        "co_gates": []
+      },
+      "curated": {
+        "summary": "Balance and history. On by default.",
+        "business_label": "Credit wallet"
+      }
+    },
+    {
+      "key": "BILLING_CREDIT_PURCHASES",
+      "kind": "bool",
+      "default": true,
+      "group": "billing.credits",
+      "gates": {
+        "operations": [
+          "billing_api_v1_checkout_create",
+          "billing_api_v1_checkout_simulate_create"
+        ],
+        "co_gates": []
+      },
+      "curated": {
+        "summary": "Checkout and the staff simulated purchase. On by default; needs the wallet.",
+        "business_label": "Buy credits and plans"
+      }
+    },
+    {
+      "key": "BILLING_STRIPE_WEBHOOK",
+      "kind": "bool",
+      "default": true,
+      "group": "billing.webhooks",
+      "gates": {
+        "operations": [
+          "billing_api_v1_webhooks_stripe_create"
+        ],
+        "co_gates": []
+      },
+      "curated": {
+        "summary": "The Stripe webhook. On by default.",
+        "business_label": "Stripe notifications"
+      }
+    },
+    {
+      "key": "BILLING_INTERNAL_API",
+      "kind": "bool",
+      "default": true,
+      "group": "billing.internal",
+      "gates": {
+        "operations": [
+          "billing_api_v1_internal_debit_create"
+        ],
+        "co_gates": []
+      },
+      "curated": {
+        "summary": "Service-to-service debit. On by default.",
+        "business_label": "Charging from other services"
+      }
+    },
+    {
+      "key": "BILLING_REFERENCE_PAYMENTS",
+      "kind": "bool",
+      "default": false,
+      "group": "billing.reference_payments",
+      "gates": {
+        "operations": [
+          "billing_api_v1_payments_callbacks_create",
+          "billing_api_v1_payments_create",
+          "billing_api_v1_payments_list",
+          "billing_api_v1_payments_mock_create",
+          "billing_api_v1_payments_options_retrieve",
+          "billing_api_v1_payments_quote_create",
+          "billing_api_v1_payments_refund_create",
+          "billing_api_v1_payments_retrieve",
+          "billing_api_v1_payments_scope_retrieve"
+        ],
+        "co_gates": []
+      },
+      "curated": {
+        "summary": "Reference payments, refunds, callbacks, the mock driver and the poll's beat entry. Off by default; merchants or reference types configured while off fail the boot (E110).",
+        "business_label": "Pay the host's own invoices"
+      }
     }
   ],
   "extension_points": [
@@ -607,7 +698,7 @@
       "intent": "Daily task over reconcile_wallet_balances: logs at ERROR every wallet whose balance cache no longer matches its lots — how a deployment learns something wrote Wallet.balance directly."
     }
   ],
-  "operations_total": 20,
+  "operations_total": 21,
   "requires": [
     {
       "module": "stapel-core",

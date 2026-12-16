@@ -557,7 +557,7 @@ class TestRefundsAndSettlement:
             "items", "method", "payment_id", "provider", "provider_ref",
             "reference_key", "reference_type", "refund_amount_minor", "simulated",
             "refund_id", "refunded_minor", "scope_key", "status", "test", "user_id",
-            "recipient_name", "desk_ref",
+            "recipient_name", "desk_ref", "funds_captured",
         ])
         assert payload["amount_cents"] == payload["amount_minor"] == p.amount_minor
         assert payload["refund_amount_minor"] == 100000
@@ -653,7 +653,7 @@ def test_erasure_pseudonymises_the_payer_and_keeps_the_payment(setup, user):
 
 
 def test_system_checks(setup, settings):
-    from stapel_billing.checks import check_reference_payments
+    from stapel_billing.checks import check_reference_payments, check_route_axes
 
     ids = {f.id for f in check_reference_payments(None)}
     assert "stapel_billing.W107" in ids and "stapel_billing.E107" not in ids
@@ -661,8 +661,8 @@ def test_system_checks(setup, settings):
     ids = {f.id for f in check_reference_payments(None)}
     assert "stapel_billing.E107" in ids
     settings.CELERY_BEAT_SCHEDULE = {"x": {"task": "other"}}
-    ids = {f.id for f in check_reference_payments(None)}
-    assert "stapel_billing.W108" in ids
+    ids = {f.id for f in check_route_axes(None)}
+    assert "stapel_billing.E112" in ids
     settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "REFERENCE_TYPES": {"t": {}}}
     assert "stapel_billing.E109" in {f.id for f in check_reference_payments(None)}
 

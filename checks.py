@@ -6,7 +6,11 @@ paid features; a key nobody recognises in there is a typo that silently
 changes a paywall, and the honest moment to find it is deploy, not the
 first customer support ticket.
 """
+import logging
+
 from django.core import checks
+
+logger = logging.getLogger(__name__)
 
 
 @checks.register(checks.Tags.compatibility)
@@ -304,28 +308,25 @@ def check_stripe_webhook_handlers(app_configs, **kwargs):
 
 @checks.register(checks.Tags.compatibility)
 def check_reference_payments(app_configs, **kwargs):
-    """E107/W107, W108, E109 — reference payments are configured coherently.
+    """E107/W107, E109 — reference payments are configured coherently.
 
     * E107 (W107 in the prototype posture stage): a merchant in ``MERCHANTS``
       uses the mock provider — every payment for that scope is fake money.
       Outside the prototype stage the mock refuses at runtime too; this
       says so at deploy. A custom ``MERCHANT_RESOLVER`` cannot be
       introspected: the runtime refusal is the only guard there.
-    * W108: reference types are declared and a beat-driven host has no
-      entry for ``poll_payments`` — a lost callback is then never found.
     * E109: a reference type with no quote, or a merchant naming a provider
       nobody registered or one that takes no reference payments, or one whose
       ``desk_ref`` is not a string of at most 64 characters.
-    """
-    from django.conf import settings
 
+    The poll's schedule is checked with the route axis (E112/W109).
+    """
     from collections.abc import Mapping
 
     from .conf import billing_settings
     from .merchants import merchant_from_mapping
     from .payments import provider_names
     from .providers.registry import supports_reference_payments
-    from .tasks import POLL_PAYMENTS_TASK_NAME
 
     findings = []
     known = set(provider_names())
@@ -374,15 +375,234 @@ def check_reference_payments(app_configs, **kwargs):
                 "quote_function / quote_callable: nothing can price it.",
                 id="stapel_billing.E109",
             ))
+    return findings
+
+
+#: Settings that only ever act behind the reference-payment surface.
+_REFERENCE_PAYMENT_SETTINGS = (
+    "MERCHANTS", "MERCHANT_RESOLVER", "REFERENCE_TYPES", "REFERENCE_PROVIDERS",
+)
+
+_TURN_ON_REFERENCE_PAYMENTS = 'STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"] = True'
+
+
+def _set_by_host(key: str) -> bool:
+    """*key* comes from the host (the namespace dict or a flat setting) with a
+    value that configures something. All four keys are ``no_env``."""
+    from django.conf import settings
+
+    from .conf import DEFAULTS
+
+    namespace = getattr(settings, "STAPEL_BILLING", None) or {}
+    if key in namespace:
+        value = namespace[key]
+    elif hasattr(settings, key):
+        value = getattr(settings, key)
+    else:
+        return False
+    return bool(value) and value != DEFAULTS[key]
+
+
+def reference_settings_without_axis() -> list[str]:
+    """The E110 condition: the reference-payment settings the host
+    configured while ``BILLING_REFERENCE_PAYMENTS`` is off."""
+    from .conf import reference_payments_on
+
+    if reference_payments_on():
+        return []
+    return [key for key in _REFERENCE_PAYMENT_SETTINGS if _set_by_host(key)]
+
+
+def _e110_message(configured) -> str:
+    return (", ".join(f"STAPEL_BILLING[{k!r}]" for k in configured)
+            + " configured, but STAPEL_BILLING['BILLING_REFERENCE_PAYMENTS'] "
+            "is off: the payments/... routes, the provider callbacks and the "
+            "poll are not served, so no reference payment can be taken or "
+            "finished.")
+
+
+_E110_HINT = (f"Set {_TURN_ON_REFERENCE_PAYMENTS} (off by default since 0.29.0), "
+              "or remove the settings named above.")
+
+
+def log_boot_errors() -> None:
+    """Log the E110 condition at ERROR when a process starts.
+
+    System checks run on ``manage.py`` commands (``check``, ``migrate``,
+    ``runserver``), not when gunicorn, uvicorn or a celery worker imports
+    the project, so a host that deploys without them would never see E110.
+    Called from ``AppConfig.ready()``; never raises.
+    """
+    try:
+        configured = reference_settings_without_axis()
+    except Exception:  # noqa: BLE001 — a log line must never fail the boot
+        logger.exception("stapel_billing: could not evaluate the route axes")
+        return
+    if configured:
+        logger.error("stapel_billing.E110: %s %s", _e110_message(configured), _E110_HINT)
+
+
+@checks.register(checks.Tags.compatibility)
+def check_route_axes(app_configs, **kwargs):
+    """Combinations of the ``BILLING_*`` route axes that cannot work.
+
+    E110  MERCHANTS, MERCHANT_RESOLVER, REFERENCE_TYPES or REFERENCE_PROVIDERS
+          is configured while BILLING_REFERENCE_PAYMENTS is off: the host
+          means to take reference payments, and nothing serves them (no
+          route, no callback, no poll).
+    E111  BILLING_CREDIT_PURCHASES on, BILLING_CREDITS off: a purchase would
+          credit a wallet nobody can see.
+    E112  BILLING_REFERENCE_PAYMENTS on and a beat-driven host has no entry
+          for poll_payments: a payment whose callback is lost is never
+          measured again.
+    W109  the beat schedule polls payments while BILLING_REFERENCE_PAYMENTS
+          is off.
+
+    E112 and W109 look only at hosts that drive a ``CELERY_BEAT_SCHEDULE``
+    setting; a host without one runs the plain callables from its own
+    scheduler, or keeps its schedule in the database (django-celery-beat's
+    ``DatabaseScheduler``), which nothing here can see.
+    """
+    from django.conf import settings
+
+    from .conf import axis_on, reference_payments_on
+    from .tasks import POLL_PAYMENTS_TASK_NAME
+
+    found = []
+    reference = reference_payments_on()
+    configured = reference_settings_without_axis()
+    if configured:
+        found.append(checks.Error(_e110_message(configured), hint=_E110_HINT,
+                                  id="stapel_billing.E110"))
+    if axis_on("BILLING_CREDIT_PURCHASES") and not axis_on("BILLING_CREDITS"):
+        found.append(checks.Error(
+            "STAPEL_BILLING['BILLING_CREDIT_PURCHASES'] is on but "
+            "STAPEL_BILLING['BILLING_CREDITS'] is off: a purchase would credit "
+            "a wallet this deployment does not serve.",
+            hint="Turn BILLING_CREDITS on, or turn BILLING_CREDIT_PURCHASES off.",
+            id="stapel_billing.E111",
+        ))
     schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None)
-    if types and schedule:
-        scheduled = {(entry or {}).get("task") for entry in schedule.values()}
-        if POLL_PAYMENTS_TASK_NAME not in scheduled:
-            findings.append(checks.Warning(
+    if schedule:
+        scheduled = POLL_PAYMENTS_TASK_NAME in {
+            (entry or {}).get("task") for entry in schedule.values()
+        }
+        if reference and not scheduled:
+            found.append(checks.Error(
+                f"STAPEL_BILLING['BILLING_REFERENCE_PAYMENTS'] is on but "
                 f"CELERY_BEAT_SCHEDULE has no entry for {POLL_PAYMENTS_TASK_NAME}: "
                 "a payment whose provider callback is lost stays pending forever.",
-                hint="CELERY_BEAT_SCHEDULE = {**get_billing_beat_schedule(), ...}, "
-                     "or run stapel_billing.tasks.poll_payments every minute from cron.",
-                id="stapel_billing.W108",
+                hint="CELERY_BEAT_SCHEDULE = {**get_billing_beat_schedule("
+                     "reference_payments=True), ...}, or run "
+                     "stapel_billing.tasks.poll_payments every minute from cron "
+                     "and drop it from the beat schedule.",
+                id="stapel_billing.E112",
             ))
-    return findings
+        elif scheduled and not reference:
+            found.append(checks.Warning(
+                f"CELERY_BEAT_SCHEDULE runs {POLL_PAYMENTS_TASK_NAME} but "
+                "STAPEL_BILLING['BILLING_REFERENCE_PAYMENTS'] is off: the poll "
+                "serves a surface this deployment does not mount.",
+                hint=f"Set {_TURN_ON_REFERENCE_PAYMENTS} if this deployment "
+                     "takes reference payments; otherwise build the schedule "
+                     "with get_billing_beat_schedule(reference_payments=False).",
+                id="stapel_billing.W109",
+            ))
+    return found
+
+
+#: A dormant-data count stops here and reports "at least".
+DORMANT_COUNT_CAP = 1000
+
+
+def _bounded_count(queryset) -> str:
+    n = queryset[: DORMANT_COUNT_CAP + 1].count()
+    return f"at least {DORMANT_COUNT_CAP}" if n > DORMANT_COUNT_CAP else str(n)
+
+
+@checks.register(checks.Tags.database)
+def check_dormant_reference_payments(app_configs, databases=None, **kwargs):
+    """W110: open reference payments or refunds while the axis is off.
+
+    Runs where Django runs database checks (``migrate``, ``check
+    --database <alias>``). Nothing answers their callbacks while the routes
+    are not mounted, and a payer cannot follow them. An axis that is on costs
+    no query; an absent table (before the first migrate) is not a finding.
+    """
+    from django.db import DatabaseError, router
+
+    from .conf import reference_payments_on
+    from .models import Payment, PaymentRefund, PaymentStatus, RefundStatus
+
+    if reference_payments_on():
+        return []
+    found = []
+    for alias in databases or ():
+        if not router.allow_migrate_model(alias, Payment):
+            continue
+        try:
+            dormant = [
+                (_bounded_count(qs), what)
+                for qs, what in (
+                    (Payment.objects.using(alias).filter(
+                        status__in=(PaymentStatus.CREATED, PaymentStatus.PENDING)),
+                     "open reference payment(s)"),
+                    (PaymentRefund.objects.using(alias).filter(
+                        status=RefundStatus.PENDING),
+                     "pending refund(s)"),
+                )
+                if qs.exists()
+            ]
+        except DatabaseError:
+            continue
+        for count, what in dormant:
+            found.append(checks.Warning(
+                "STAPEL_BILLING['BILLING_REFERENCE_PAYMENTS'] is off and "
+                f"database '{alias}' has {count} {what}: their provider "
+                "callbacks and the payer's routes are not served. The rows are "
+                "kept, not changed.",
+                hint=f"Set {_TURN_ON_REFERENCE_PAYMENTS} until they are settled.",
+                id="stapel_billing.W110",
+            ))
+    return found
+
+
+@checks.register(checks.Tags.database)
+def check_refunds_stopped_by_an_older_release(app_configs, databases=None, **kwargs):
+    """W111: pending refunds an older release stopped polling.
+
+    0.28.0 and earlier stopped a pending refund at its give-up horizon with
+    ``last_error = "poll_stopped"`` and told nobody. Billing does not poll
+    such a refund again; the next poll run flags its payment
+    ``poll_gave_up``. Until the refund is final this check counts them, with
+    the axis on or off. Runs where Django runs database checks
+    (``migrate``, ``check --database <alias>``); an absent table is not a
+    finding.
+    """
+    from django.db import DatabaseError, router
+
+    from .models import PaymentRefund, RefundStatus
+    from .payments import REFUND_POLL_STOPPED
+
+    found = []
+    for alias in databases or ():
+        if not router.allow_migrate_model(alias, PaymentRefund):
+            continue
+        stopped = PaymentRefund.objects.using(alias).filter(
+            status=RefundStatus.PENDING, last_error=REFUND_POLL_STOPPED)
+        try:
+            if not stopped.exists():
+                continue
+            count = _bounded_count(stopped)
+        except DatabaseError:
+            continue
+        found.append(checks.Warning(
+            f"Database '{alias}' has {count} pending refund(s) an older release "
+            "stopped polling (last_error 'poll_stopped'): nothing measures them "
+            "and their money may or may not have gone back.",
+            hint="Check each at the provider, then close it with "
+                 "stapel_billing.payments.close_stuck_refund (measured first) or "
+                 "wait for its provider callback.",
+            id="stapel_billing.W111",
+        ))
+    return found

@@ -2,6 +2,229 @@
 
 ## [Unreleased]
 
+### Breaking — reference payments are off by default
+
+- `BILLING_REFERENCE_PAYMENTS` defaults to `False`: every `payments/...`
+  route (create, lists, options, quote, scope, detail and refresh, refund,
+  provider callbacks, the mock driver) is not mounted and
+  `get_billing_beat_schedule()` leaves out `billing-poll-payments`. A host
+  that takes reference payments adds one line:
+  `STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"] = True` (and passes
+  `reference_payments=True` to `get_billing_beat_schedule()` when it builds
+  the schedule in its settings module). A host that configures `MERCHANTS`,
+  `MERCHANT_RESOLVER`, `REFERENCE_TYPES` or `REFERENCE_PROVIDERS` without it
+  gets the system check error `stapel_billing.E110`, which fails
+  `manage.py check` and the `manage.py` commands that run checks
+  (`migrate`, `runserver`). System checks do not run when gunicorn, uvicorn
+  or a celery worker starts a process: there the same condition is one
+  ERROR log line (`stapel_billing.E110: …`) from `AppConfig.ready()`, and
+  the process starts.
+
+### Upgrade notes
+
+- Run `manage.py check --database default` in the deploy, or read the
+  ERROR log line above: a deploy that only starts gunicorn or celery sees
+  no check result.
+- A host that runs `manage.py migrate --skip-checks` does not see `E110`,
+  `E112`, `W109` or the database checks `W110` / `W111` from it. Run
+  `manage.py check --database default` separately.
+- A beat schedule built in the settings module with
+  `get_billing_beat_schedule()` leaves `billing-poll-payments` out: inside
+  a settings module Django is not configured yet, so the axis reads its
+  default (off) even when the same settings turn it on. Pass
+  `reference_payments=True` explicitly.
+- `E112` and `W109` read `settings.CELERY_BEAT_SCHEDULE` only. A host whose
+  schedule lives in the database (django-celery-beat's
+  `DatabaseScheduler`, periodic tasks edited in the admin) or in its own
+  cron gets neither: check there that `stapel_billing.tasks.poll_payments`
+  runs every minute while reference payments are on.
+- While 0.28.0 workers still run (a rolling deploy, or a rollback after
+  `0014` was applied) they do not know `poll_gave_up_at`: a 0.28.0 poll
+  expires an intent flagged `resubmit_rejected` at its bound
+  (`provider_unconfirmed`, `payment.failed`) although its provider object
+  may exist, stops tail rows and refunds (the next 0.29 run picks them up,
+  see "Polling never stops silently"), and does not record a refund's first
+  send. Keep the window short, and look at payments flagged
+  `resubmit_rejected` that ended `expired` in it: a provider object that
+  turns up later still raises `late_submit` / `late_success`.
+
+### Added — route off-switch axes
+
+- Five route axes in `STAPEL_BILLING` (booleans, never read from the
+  environment): `BILLING_CREDITS` (`wallet`, `wallet/transactions`; on),
+  `BILLING_CREDIT_PURCHASES` (`checkout`, `checkout/simulate`; on),
+  `BILLING_STRIPE_WEBHOOK` (`webhooks/stripe`; on), `BILLING_INTERNAL_API`
+  (`internal/debit`; on), `BILLING_REFERENCE_PAYMENTS` (above; off). A block
+  whose axis is off answers 404 and is absent from the OpenAPI schema.
+  `products`, `portal`, `subscription`, `subscription/cancel` and
+  `error-keys/` are always on.
+- Per-block URL factories `get_*_urls(enabled=None)` in
+  `stapel_billing.urls` for hosts that assemble their own URLconf, and the
+  flag tuples they are gated by (`CREDITS_FLAGS`, …).
+- `GET v1/capabilities` (public, unauthenticated):
+  `{"credits": {"wallet", "purchases"}, "webhooks": {"stripe"},
+  "internal_api", "reference_payments", "mock_driver"}`, every key always
+  present. `mock_driver` is true while reference payments are on in the
+  prototype posture stage.
+- `get_billing_beat_schedule(*, reference_payments=None)`; `None` reads the
+  axis once Django settings are ready, the axis default (off) inside a
+  settings module.
+- System checks `E110` (above), `E111` (`BILLING_CREDIT_PURCHASES` on with
+  `BILLING_CREDITS` off), `E112` (axis on, a beat schedule without
+  `poll_payments`), `W109` (the beat schedule polls with the axis off), `W110`
+  (database check: open reference payments or pending refunds with the axis
+  off).
+
+### Added — a review ends with a fact; a person can end it
+
+- `payment.review_cleared` on every path that clears a payment's review
+  slot: `cleared_reason`, `cleared_by` (`measurement` — a fetch through the
+  desk ended `desk_unreachable` or `desk_changed`; `desk_matched`;
+  `operator`), and `actor` / `note` for the operator path.
+- `payments.resolve_review(payment, *, actor, note="")`: clears the flag and
+  the evidence markers the payment and its pending refunds owe it by, writes
+  a `review_resolved` history row (source `operator`) with who and why,
+  emits the fact; moves no money, changes no status;
+  `payments.ReviewNotOpen` when nothing is in review. Episodes restart at
+  the resolution: a later contradicting measurement raises its reason and
+  `payment.needs_review` again.
+- `funds_captured` (boolean, `payments.funds_captured`) on the payment
+  resource and on every reference-payment fact: the provider was measured
+  taking the money (`status` `succeeded`), also while in review — the
+  reference is occupied by money. Documented per review reason in
+  MODULE.md and the `payment.needs_review` schema.
+- `resolution` on `payment.needs_review` (`payments.REVIEW_RESOLUTION`):
+  `automatic` (`desk_changed`) or `manual` (every other reason).
+- `PaymentStatusChange.actor` / `.note` (migration `0013`, expand-only,
+  database default `''`).
+
+### Fixed — polling never stops silently
+
+A payment or refund that billing stops measuring no longer stays as it was
+last read without anyone being told. It closes only on a final measured "not
+paid"; without one it keeps its state and goes to review.
+
+- At the give-up horizon (`PAYMENT_POLL_GIVE_UP_SECONDS`) a payment with a
+  provider object (open, a late row, a final row's callback-scheduled
+  re-measurement) enters a slow tail instead of leaving the poll set:
+  asked every `PAYMENT_POLL_TAIL_INTERVAL_SECONDS` (default 21600) for
+  `PAYMENT_POLL_TAIL_SECONDS` (default 2592000) after it entered
+  (`Payment.poll_tail_at`). Tail rows are a third population of every poll
+  run, asked after every live payment and live refund, at most
+  `PAYMENT_POLL_TAIL_BATCH` (default 20) per run. A final unpaid answer in
+  the tail fails the payment as usual (`payment.failed`); a success applies
+  by the usual rules (`payment.completed`, or `late_success` on a late row).
+  `desk_unreachable` is still raised at the horizon; a measurement through
+  the restored desk in the tail clears it and applies its result.
+- No final answer by the end of the tail (the provider kept answering
+  non-final, or could not be asked: provider down, resolver raising, desk
+  away): the row keeps its state, records `Payment.poll_gave_up_at` and is
+  flagged with the new review reason `poll_gave_up` (`resolution: manual`,
+  one `payment.needs_review` per episode). It clears on a measurement that
+  finds the object final (`payment.review_cleared`, `cleared_by:
+  measurement`, history `poll_measured`) or by `resolve_review`.
+- An open payment with a provider object that an older release stopped
+  polling (no schedule, no stop evidence) is taken into the tail, also one
+  that had already entered it (a 0.28.0 worker clears the schedule of a
+  tail row during a rolling deploy or after a rollback, and leaves
+  `poll_tail_at`). Past the end of its tail such a row is given up at once
+  when the answer is still not final (`poll_gave_up`), instead of staying
+  unpolled and unflagged. A payment whose `poll_gave_up` a person resolved
+  stays out of the poll.
+- Refunds: `PaymentRefund.next_check_at` schedules every look after the
+  first (a refund with none, such as one written by 0.28.0, is polled by its
+  age as before). Past the horizon a pending refund enters the same tail
+  (flagging `desk_unreachable` on its payment when it carries desk evidence,
+  as before); at its end, or when its create stayed unanswered past the
+  provider's idempotence window, it stays pending, records
+  `PaymentRefund.poll_gave_up_at` and flags its payment `poll_gave_up`,
+  owed by that refund until it is measured final. `last_error =
+  "poll_stopped"` is no longer written. A pending refund that carries it
+  from an older release is still not polled; the poll records its stop
+  (`poll_gave_up_at`) and flags its payment `poll_gave_up`, and the new
+  database check `stapel_billing.W111` counts such refunds (axis on or
+  off) until they are final.
+- A re-submit of a lost create that the provider rejects (a payment intent
+  whose earlier submit went unanswered; a pending refund re-sent by the
+  polling job or a replay) no longer marks the row failed: the provider may
+  hold the object the first submit made and nothing billing holds can fetch
+  it by its key. The row stays open and is not re-sent or expired, records
+  `poll_gave_up_at` and is flagged `resubmit_rejected` (`resolution:
+  manual`); a payment's clears when its provider object turns up (a
+  callback naming the payment id), a refund's by `resolve_review`. The first
+  submit's rejection still fails the row.
+- `REVIEW_PRECEDENCE`: `… status_after_success, desk_unreachable,
+  poll_gave_up, resubmit_rejected, late_success, late_submit, desk_changed`.
+- Migration `0014_poll_tail`: four nullable columns, expand-only. During a
+  rolling deploy a 0.28.0 worker still stops a row at its horizon (the next
+  0.29 run takes an open one into the tail) and expires an intent whose
+  re-submit was rejected.
+- The poll report gains `tail_due` and `tail_checked`.
+
+### Fixed — a raising merchant resolver answers "unavailable" to callers
+
+- `MERCHANT_RESOLVER` raising on a caller's path no longer escapes as an
+  unhandled error (HTTP 500): `quote_items` / `create_payment` (and
+  `POST payments/quote`, `POST payments`) answer 503 `quote_unavailable`;
+  a payer's replay of an unanswered payment and `refund_payment` (both of
+  its desk checks; `POST payments/{id}/refund`) answer 502
+  `payment_provider_unavailable`; `refresh_payment` / `refresh_refund`
+  raise `payments.MerchantResolverFailed`, a `ProviderUnavailable`
+  (`GET payments/{id}?refresh=true` returns the stored answer);
+  `GET payments/options` answers `available: false`,
+  `reason: "resolver_unavailable"`. Nothing is written; one ERROR log line
+  names the scope. The poll and the provider callbacks keep treating a
+  raise as a transient error of that row (unchanged).
+
+### Added — a person closes a stuck payment
+
+- `payments.close_stuck_payment(payment, *, actor, note="")`: measures the
+  provider object first and closes the open row only on a final "not paid"
+  answer (`failed` / `cancelled` / `expired`), writing a history row
+  `operator_closed` (source `operator`, `actor`, `note`). Anything else
+  closes nothing and raises `payments.PaymentNotClosable` (`reason`:
+  `not_open`, `no_provider_object`, `unmeasured`, `not_final`, `paid`).
+  Works in every posture. `payments.RESUBMIT_WINDOW` and
+  `payments.OPERATOR_CLOSED` join `__all__`.
+- `payments.close_stuck_refund(refund, *, actor, note="")`, the same rule
+  for a pending refund: its provider refund object is measured first
+  (`fetch_refund` through the payment's desk) and the refund closes only on
+  a final "not refunded" answer (`failed` / `canceled` / `rejected`), with
+  `payment.refund_failed`, its amount refundable again, and a history row on
+  the payment `refund_operator_closed` (source `operator`, `actor`,
+  `note`). Otherwise `payments.RefundNotClosable` (a `PaymentNotClosable`;
+  `reason`: `not_open`, `no_provider_object`, `unmeasured`, `not_final`,
+  `refunded` — a paid-out answer is applied as such).
+
+### Fixed — a refund's first send is recorded
+
+- `PaymentRefund.submitted` (migration `0015_refund_submitted`, one
+  nullable column, expand-only): `False` when the row is written, `True`
+  from just before its first provider call. The rejection of a refund's
+  first send fails it (`payment.refund_failed`, the amount refundable
+  again), whichever path sends it — the request itself, a payer's replay or
+  the polling job. Before, a refund row that `refund_payment` wrote and then
+  could not send (the merchant resolver raising on its second desk check)
+  was flagged `resubmit_rejected` when the provider refused its first send,
+  and its amount stayed reserved. A rejected re-send of a refund that was
+  sent stays `resubmit_rejected`.
+- A refund never sent is sent past the provider's idempotence window too
+  (there is no earlier send for the provider to remember); one that was sent
+  is still left to a person there.
+- A row written by 0.28.0 (`submitted` NULL) is taken as sent. During a
+  rolling deploy a 0.28.0 worker that sends a row this release wrote does
+  not record the send; if a later re-send is rejected, the refund fails.
+
+### Changed
+
+- `W108` (reference types without a scheduled poll) is retired: `E110` and
+  `E112` cover both of its cases.
+- The published contract is emitted with every axis on; against 0.28.0 it adds
+  one operation (`billing_api_v1_capabilities_retrieve`) and three component
+  schemas. `llms.txt` budget 8850 → 9050.
+- `stapel-core>=0.101.0` (`stapel_core.django.surface`); CI installs
+  `stapel-tools>=0.91.0`.
+
 ## [0.28.0] — 2026-12-12
 
 Needs a minor version: `create_payment`, `refund_payment`, `refresh_payment`,

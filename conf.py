@@ -183,10 +183,16 @@ DEFAULTS = {
     # the redirect origin allowlist — the app deep link ("acme://payments/").
     "PAYMENT_RETURN_URL_PREFIXES": [],
     # Polling for lost callbacks: first check this many seconds after
-    # creation, then doubling up to the ceiling; stop after GIVE_UP.
+    # creation, then doubling up to the ceiling; past GIVE_UP a payment or
+    # refund with a provider object is asked every TAIL_INTERVAL for TAIL
+    # more seconds, at most TAIL_BATCH of them per run after every live row;
+    # no final answer by then flags the payment needs_review / poll_gave_up.
     "PAYMENT_POLL_FIRST_SECONDS": 60,
     "PAYMENT_POLL_MAX_INTERVAL_SECONDS": 1800,
     "PAYMENT_POLL_GIVE_UP_SECONDS": 3 * 24 * 3600,
+    "PAYMENT_POLL_TAIL_INTERVAL_SECONDS": 6 * 3600,
+    "PAYMENT_POLL_TAIL_SECONDS": 30 * 24 * 3600,
+    "PAYMENT_POLL_TAIL_BATCH": 20,
     # A payment whose desk differs from the scope's live merchant is not sent
     # to the provider; past this many seconds of mismatch it is also flagged
     # needs_review / desk_changed (information; it resumes on a match).
@@ -201,7 +207,39 @@ DEFAULTS = {
     # already paid) or "wait" (leave it pending; the provider releases it at
     # its own deadline). Provider adapters map their held status onto this.
     "HELD_PAYMENT_POLICY": "capture",
+    # ── Route axes: which blocks of the HTTP surface exist ──────────────
+    # A block whose axis is off is not mounted: 404, absent from the OpenAPI
+    # schema, reported false by GET v1/capabilities. Existing surfaces stay
+    # on; reference payments are off until the host turns them on. Read from
+    # this namespace or a flat Django setting, never from the environment
+    # (SURFACE_AXES below): a host that wants an env switch reads its own env
+    # and passes a real bool here.
+    #
+    # wallet, wallet/transactions.
+    "BILLING_CREDITS": True,
+    # checkout (credit packages and plans) and the staff checkout/simulate.
+    # Needs BILLING_CREDITS (E111).
+    "BILLING_CREDIT_PURCHASES": True,
+    # webhooks/stripe.
+    "BILLING_STRIPE_WEBHOOK": True,
+    # internal/debit (service-to-service).
+    "BILLING_INTERNAL_API": True,
+    # Every payments/... route (create, list, options, quote, scope, detail
+    # with its refresh, refund, provider callbacks, the mock driver) and the
+    # billing-poll-payments beat entry. Off while MERCHANTS, MERCHANT_RESOLVER,
+    # REFERENCE_TYPES or REFERENCE_PROVIDERS is configured is E110.
+    "BILLING_REFERENCE_PAYMENTS": False,
 }
+
+#: The route axes (see DEFAULTS). Booleans are env-closed: an environment
+#: value is a string, and "false" is truthy.
+SURFACE_AXES = (
+    "BILLING_CREDITS",
+    "BILLING_CREDIT_PURCHASES",
+    "BILLING_STRIPE_WEBHOOK",
+    "BILLING_INTERNAL_API",
+    "BILLING_REFERENCE_PAYMENTS",
+)
 
 billing_settings = AppSettings(
     "STAPEL_BILLING",
@@ -238,6 +276,7 @@ billing_settings = AppSettings(
         "REFERENCE_TYPES",
         "REFERENCE_PROVIDERS",
         "PAYMENT_SCOPE_PROVIDER",
+        *SURFACE_AXES,
     ),
 )
 
@@ -343,7 +382,20 @@ def legacy_idempotency_json_lookup() -> bool:
     return _closed_unless_denied("LEGACY_IDEMPOTENCY_JSON_LOOKUP")
 
 
+def axis_on(key: str) -> bool:
+    """Whether route axis *key* (one of :data:`SURFACE_AXES`) is on."""
+    return bool(getattr(billing_settings, key))
+
+
+def reference_payments_on() -> bool:
+    """``BILLING_REFERENCE_PAYMENTS``: the reference-payment surface is served."""
+    return axis_on("BILLING_REFERENCE_PAYMENTS")
+
+
 __all__ = [
+    "SURFACE_AXES",
+    "axis_on",
+    "reference_payments_on",
     "billing_settings",
     "allow_unconfigured_payment_provider",
     "credit_purchases_disabled",

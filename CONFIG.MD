@@ -19,7 +19,10 @@ Two rules the boolean keys add to that order: an environment value is text, not
 truth (`bool("false")` is `True`), so the default-off `ALLOW_*` switches are on
 only for `1` / `true` / `yes` / `on`, and the default-on
 `STRICT_CHECKOUT_RECONCILIATION` gate is off only for `0` / `false` / `no` /
-`off`. Anything else leaves the safe value in place.
+`off`. Anything else leaves the safe value in place. The `BILLING_*` route axes
+(source `settings`) are never read from the environment at all: a host that
+wants an environment switch reads its own variable and passes a real bool into
+`STAPEL_BILLING`.
 
 ## stapel-billing
 
@@ -58,12 +61,20 @@ only for `1` / `true` / `yes` / `on`, and the default-on
 | PAYMENT_RETURN_URL_PREFIXES | settings | exact prefixes (an app deep link) a request-supplied return URL may start with, besides the redirect origin allowlist. | no | [] |
 | PAYMENT_POLL_FIRST_SECONDS | env | first provider check after creation; then doubling. Also the lease one caller holds while it takes an unanswered payment to the provider: keep it above the adapter's HTTP timeout. | no | 60 |
 | PAYMENT_POLL_MAX_INTERVAL_SECONDS | env | ceiling of the polling backoff. | no | 1800 |
-| PAYMENT_POLL_GIVE_UP_SECONDS | env | stop polling an open payment this long after creation (logged as an error); a payment that saw a desk mismatch and was not measured through its desk since is then flagged `desk_unreachable` (a pending refund likewise, on its payment). A payment the provider never answered expires (`provider_unconfirmed`) at this horizon or after 23 h, whichever is first; a provider object found for it later (`late_submit`) is polled until final or for this long after it turned up, then stops with `last_error = "poll_stopped"`. | no | 259200 |
+| PAYMENT_POLL_GIVE_UP_SECONDS | env | the horizon: this long after creation an open payment with a provider object slows into the tail (logged as an error); a payment that saw a desk mismatch and was not measured through its desk since is then flagged `desk_unreachable` (a pending refund likewise, on its payment). A payment the provider never answered expires (`provider_unconfirmed`) at this horizon or after 23 h, whichever is first; a provider object found for it later (`late_submit`) is polled until final, its horizon counted from when it turned up. | no | 259200 |
+| PAYMENT_POLL_TAIL_INTERVAL_SECONDS | env | past the horizon, a payment or pending refund is asked this often (at least `PAYMENT_POLL_FIRST_SECONDS`). | no | 21600 |
+| PAYMENT_POLL_TAIL_SECONDS | env | how long the tail lasts after a row entered it. No final answer by then: the row keeps its state and its payment is flagged `needs_review` / `poll_gave_up`. `0` = give up at the horizon. | no | 2592000 |
+| PAYMENT_POLL_TAIL_BATCH | env | tail rows (payments, then refunds) one poll run asks at most, after every live row. | no | 20 |
 | PAYMENT_DESK_CHANGE_GRACE_SECONDS | env | a payment whose desk differs from the scope's live merchant is not sent to the provider and is re-checked at every attempt; after this long it is also flagged `needs_review` / `desk_changed` (information; at most one fact per payment per 24 h, a later episode inside them is not notified; it resumes by itself and the flag clears when the desk matches inside the horizons; not measured through the desk by its horizon, `desk_unreachable`). | no | 3600 |
 | PAYMENT_POLL_BATCH | env | payments one poll run asks the provider about at most; besides them, every run compares up to ten times this many rows waiting for their desk (no provider call). | no | 100 |
 | PAYMENT_POLL_BUDGET_SECONDS | env | seconds one poll run may take before it stops (`truncated`). | no | 50 |
 | PAYMENT_REFRESH_MIN_SECONDS | env | how often a payer's `?refresh=true` may ask the provider. | no | 10 |
 | HELD_PAYMENT_POLICY | env | a payment the provider holds for capture: `capture` (take it when the amount matches) or `wait` (let the provider release it at its deadline). | no | capture |
+| BILLING_CREDITS | settings | route axis: `wallet`, `wallet/transactions`. Off: 404, absent from the schema, `GET capabilities` reports `credits.wallet: false`. Never read from the environment. | no | true |
+| BILLING_CREDIT_PURCHASES | settings | route axis: `checkout` (packages and plans) and `checkout/simulate`. Needs `BILLING_CREDITS` (`E111`). The portal, `subscription` and `subscription/cancel` stay mounted. Never read from the environment. | no | true |
+| BILLING_STRIPE_WEBHOOK | settings | route axis: `webhooks/stripe`. Never read from the environment. | no | true |
+| BILLING_INTERNAL_API | settings | route axis: `internal/debit`. The `billing.debit` / `billing.credit` comm Functions are not routes and stay. Never read from the environment. | no | true |
+| BILLING_REFERENCE_PAYMENTS | settings | route axis: every `payments/...` route (create, lists, options, quote, detail and refresh, refund, provider callbacks, the mock driver) and the `billing-poll-payments` entry of `get_billing_beat_schedule()`. Off while `MERCHANTS`, `MERCHANT_RESOLVER`, `REFERENCE_TYPES` or `REFERENCE_PROVIDERS` is configured fails the boot (`E110`). Off by default since 0.29.0. Never read from the environment. | no | false |
 
 ## Scheduling (not a settings key, but required configuration)
 
@@ -83,9 +94,12 @@ worker is safe to run daily and safe to run by hand. System check
 credits with no worker scheduled to hand them over.
 
 Since 0.26.0 it also carries `poll_payments` (every minute): the safety net
-under provider callbacks for reference payments. System check
-`stapel_billing.W108` reports a beat-driven host with reference types and no
-entry for it.
+under provider callbacks for reference payments. Since 0.29.0 the entry
+(`billing-poll-payments`) is there only while `BILLING_REFERENCE_PAYMENTS` is
+on; a settings module, where Django settings are not ready yet, passes the
+value itself: `get_billing_beat_schedule(reference_payments=True)`. System
+check `stapel_billing.E112` reports a beat-driven host with the axis on and no
+entry for `poll_payments`; `stapel_billing.W109` the entry with the axis off.
 
 ### Host wiring for non-Stripe plans
 

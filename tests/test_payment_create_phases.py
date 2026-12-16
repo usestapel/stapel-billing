@@ -674,24 +674,29 @@ def test_a_late_object_is_polled_no_longer_than_the_horizon(setup, monkeypatch, 
     """Counted from when the object turned up, not from creation (the row
     is already older than the horizon), and a failing fetch obeys it too."""
     payment, ref = _late_row(monkeypatch, settings, "k-late-bound")
+    settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "PAYMENT_POLL_TAIL_SECONDS": 0}
     assert _poll_due(payment, minutes=59)["checked"] == 1
     payment.refresh_from_db()
     assert payment.next_check_at is not None
     STATE.fail_next = ["transport"]
     assert _poll_due(payment, minutes=61)["unavailable"] == 1
     payment.refresh_from_db()
-    assert (payment.status, payment.next_check_at, payment.last_error) == (
-        "expired", None, payments.POLL_STOPPED)
-    assert (payment.needs_review, payment.review_reason) == (True, "late_submit")
+    assert (payment.status, payment.next_check_at) == ("expired", None)
+    assert payment.last_error.startswith("fetch:")      # the transport failure, not a marker
+    assert payment.poll_gave_up_at is not None
+    assert (payment.needs_review, payment.review_reason) == (True, "poll_gave_up")
+    assert payment.status_changes.filter(reason="late_submit").exists()
     assert payments.poll_payments()["due"] == 0
 
 
 @pytest.mark.django_db
 def test_a_late_object_still_open_at_the_horizon_stops_with_the_marker(setup, monkeypatch, settings):
     payment, ref = _late_row(monkeypatch, settings, "k-late-open")
+    settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "PAYMENT_POLL_TAIL_SECONDS": 0}
     _poll_due(payment, minutes=61)
     payment.refresh_from_db()
-    assert (payment.next_check_at, payment.last_error) == (None, payments.POLL_STOPPED)
+    assert (payment.next_check_at, payment.last_error) == (None, "")
+    assert payment.poll_gave_up_at is not None and payment.review_reason == "poll_gave_up"
     assert len(STATE.ops("fetch")) == 2
 
 
@@ -900,8 +905,9 @@ def wire_shapes(client, payer_id):
     return norm(created.json()), norm(detail.json()), refs, norm
 
 
-#: Keys added since 0.27.1, and only these: the recipient snapshot.
-ADDED_SINCE_0271 = {"recipient_name": "Recipient B", "desk_ref": ""}
+#: Keys added since 0.27.1, and only these: the recipient snapshot and
+#: ``funds_captured`` (true on every shape here but the pending create answer).
+ADDED_SINCE_0271 = {"recipient_name": "Recipient B", "desk_ref": "", "funds_captured": True}
 
 
 @pytest.mark.django_db
@@ -911,8 +917,8 @@ def test_the_happy_path_answers_and_facts_are_unchanged(setup, events):
     created, detail, _, norm = wire_shapes(client, str(user.pk))
     facts = {n: norm(p) for n, p in _ref_events(events)}
     assert sorted(facts) == ["payment.completed", "payment.refunded"]
-    for got, golden in ((created, GOLDEN_CREATE), (detail, GOLDEN_DETAIL),
-                        (facts["payment.completed"], GOLDEN_COMPLETED),
-                        (facts["payment.refunded"], GOLDEN_REFUNDED)):
+    for got, golden, captured in ((created, GOLDEN_CREATE, False), (detail, GOLDEN_DETAIL, True),
+                                  (facts["payment.completed"], GOLDEN_COMPLETED, True),
+                                  (facts["payment.refunded"], GOLDEN_REFUNDED, True)):
         assert set(got) - set(golden) == set(ADDED_SINCE_0271)
-        assert got == {**golden, **ADDED_SINCE_0271}
+        assert got == {**golden, **ADDED_SINCE_0271, "funds_captured": captured}

@@ -335,6 +335,7 @@ class TestRefundFinalisation:
         assert _names(events).count("payment.refunded") == 1
 
     def test_polling_backs_off_and_gives_up_loudly(self, setup, fake, caplog):
+        setup.STAPEL_BILLING = {**setup.STAPEL_BILLING, "PAYMENT_POLL_TAIL_SECONDS": 0}
         p = _paid(fake)
         fake.refund_status = "pending"
         refund = payments.refund_payment(p.id, idempotency_key="r-1", amount_minor=100000)
@@ -345,7 +346,10 @@ class TestRefundFinalisation:
             payments.poll_payments()
         assert "polling stops" in caplog.text
         refund.refresh_from_db()
-        assert refund.status == "pending" and refund.last_error == payments.REFUND_POLL_STOPPED
+        assert refund.status == "pending" and refund.poll_gave_up_at is not None
+        assert refund.next_check_at is None
+        p.refresh_from_db()
+        assert (p.needs_review, p.review_reason) == (True, "poll_gave_up")
         _age(refund, 5 * 24 * 3600)
         assert payments.poll_payments()["refunds_due"] == 0
 

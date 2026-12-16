@@ -1141,6 +1141,17 @@ class Payment(models.Model):
     desk_changed_at = models.DateTimeField(null=True, blank=True)
     #: When the last ``desk_changed`` review fact went out (rate limit).
     desk_notified_at = models.DateTimeField(null=True, blank=True)
+    #: When the payment passed its give-up horizon and its polling slowed to
+    #: the tail (``PAYMENT_POLL_TAIL_INTERVAL_SECONDS``); the tail ends
+    #: ``PAYMENT_POLL_TAIL_SECONDS`` later. NULL = polled at the normal pace.
+    poll_tail_at = models.DateTimeField(null=True, blank=True)
+    #: Evidence: billing stopped measuring the payment without a final answer
+    #: (the tail ended, or the provider rejected a re-submit of a lost
+    #: create). While set, the payment owes its ``poll_gave_up`` /
+    #: ``resubmit_rejected`` review and an intent does not expire. Cleared by
+    #: a measurement that finds the object final (or ties the provider object
+    #: to an intent) and by ``payments.resolve_review``.
+    poll_gave_up_at = models.DateTimeField(null=True, blank=True)
 
     objects = PaymentQuerySet.as_manager()
 
@@ -1251,6 +1262,11 @@ class PaymentStatusChange(models.Model):
     reason = models.CharField(max_length=64, blank=True, default="")
     source = models.CharField(max_length=16)
     provider_status = ProviderStringField(blank=True, default="")
+    #: Who acted, for a row written by a person (``payments.resolve_review``);
+    #: blank for the provider's and billing's own rows.
+    actor = models.CharField(max_length=64, blank=True, default="", db_default="")
+    #: Why the person acted, in their words.
+    note = models.CharField(max_length=255, blank=True, default="", db_default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -1286,6 +1302,21 @@ class PaymentRefund(models.Model):
     #: since. A pending refund carrying it holds the payment's
     #: ``desk_unreachable`` flag. NULL = no such evidence.
     desk_changed_at = models.DateTimeField(null=True, blank=True)
+    #: When the polling job asks about this pending refund next. NULL on a
+    #: refund written before the column existed: polled by its age instead.
+    next_check_at = models.DateTimeField(null=True, blank=True)
+    #: Billing stopped measuring this pending refund without a final answer
+    #: (its tail ended, its create stayed unanswered past the provider's
+    #: idempotence window, or the provider rejected its re-send). The
+    #: payment's ``poll_gave_up`` / ``resubmit_rejected`` review is owed by it
+    #: until the refund is final or a person resolves that review.
+    poll_gave_up_at = models.DateTimeField(null=True, blank=True)
+    #: Whether billing has sent this refund to the provider: ``False`` —
+    #: written and never sent (a rejection of its first send fails it, and
+    #: the provider's idempotence window does not apply to it); ``True`` —
+    #: sent at least once (recorded before each first send); NULL — written
+    #: by an older release that did not record it, taken as sent.
+    submitted = models.BooleanField(null=True, blank=True)
 
     class Meta:
         db_table = "billing_payment_refund"

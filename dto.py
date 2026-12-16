@@ -313,3 +313,48 @@ class SimulatedCheckoutResponse:  # noqa: R004
     balance: int
     session_id: str
     simulated: bool = True
+
+
+@dataclass
+class CreditsCapabilities:
+    """The credit surfaces this deployment serves.
+
+    Attributes:
+        wallet: wallet and wallet/transactions are mounted (BILLING_CREDITS).
+        purchases: checkout and checkout/simulate are mounted
+            (BILLING_CREDIT_PURCHASES).
+    """
+
+    wallet: bool
+    purchases: bool
+
+
+@dataclass
+class WebhooksCapabilities:
+    """The provider webhooks this deployment receives.
+
+    Attributes:
+        stripe: webhooks/stripe is mounted (BILLING_STRIPE_WEBHOOK).
+    """
+
+    stripe: bool
+
+
+@dataclass
+class BillingCapabilities:
+    """Which billing surfaces this deployment serves. Every key is always present.
+
+    Attributes:
+        credits: Wallet and credit purchases.
+        webhooks: Provider webhooks.
+        internal_api: internal/debit is mounted (BILLING_INTERNAL_API).
+        reference_payments: payments/... is mounted (BILLING_REFERENCE_PAYMENTS).
+        mock_driver: The mock payment driver answers here: reference payments
+            are on and the deployment is in the prototype posture stage.
+    """
+
+    credits: CreditsCapabilities
+    webhooks: WebhooksCapabilities
+    internal_api: bool
+    reference_payments: bool
+    mock_driver: bool

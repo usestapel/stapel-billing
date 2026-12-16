@@ -66,7 +66,7 @@ ARTIFACTS = TRIAD + ("schema.v2.json", "capabilities.json", "llms.txt")
 #: Kept in step with LLMS_BUDGET in the Makefile — the gate and the emitter
 #: have to agree on the ceiling, or `make contract` would write an artifact
 #: this test then refuses to regenerate.
-LLMS_BUDGET = "8850"
+LLMS_BUDGET = "9050"
 
 
 def _emit(out_dir: Path) -> None:
@@ -209,13 +209,47 @@ def _capabilities() -> dict:
 
 
 def test_capabilities_axes_inventory():
-    """One axis: the payment-backend selector."""
+    """The payment-backend selector and the five route axes."""
     doc = _capabilities()
-    assert {a["key"] for a in doc["axes"]} == {"PAYMENT_PROVIDER"}
-    axis = doc["axes"][0]
+    axes = {a["key"]: a for a in doc["axes"]}
+    assert set(axes) == {
+        "PAYMENT_PROVIDER",
+        "BILLING_CREDITS",
+        "BILLING_CREDIT_PURCHASES",
+        "BILLING_STRIPE_WEBHOOK",
+        "BILLING_INTERNAL_API",
+        "BILLING_REFERENCE_PAYMENTS",
+    }
+    axis = axes["PAYMENT_PROVIDER"]
     assert axis["kind"] == "enum"
     assert axis["default"] == "stapel_billing.providers.stripe.StripeProvider"
     assert axis["group"] == "billing.provider"
+    assert {k: a["default"] for k, a in axes.items() if k != "PAYMENT_PROVIDER"} == {
+        "BILLING_CREDITS": True,
+        "BILLING_CREDIT_PURCHASES": True,
+        "BILLING_STRIPE_WEBHOOK": True,
+        "BILLING_INTERNAL_API": True,
+        "BILLING_REFERENCE_PAYMENTS": False,
+    }
+
+
+def test_capabilities_each_route_axis_gates_its_operations():
+    """A route axis names the operations it unmounts (read from the registry)."""
+    axes = {a["key"]: a for a in _capabilities()["axes"]}
+    ops = {k: set(a["gates"]["operations"]) for k, a in axes.items()}
+    p = "billing_api_v1_"
+    assert ops["BILLING_CREDITS"] == {
+        p + "wallet_retrieve", p + "wallet_partial_update", p + "wallet_transactions_retrieve",
+    }
+    assert ops["BILLING_CREDIT_PURCHASES"] == {p + "checkout_create", p + "checkout_simulate_create"}
+    assert ops["BILLING_STRIPE_WEBHOOK"] == {p + "webhooks_stripe_create"}
+    assert ops["BILLING_INTERNAL_API"] == {p + "internal_debit_create"}
+    assert ops["BILLING_REFERENCE_PAYMENTS"] == {
+        p + "payments_list", p + "payments_create", p + "payments_options_retrieve",
+        p + "payments_quote_create", p + "payments_scope_retrieve",
+        p + "payments_retrieve", p + "payments_refund_create",
+        p + "payments_mock_create", p + "payments_callbacks_create",
+    }
 
 
 def test_capabilities_every_axis_curated():
@@ -255,8 +289,9 @@ def test_capabilities_envelope():
 
 def test_capabilities_meta_out_of_sync_fails_loudly():
     """A curated-layer gap must be an emission ERROR, never a silent skip."""
-    from stapel_tools.capabilities import axis_group_rules, build_capabilities
+    from stapel_tools.capabilities import build_capabilities
 
+    from stapel_billing._capabilities import AXIS_GROUP, IS_AXIS
     from stapel_billing.conf import DEFAULTS
     from stapel_billing.urls import GATE_REGISTRY
 
@@ -271,10 +306,8 @@ def test_capabilities_meta_out_of_sync_fails_loudly():
             registry=GATE_REGISTRY,
             schema=schema,
             meta=broken_meta,
-            is_axis=lambda k: k == "PAYMENT_PROVIDER",
-            axis_group=axis_group_rules(
-                exact={"PAYMENT_PROVIDER": "billing.provider"}
-            ),
+            is_axis=IS_AXIS,
+            axis_group=AXIS_GROUP,
             canonical_prefix="/billing/api",
         )
 

@@ -5,6 +5,31 @@
     "version": "0.0.0"
   },
   "paths": {
+    "/billing/api/v1/capabilities": {
+      "get": {
+        "operationId": "billing_api_v1_capabilities_retrieve",
+        "description": "One boolean per route block: the wallet, credit purchases, the Stripe webhook, the internal API, reference payments — and whether the mock payment driver answers. Every key is always present; false means the block's routes are not mounted on this deployment (404, absent from the schema). Read it before rendering a wallet, a top-up or a payment screen.\n\n**Permissions:** `AllowAny`",
+        "summary": "Which billing screens exist here",
+        "tags": [
+          "Capabilities"
+        ],
+        "security": [
+          {}
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BillingCapabilities"
+                }
+              }
+            },
+            "description": ""
+          }
+        }
+      }
+    },
     "/billing/api/v1/checkout": {
       "post": {
         "operationId": "billing_api_v1_checkout_create",
@@ -1126,6 +1151,47 @@
   },
   "components": {
     "schemas": {
+      "BillingCapabilities": {
+        "type": "object",
+        "description": "Which billing surfaces this deployment serves. Every key is always present.",
+        "properties": {
+          "credits": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CreditsCapabilities"
+              }
+            ],
+            "description": "Wallet and credit purchases"
+          },
+          "webhooks": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/WebhooksCapabilities"
+              }
+            ],
+            "description": "Provider webhooks"
+          },
+          "internal_api": {
+            "type": "boolean",
+            "description": "internal/debit is mounted (BILLING_INTERNAL_API)"
+          },
+          "reference_payments": {
+            "type": "boolean",
+            "description": "payments/... is mounted (BILLING_REFERENCE_PAYMENTS)"
+          },
+          "mock_driver": {
+            "type": "boolean",
+            "description": "The mock payment driver answers here: reference payments"
+          }
+        },
+        "required": [
+          "credits",
+          "internal_api",
+          "mock_driver",
+          "reference_payments",
+          "webhooks"
+        ]
+      },
       "CatalogResponse": {
         "type": "object",
         "description": "CatalogResponse(packages: List[stapel_billing.dto.PackageResponse] = <factory>, plans: List[stapel_billing.dto.PlanResponse] = <factory>)",
@@ -1367,6 +1433,24 @@
         "required": [
           "balance_after",
           "transaction_id"
+        ]
+      },
+      "CreditsCapabilities": {
+        "type": "object",
+        "description": "The credit surfaces this deployment serves.",
+        "properties": {
+          "wallet": {
+            "type": "boolean",
+            "description": "wallet and wallet/transactions are mounted (BILLING_CREDITS)"
+          },
+          "purchases": {
+            "type": "boolean",
+            "description": "checkout and checkout/simulate are mounted"
+          }
+        },
+        "required": [
+          "purchases",
+          "wallet"
         ]
       },
       "CustomerPortalResponse": {
@@ -1872,7 +1956,7 @@
       },
       "PaymentResponse": {
         "type": "object",
-        "description": "A payment and its measured state.\n\n``status`` is the provider's verdict (created, pending, succeeded,\nfailed, cancelled, expired); ``settlement_status`` is what the\nreference owner did with the money (pending, settled, needs_review).\nA succeeded payment is not \"paid off\" until it is settled.\n``needs_review`` marks a provider answer that contradicted the record\n(``review_reason``: late_success, amount_mismatch, currency_mismatch,\nrecipient_mismatch, status_after_success, repeat_reference_payment,\nheld_amount_mismatch, desk_unreachable, late_submit, desk_changed).",
+        "description": "A payment and its measured state.\n\n``status`` is the provider's verdict (created, pending, succeeded,\nfailed, cancelled, expired); ``settlement_status`` is what the\nreference owner did with the money (pending, settled, needs_review).\nA succeeded payment is not \"paid off\" until it is settled.\n``needs_review`` marks a provider answer that contradicted the record\n(``review_reason``: late_success, amount_mismatch, currency_mismatch,\nrecipient_mismatch, status_after_success, repeat_reference_payment,\nheld_amount_mismatch, desk_unreachable, poll_gave_up, resubmit_rejected,\nlate_submit, desk_changed).",
         "properties": {
           "id": {
             "type": "string",
@@ -1963,6 +2047,10 @@
             "type": "string",
             "description": "The recipient's cash desk the payment went through, frozen at creation; the host's opaque id. Empty = not recorded"
           },
+          "funds_captured": {
+            "type": "boolean",
+            "description": "The provider was measured taking the money (also while in review: the reference is occupied by money). Held for capture is not captured; refunds are in refunded_minor"
+          },
           "created_at": {
             "type": "string",
             "description": "ISO 8601"
@@ -1988,6 +2076,7 @@
           "created_at",
           "currency",
           "desk_ref",
+          "funds_captured",
           "id",
           "items",
           "method",
@@ -2319,6 +2408,19 @@
           "low_balance_alert",
           "updated_at",
           "user_id"
+        ]
+      },
+      "WebhooksCapabilities": {
+        "type": "object",
+        "description": "The provider webhooks this deployment receives.",
+        "properties": {
+          "stripe": {
+            "type": "boolean",
+            "description": "webhooks/stripe is mounted (BILLING_STRIPE_WEBHOOK)"
+          }
+        },
+        "required": [
+          "stripe"
         ]
       }
     },

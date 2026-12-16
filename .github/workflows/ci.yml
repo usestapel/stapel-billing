@@ -48,14 +48,14 @@ jobs:
 
       - name: migration-lint (expand/contract gate, release-management.md §3)
         run: |
-          pip install "stapel-tools>=0.84.0,<1" --quiet
+          pip install "stapel-tools>=0.91.0,<1" --quiet
           stapel-migration-lint . --strict
 
       - name: Import check
         run: python -c "import stapel_billing; print('import OK')"
 
       - name: Install test dependencies
-        run: pip install pytest pytest-django pytest-cov "stapel-tools>=0.84.0,<1"
+        run: pip install pytest pytest-django pytest-cov "stapel-tools>=0.91.0,<1"
 
       - name: Tests with coverage
         run: |
@@ -132,7 +132,9 @@ jobs:
             tests/test_reference_payments.py tests/test_reference_payments_api.py \
             tests/test_reference_payments_review.py tests/test_billing_followups.py \
             tests/test_refund_facts.py tests/test_renewal_attribution.py \
-            tests/test_payment_create_phases.py tests/test_payment_recipient_snapshot.py -q
+            tests/test_payment_create_phases.py tests/test_payment_recipient_snapshot.py \
+            tests/test_payment_poll_tail.py tests/test_payment_resolver_raising.py \
+            tests/test_payment_operator_close.py tests/test_payment_review_resolution.py -q
 
   core-main:
     # Advisory / early-warning job — installs stapel-core (and any sibling)
@@ -183,14 +185,14 @@ jobs:
 
       - name: migration-lint (expand/contract gate, release-management.md §3)
         run: |
-          pip install "stapel-tools>=0.84.0,<1" --quiet
+          pip install "stapel-tools>=0.91.0,<1" --quiet
           stapel-migration-lint . --strict
 
       - name: Import check
         run: python -c "import stapel_billing; print('import OK')"
 
       - name: Install test dependencies
-        run: pip install pytest pytest-django pytest-cov "stapel-tools>=0.84.0,<1"
+        run: pip install pytest pytest-django pytest-cov "stapel-tools>=0.91.0,<1"
 
       - name: Tests with coverage
         run: |
