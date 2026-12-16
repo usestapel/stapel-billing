@@ -10,7 +10,10 @@ The flow, and the rule each step keeps:
 2. **Checkpoint** (``create_payment``), three phases. Phase 1, one short
    transaction: the ``Payment`` row (an INTENT: ``created`` with no
    ``provider_ref``), its items and facets, unique per
-   ``(payer, idempotency_key)``; committed. Phase 2, no transaction and no
+   ``(payer, idempotency_key)``, and the claim of each reference whose type
+   does not allow repeat payments (``PaymentReferenceClaim``: one open or
+   paid payment per reference, a second one is refused with ``409
+   reference_not_payable``); committed. Phase 2, no transaction and no
    lock: the provider is asked, with the payment id as its idempotence key.
    Phase 3: the answer is applied under that payment's row lock only
    (``apply_snapshot``). One caller at a time may take an intent to the
@@ -201,6 +204,11 @@ DESK_NOTIFY_INTERVAL = timedelta(hours=24)
 #: ``status_reason`` of an intent the provider never confirmed within the
 #: bound (``RESUBMIT_WINDOW``, or the polling give-up horizon if shorter).
 REASON_PROVIDER_UNCONFIRMED = "provider_unconfirmed"
+
+#: ``data.reason`` of a ``409 reference_not_payable`` refused by the
+#: reference claim: another payment for the reference is open, or paid.
+CLAIM_IN_PROGRESS = "payment_in_progress"
+CLAIM_PAID = "paid"
 
 #: ``last_error`` an older release wrote on a pending refund (or a late row)
 #: whose polling it stopped. Still read: such a refund is not polled again.
@@ -634,6 +642,7 @@ def create_payment(
                     PaymentItemFacet(item=item, payment=payment, key=k, value=v)
                     for k, v in q.facets.items()
                 ])
+            _claim_references(payment, pairs)
             _record_change(payment, "", PaymentStatus.CREATED, True, "", SOURCE_CREATE, "")
     except IntegrityError:
         existing = Payment.objects.filter(payer_id=payer_id, idempotency_key=key).first()
@@ -644,6 +653,81 @@ def create_payment(
     _submit(payment, merchant)
     payment.refresh_from_db()
     return payment, True
+
+
+def _claim_references(payment, pairs) -> None:
+    """Claim every reference of *payment* whose type does not allow repeat
+    payments, inside the transaction that inserts it.
+
+    Each INSERT runs in its own savepoint, so a conflict leaves the outer
+    transaction usable. On a conflict the holder decides
+    (:func:`_claim_holder_verdict`): an open holder refuses with
+    ``payment_in_progress``, a paid one with ``paid``; a holder that ended
+    unpaid or was refunded in full loses its claim and the INSERT is tried
+    exactly once more. A second conflict refuses. References are claimed in
+    sorted order, so two payments sharing several never wait on each other
+    crosswise.
+    """
+    for ref_type, ref_key in sorted(pairs):
+        if allows_repeat_payments(ref_type):
+            continue
+        for attempt in range(2):
+            try:
+                with transaction.atomic():
+                    _insert_claim(payment, ref_type, ref_key)
+                break
+            except IntegrityError:
+                reason = _claim_holder_verdict(ref_type, ref_key)
+                if reason or attempt:
+                    raise PaymentError(
+                        409, "error.409.reference_not_payable", f"{ref_type}:{ref_key}",
+                        data={"reason": reason or CLAIM_IN_PROGRESS,
+                              "reference_type": ref_type, "reference_key": ref_key},
+                    )
+
+
+def _insert_claim(payment, ref_type: str, ref_key: str) -> None:
+    from .models import PaymentReferenceClaim
+
+    PaymentReferenceClaim.objects.create(reference_type=ref_type, reference_key=ref_key,
+                                         payment=payment)
+
+
+def _claim_holder_verdict(ref_type: str, ref_key: str) -> str:
+    """Why the reference cannot be claimed now, or ``""`` to try again.
+
+    The holder's row is locked first (the order every status change takes:
+    payment row, then its claim), then read as committed: ``created`` /
+    ``pending`` is ``payment_in_progress``; ``succeeded`` and not refunded in
+    full is ``paid``. Anything else ended without releasing its claim (a
+    release older than the claim): the claim is deleted here, in the caller's
+    transaction. A claim already gone answers ``""`` as well.
+    """
+    from .models import Payment, PaymentReferenceClaim
+
+    claim = (PaymentReferenceClaim.objects
+             .filter(reference_type=ref_type, reference_key=ref_key)
+             .values_list("pk", "payment_id").first())
+    if claim is None:
+        return ""
+    claim_pk, holder_pk = claim
+    holder = Payment.objects.select_for_update().filter(pk=holder_pk).first()
+    if holder is not None:
+        if holder.status in _OPEN:
+            return CLAIM_IN_PROGRESS
+        if holder.status == "succeeded" and holder.refunded_minor < holder.amount_minor:
+            return CLAIM_PAID
+    PaymentReferenceClaim.objects.filter(pk=claim_pk, payment_id=holder_pk).delete()
+    return ""
+
+
+def _release_claims(payment) -> None:
+    """Give up *payment*'s claims (it ended unpaid, or was refunded in full).
+    Idempotent: a payment without a claim, or whose claim was collected,
+    releases nothing, and another payment's claim is never touched."""
+    from .models import PaymentReferenceClaim
+
+    PaymentReferenceClaim.objects.filter(payment_id=payment.pk).delete()
 
 
 def _resume(payment, fingerprint: str):
@@ -1134,6 +1218,8 @@ def _transition(payment, target: str, source: str, provider_status: str, reason:
     if target in _TERMINALS:
         payment.finished_at = payment.finished_at or now
         payment.next_check_at = None
+    if target in _FAILED_TERMINALS:
+        _release_claims(payment)
     if target == "succeeded":
         payment.succeeded_at = payment.succeeded_at or now
 
@@ -2236,6 +2322,8 @@ def _apply_refund(refund_pk, result: Optional[ProviderRefund], *, source: str,
             measured = result.amount_minor if result is not None else None
             amount = refund.amount_minor if measured is None else int(measured)
             payment.refunded_minor += amount
+            if payment.refunded_minor >= payment.amount_minor:
+                _release_claims(payment)
             fields = ["refunded_minor", "updated_at"]
             events = [EVENT_REFUNDED]
             if measured is None or int(measured) != refund.amount_minor:
@@ -2841,6 +2929,8 @@ def _deliver_mock(payment) -> str:
 
 __all__ = [
     "ALLOWED_TRANSITIONS",
+    "CLAIM_IN_PROGRESS",
+    "CLAIM_PAID",
     "EVENT_COMPLETED",
     "EVENT_FAILED",
     "EVENT_NEEDS_REVIEW",

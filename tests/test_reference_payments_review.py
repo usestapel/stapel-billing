@@ -14,7 +14,12 @@ from django.db import connection, connections
 from django.utils import timezone
 
 from stapel_billing import payments
-from stapel_billing.models import Payment, PaymentRefund, PaymentStatusChange
+from stapel_billing.models import (
+    Payment,
+    PaymentReferenceClaim,
+    PaymentRefund,
+    PaymentStatusChange,
+)
 from stapel_billing.tests import payment_host as host
 from stapel_billing.tests.fake_provider import SIGNATURE_HEADER, SIGNATURE_OK, STATE
 
@@ -253,6 +258,9 @@ def test_two_payments_for_one_reference_succeeding_together_raise_review(setting
     _settings(settings)
     host.add_invoice("inv-1", scope=host.SCOPE_B)
     a, _ = _create(payer="u-1", key="k-a")
+    # Two open payments for one reference exist only when an older release
+    # (no reference claim) wrote one of them: the review is the backstop.
+    PaymentReferenceClaim.objects.filter(payment=a).delete()
     b, _ = _create(payer="u-2", key="k-b")
     STATE.set_status(a.provider_ref, "succeeded")
     STATE.set_status(b.provider_ref, "succeeded")
@@ -291,8 +299,9 @@ def test_only_a_single_item_payment_carries_the_top_level_reference(setup):
     """
     host.add_invoice("inv-1", scope=host.SCOPE_B)
     host.add_invoice("inv-2", scope=host.SCOPE_B)
+    host.add_invoice("inv-3", scope=host.SCOPE_B)
     single, _ = _create(keys=("inv-1",), key="k-1")
-    double, _ = _create(keys=("inv-1", "inv-2"), key="k-2")
+    double, _ = _create(keys=("inv-2", "inv-3"), key="k-2")
     for p in (single, double):
         STATE.set_status(p.provider_ref, "succeeded")
         _callback(STATE.notification(p.provider_ref))
@@ -301,4 +310,4 @@ def test_only_a_single_item_payment_carries_the_top_level_reference(setup):
     assert (one["reference_type"], one["reference_key"]) == (host.REFERENCE_TYPE, "inv-1")
     assert one["amount"] == "4500.00" and one["currency"] == "RUB"
     assert "reference_type" not in two and "reference_key" not in two
-    assert [i["reference_key"] for i in two["items"]] == ["inv-1", "inv-2"]
+    assert [i["reference_key"] for i in two["items"]] == ["inv-2", "inv-3"]

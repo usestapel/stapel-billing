@@ -42,12 +42,14 @@ def _down(settings):
     settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "MERCHANT_RESOLVER": _boom}
 
 
-def _items():
-    return [{"reference_type": host.REFERENCE_TYPE, "reference_key": "inv-1"}]
+def _items(ref="inv-1"):
+    return [{"reference_type": host.REFERENCE_TYPE, "reference_key": ref}]
 
 
-def _create(key="k-1"):
-    return payments.create_payment(payer_id="u-1", items=_items(), method="sbp",
+def _create(key="k-1", ref="inv-1"):
+    if ref not in host.INVOICES:
+        host.add_invoice(ref, scope=host.SCOPE_B)
+    return payments.create_payment(payer_id="u-1", items=_items(ref), method="sbp",
                                    idempotency_key=key)
 
 
@@ -178,7 +180,7 @@ def test_the_poll_meets_a_raising_resolver_as_before(setup, caplog):
     p = _paid()
     STATE.refund_status = "pending"
     payments.refund_payment(p.pk, idempotency_key="r-1", amount_minor=1000)
-    _create(key="k-2")
+    _create(key="k-2", ref="inv-2")
     Payment.objects.update(next_check_at=None)
     Payment.objects.filter(status="pending").update(next_check_at="2000-01-01T00:00:00Z")
     PaymentRefund.objects.update(updated_at="2000-01-01T00:00:00Z")

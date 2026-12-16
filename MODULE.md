@@ -466,11 +466,44 @@ poll job  → fetch_payment (or resume the create) → apply_snapshot
   transaction calls them from `transaction.on_commit`. The wrapping blocks
   of Django's `TestCase` and pytest-django's `db` fixture do not count.
 
+### One payment per reference: the claim (Unreleased)
+
+- **Claim.** For every item whose type does not allow repeat payments
+  (`allow_repeat_payments` false, the default), phase 1 also inserts a
+  `PaymentReferenceClaim(reference_type, reference_key, payment)` row,
+  unique per reference, in the transaction that inserts the payment, in
+  sorted reference order. A type with `allow_repeat_payments: true` is never
+  claimed.
+- **Refusal.** A second payment for a claimed reference — another payer, or
+  the same payer with a new idempotency key — is refused with `409
+  reference_not_payable`, `params` `{reason, reference_type,
+  reference_key}`: `reason` is `payment_in_progress` while the holder is
+  `created` / `pending`, `paid` while it is `succeeded` and not refunded in
+  full. Nothing is written and the provider is not asked. A replay with the
+  same `(payer, idempotency_key)` still answers with the same payment.
+- **Decision.** The INSERT runs in a savepoint; on a conflict the holder's
+  row is locked (`select_for_update`) and read in the same transaction.
+  A holder that ended unpaid or was refunded in full loses its claim right
+  there and the INSERT is tried exactly once more; a second conflict refuses
+  (`payment_in_progress`). Two payers racing for one reference: one payment,
+  one provider call, one `409`.
+- **Release.** The claim is deleted when its payment moves to `failed`,
+  `cancelled` or `expired` (any path: provider answer, first submit
+  refused, intent past its bound, `close_stuck_payment`) and when a refund
+  brings `refunded_minor` to the amount. A partial refund keeps it. A
+  release deletes only the payment's own claim and is idempotent.
+- **Older pods.** Migration 0015 only creates the table. A 0.28.x pod
+  writes payments without claims and never releases one; a claim it leaves
+  behind on a payment it ended is collected by the next payment that needs
+  the reference. `repeat_reference_payment` review stays the backstop for
+  two payments that succeed for one reference anyway (one written without a
+  claim, or a late success).
+
 ### Seams
 
 | Key | Default | Contract |
 |---|---|---|
-| `REFERENCE_TYPES` | `{}` | MERGE `{type: {"quote_function": "<comm fn>" \| "quote_callable": "<dotted>", "allow_repeat_payments": bool, "single_item_only": bool}}`. `single_item_only` (since 0.26.1, default false): the type's consumers read only the single-reference fact shape, so the type is refused in a multi-item payment (400 `payment_items_single_only`, `data.reference_types`) instead of being paid and never settled. The quote receives `{reference_type, reference_key, payer_id}` and answers `{payable, amount_minor:int, currency, scope_key, description, facets:{k:v}, reason}`. Access is the host's: a reference the payer may not pay answers `payable: false, reason: "forbidden"`. A payable answer without an integer amount, a currency or a scope is "unmeasured" → 503, nothing created. |
+| `REFERENCE_TYPES` | `{}` | MERGE `{type: {"quote_function": "<comm fn>" \| "quote_callable": "<dotted>", "allow_repeat_payments": bool, "single_item_only": bool}}`. `allow_repeat_payments` (default false): false means one open or paid payment per reference (the claim above); true turns the claim and the `repeat_reference_payment` review off for the type. `single_item_only` (since 0.26.1, default false): the type's consumers read only the single-reference fact shape, so the type is refused in a multi-item payment (400 `payment_items_single_only`, `data.reference_types`) instead of being paid and never settled. The quote receives `{reference_type, reference_key, payer_id}` and answers `{payable, amount_minor:int, currency, scope_key, description, facets:{k:v}, reason}`. Access is the host's: a reference the payer may not pay answers `payable: false, reason: "forbidden"`. A payable answer without an integer amount, a currency or a scope is "unmeasured" → 503, nothing created. |
 | `MERCHANT_RESOLVER` | `stapel_billing.merchants.settings_merchant_resolver` | `callable(scope_key) -> Merchant \| mapping \| None` (no_env). `Merchant(provider, account_id, secret, methods, enabled, test, recipient_name, currency, reason, options, desk_ref)`; `secret` is `repr=False`, never persisted, never logged. `desk_ref` (Unreleased): the host's opaque id of the cash desk, a string of at most 64 characters; it may not equal the secret, and neither may contain the other once the contained one is at least `SECRET_OVERLAP_MIN_LENGTH` (8) characters long (`merchants.InvalidMerchant`, a `ValueError`; `E109` for a `MERCHANTS` entry). A resolver answer that breaks these rules is treated as no merchant on every path, logged with the scope and the rule but not the value. `None` / disabled = payments unavailable (409 `payments_unavailable` with `reason`; a callback answers 503). For an existing payment that recorded its `desk_ref`, `None` is the desk condition instead (below): a payer's replay answers 200 with the intent as it stands (no provider call), `refund_payment` answers 409 `payments_unavailable` with `reason: desk_changed`. A resolver that raises is a transient error in the poll (it goes on) and in callbacks (503); on a caller's path (create, replay, refresh, refund, `refresh_refund`) the exception propagates to the caller. |
 | `MERCHANTS` | `{}` | For the default resolver: `{scope_key \| "*": {provider, account_id, secret_env, methods, enabled, test, recipient_name, currency, options, desk_ref}}`; `secret_env` names an env var read per call. |
 | `REFERENCE_PROVIDERS` | `{}` | MERGE `{name: dotted PaymentProvider}` over the registered adapters and the built-ins (`providers/registry.py`). |
@@ -976,7 +1009,7 @@ subscribers skip facts that carry `payment_id`.
 |---|---|---|
 | `GET payments/options?scope_key=` | signed in | `{available, reason, methods, recipient_name, currency, test}` |
 | `POST payments/quote` | signed in | server total + per-item verdicts, availability, methods |
-| `POST payments` | signed in | create/resume; 201 new, 200 same key (an intent another call is still submitting answers `status: created`, `confirmation: null`); 409 `payment_amount_changed` / `reference_not_payable` / `payments_unavailable` / `idempotency_key_reused`; 502 provider did not answer (retry with the same key); 503 quote unavailable |
+| `POST payments` | signed in | create/resume; 201 new, 200 same key (an intent another call is still submitting answers `status: created`, `confirmation: null`); 409 `payment_amount_changed` / `reference_not_payable` (a quote refused an item: `params.items`; another payment holds a reference: `params.reason` `payment_in_progress` \| `paid`) / `payments_unavailable` / `idempotency_key_reused`; 502 provider did not answer (retry with the same key); 503 quote unavailable |
 | `GET payments` | signed in | own payments; filters below |
 | `GET payments/{id}[?refresh=true]` | payer or view capability | detail; `refresh` measures the provider first (throttled) |
 | `GET payments/scope?scope_key=` | view capability | filters `status`, `method`, `settlement_status`, `created_from`, `created_to`, `min_amount_minor`, `max_amount_minor`, `payer_id`, `reference_type`, `reference_key`, `facet=key:value` (repeatable), `needs_review`; `ordering` (`created_at`, `amount_minor`, `status`, `succeeded_at`, `-` for desc); `limit`/`offset` |
