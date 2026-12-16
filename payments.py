@@ -883,8 +883,9 @@ def _reclaim(payment) -> None:
                     raise
                 logger.error(
                     "billing: payment %s succeeded late; reference %s:%s is being claimed "
-                    "by another payment (lock wait timed out) — left with it, a person "
-                    "reconciles the pair", payment.pk, ref_type, ref_key)
+                    "by another payment (lock wait lost: %s) — left with it, a person "
+                    "reconciles the pair", payment.pk, ref_type, ref_key,
+                    type(exc.__cause__).__name__)
                 break
             if claimed:
                 break
