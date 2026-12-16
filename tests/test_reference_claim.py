@@ -512,7 +512,8 @@ def test_the_backfill_survives_a_claim_taken_meanwhile(setup, monkeypatch):
     SQLite keeps the half-written conflict)."""
     host.add_invoice("inv-1", scope=host.SCOPE_B)
     host.add_invoice("inv-2", scope=host.SCOPE_B)
-    first, _ = _create(payer="u-1", key="k-a")
+    host.add_invoice("inv-3", scope=host.SCOPE_B)
+    first, _ = _create(payer="u-1", keys=("inv-1", "inv-3"), key="k-a")
     later, _ = _create(payer="u-2", keys=("inv-2",), key="k-b")
     _claims().all().delete()
     other = Payment.objects.create(
@@ -521,15 +522,16 @@ def test_the_backfill_survives_a_claim_taken_meanwhile(setup, monkeypatch):
     real = payments._insert_claim
 
     def racing(payment, ref_type, ref_key):
-        if payment.pk == first.pk:
+        if payment.pk == first.pk and ref_key == "inv-1":
             _claims().create(reference_type=ref_type, reference_key=ref_key, payment=other)
         return real(payment, ref_type, ref_key)
 
     Payment.objects.filter(pk=later.pk).update(created_at=timezone.now() + timedelta(seconds=1))
     monkeypatch.setattr(payments, "_insert_claim", racing)
     out = _backfill()
-    assert "claimed it meanwhile" in out and "claimed 1, contested 1" in out
-    assert set(_claims().values_list("reference_key", "payment_id")) == {("inv-2", later.pk)}
+    assert "claimed it meanwhile" in out and "claimed 2, contested 1" in out
+    assert set(_claims().values_list("reference_key", "payment_id")) == {
+        ("inv-3", first.pk), ("inv-2", later.pk)}
 
 
 def test_the_backfill_rechecks_a_payment_that_ended_meanwhile(setup, monkeypatch):

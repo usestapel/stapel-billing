@@ -770,8 +770,10 @@ def _paid_on(ref_type: str, ref_key: str) -> bool:
 def _reclaim(payment) -> None:
     """A payment that ended unpaid turned out paid (a late success): take its
     references back, under its row lock (held by the caller), each INSERT
-    in its own savepoint. A claim whose holder ended is collected once; a
-    reference another live or paid payment holds stays with it — the late
+    in its own savepoint. A claim whose holder ended is collected once (its
+    own, if an older release never released it, is collected and taken
+    again: the payment is not paid yet as committed); a reference another
+    live or paid payment holds stays with it — the late
     success is flagged for a person, and that payment as a repeat when it
     succeeds."""
     pairs = sorted(set(payment.items.values_list("reference_type", "reference_key")))
@@ -784,21 +786,12 @@ def _reclaim(payment) -> None:
                     _insert_claim(payment, ref_type, ref_key)
                 break
             except IntegrityError:
-                if _holds_claim(payment, ref_type, ref_key):
-                    break
                 if _claim_holder_verdict(ref_type, ref_key):
                     logger.error(
                         "billing: payment %s succeeded late; reference %s:%s is held by "
                         "another payment — left with it, a person reconciles the pair",
                         payment.pk, ref_type, ref_key)
                     break
-
-
-def _holds_claim(payment, ref_type: str, ref_key: str) -> bool:
-    from .models import PaymentReferenceClaim
-
-    return PaymentReferenceClaim.objects.filter(
-        reference_type=ref_type, reference_key=ref_key, payment_id=payment.pk).exists()
 
 
 def _release_claims(payment) -> None:
