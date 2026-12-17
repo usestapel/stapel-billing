@@ -42,6 +42,10 @@ SESSION = "plan_checkout_session"
 #: A session row outlives the session's lifetime by this much (seconds).
 GRACE = 600
 
+#: The default ``CHECKOUT_LEASE_SECONDS``: above one provider call's worst
+#: case with the SDK's own retries (3 x 80 s at stripe-python 11).
+LEASE_SECONDS = 300
+
 SUB = sid("sub", "checkout-row")
 CUS = sid("cus", "checkout-row")
 
@@ -399,15 +403,35 @@ class TestTheLease:
         resp = buy(authed_client)
         assert_refused(resp, reason="checkout_in_progress", resolution="retry",
                        status=None)
-        assert 1 <= int(resp["Retry-After"]) <= 90
+        assert LEASE_SECONDS - 5 <= int(resp["Retry-After"]) <= LEASE_SECONDS + 1
         assert STATE.creates == []
         assert rows(LEASE) == [str(user.pk)]
+
+    def test_the_default_lease_outlasts_one_sdk_call(self, settings):
+        from stapel_billing.conf import DEFAULTS
+
+        assert DEFAULTS["CHECKOUT_LEASE_SECONDS"] == LEASE_SECONDS
+        assert services._plan_checkout_lease_seconds() == LEASE_SECONDS
+        settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "CHECKOUT_LEASE_SECONDS": None}
+        billing_settings.reload()
+        assert services._plan_checkout_lease_seconds() == LEASE_SECONDS
+
+    def test_a_lease_younger_than_the_default_still_refuses(self, authed_client, user):
+        held = ProviderGrant.objects.create(
+            provider=LOCAL, scope=LEASE, external_id=str(user.pk))
+        ProviderGrant.objects.filter(pk=held.pk).update(
+            created_at=timezone.now() - timedelta(seconds=LEASE_SECONDS - 30))
+        resp = buy(authed_client)
+        assert_refused(resp, reason="checkout_in_progress", resolution="retry",
+                       status=None)
+        assert 1 <= int(resp["Retry-After"]) <= 31
+        assert STATE.creates == []
 
     def test_a_stale_lease_is_collected(self, authed_client, user):
         stale = ProviderGrant.objects.create(
             provider=LOCAL, scope=LEASE, external_id=str(user.pk))
         ProviderGrant.objects.filter(pk=stale.pk).update(
-            created_at=timezone.now() - timedelta(seconds=91))
+            created_at=timezone.now() - timedelta(seconds=LEASE_SECONDS + 1))
         assert buy(authed_client).status_code == 200
         assert len(STATE.creates) == 1
         assert rows(LEASE) == []
@@ -756,7 +780,7 @@ class TestHousekeeping:
         ProviderGrant.objects.filter(pk=old_session.pk).update(
             created_at=now - timedelta(seconds=24 * 3600 + GRACE + 1))
         ProviderGrant.objects.filter(pk=stale_lease.pk).update(
-            created_at=now - timedelta(seconds=91))
+            created_at=now - timedelta(seconds=LEASE_SECONDS + 1))
 
         with django_assert_num_queries(1):
             assert services._drop_abandoned_plan_checkout_rows() == 2

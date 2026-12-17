@@ -1540,6 +1540,15 @@ the provider is asked and its id is in the provider key, so a transport
 retry inside phase 2 gets the same session. There is no replay across
 requests; a second click creates a new session and expires the first.
 
+**One provider call per user at a time, for requests faster than the
+lease.** `CHECKOUT_LEASE_SECONDS` defaults to 300: one call takes up to
+~242 s at stripe-python 11 (3 attempts x 80 s timeout, plus backoff),
+and phase 2 expires each open session before the create, each expiry a
+call of its own. A request still in phase 2 when its lease ages out has
+it collected by the next request, which creates its own session; the slow
+request then finds its lease gone in phase 3, expires the session it
+created and answers `checkout_in_progress` without its URL.
+
 `checkout.session.completed` of a plan deletes that session's row (the
 grant never depends on it). A user's next plan checkout deletes their
 session rows past the lifetime and their stale lease; `erase_subject`

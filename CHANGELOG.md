@@ -166,7 +166,10 @@ error from 0.30.0).
   no new session is created (`checkout_in_progress`, `retry`) and the
   webhook grants what was paid.
 - Two concurrent plan checkouts of one user ask the provider once; the
-  other answers `checkout_in_progress`.
+  other answers `checkout_in_progress`. This holds for a request faster
+  than `CHECKOUT_LEASE_SECONDS`: a slower one's lease is collected by the
+  next request, which creates its own session; the slow request then
+  expires the session it created and does not return its URL.
 - `CheckoutView` opts out of `ATOMIC_REQUESTS`. `services.create_checkout_session`
   called inside a database transaction still works and logs a WARNING;
   from 0.30.0 it raises.
@@ -184,8 +187,10 @@ error from 0.30.0).
   (`expired` / `already_expired` / `paid`, `ProviderUnavailable` when the
   provider did not answer); the default answers `expired` and does nothing.
   `StripeProvider` implements both.
-- Settings `CHECKOUT_LEASE_SECONDS` (90) and `CHECKOUT_SESSION_TTL_SECONDS`
-  (unset: the provider's 24 hours; held to 1800..86400).
+- Settings `CHECKOUT_LEASE_SECONDS` (300) and `CHECKOUT_SESSION_TTL_SECONDS`
+  (unset: the provider's 24 hours; held to 1800..86400). One provider call
+  takes up to ~242 s at stripe-python 11 (3 attempts x 80 s, plus backoff);
+  the expiry of each open session runs before the create.
 - W115: plans are sold and neither `PORTAL_RETURN_URL` nor `FRONTEND_URL`
   is set.
 - A user's next plan checkout deletes their open-session rows past the

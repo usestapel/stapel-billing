@@ -48,9 +48,13 @@ DEFAULTS = {
     "CHECKOUT_CANCEL_URL": "",
     "PORTAL_RETURN_URL": "",
     # A plan checkout holds a per-user lease while it asks the provider for
-    # a session; a lease older than this is a crashed request's and is
-    # collected. Keep it above the provider SDK's request timeout.
-    "CHECKOUT_LEASE_SECONDS": 90,
+    # a session; a lease older than this is taken for a crashed request's
+    # and collected. One provider call can take up to ~242 s at
+    # stripe-python 11 (3 attempts x 80 s timeout, plus backoff), and the
+    # expiry of each open session runs before the create, so a request can
+    # outlive the lease: then a second request may create a session, and
+    # the slow one expires its own and does not return its URL.
+    "CHECKOUT_LEASE_SECONDS": 300,
     # Lifetime of a plan checkout session at the provider, in seconds
     # (1800 to 86400). None: the provider's default (24 hours at Stripe).
     "CHECKOUT_SESSION_TTL_SECONDS": None,

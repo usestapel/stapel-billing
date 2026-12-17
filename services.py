@@ -2119,7 +2119,10 @@ def _setting_seconds(key: str, default: Optional[int]) -> Optional[int]:
 
 
 def _plan_checkout_lease_seconds() -> int:
-    return max(1, _setting_seconds("CHECKOUT_LEASE_SECONDS", 90))
+    from .conf import DEFAULTS
+
+    default = DEFAULTS["CHECKOUT_LEASE_SECONDS"]
+    return max(1, _setting_seconds("CHECKOUT_LEASE_SECONDS", default))
 
 
 def _plan_checkout_session_ttl() -> Optional[int]:
