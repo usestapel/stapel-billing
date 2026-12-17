@@ -224,6 +224,18 @@ class TestRequestedBefore:
 
         assert len(notifier.of(LETTER)) == 1
 
+    def test_every_request_for_one_loser_carries_the_same_dedup_key(
+        self, api_client, user, remote_notifications, notifier,
+        django_capture_on_commit_callbacks,
+    ):
+        duplicate(api_client, user, django_capture_on_commit_callbacks, seed="dedup")
+        cutoff = timezone.now().isoformat()
+
+        call_command("billing_request_duplicate_notices", "--requested-before", cutoff)
+
+        first, again = notifier.of(LETTER)
+        assert first["dedup_key"] == again["dedup_key"] == f"{LETTER}:{A}"
+
     def test_a_cutoff_in_the_future_is_refused(self, remote_notifications):
         later = (timezone.now() + timedelta(minutes=5)).isoformat()
         with pytest.raises(CommandError):

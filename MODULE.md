@@ -1491,7 +1491,12 @@ check`. After the upgrade, `manage.py billing_request_duplicate_notices
 with no claim), under a fresh claim, so a second run requests nothing.
 When stapel-notifications runs as another service this process cannot see
 its registry and the claims were taken: pass `--requested-before <when the
-upgrade went live>` (a past moment) to request those again, once.
+upgrade went live>` (a past moment) to request those again, once. Every
+request for one letter carries `dedup_key = billing.duplicate_subscription:<loser>`,
+so stapel-notifications delivers at most one per window
+(`DEDUP_DEFAULT_TTL`, 24 h by default). Its intake claims the key before it
+looks the type up, so a request it dropped holds the key for that window:
+re-request at least one window after the dropped requests.
 
 **What a person does.** `manage.py billing_report_duplicate_subscriptions
 [--json] [--offline] [--dry-run]` (read-only) lists: subscription ids on a

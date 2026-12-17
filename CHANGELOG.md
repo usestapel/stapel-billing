@@ -66,7 +66,11 @@ error from 0.30.0).
     `manage.py billing_request_duplicate_notices` requests every letter
     still owed, once. When stapel-notifications is another service, this
     library cannot see its registry: pass
-    `--requested-before <when the upgrade went live>`;
+    `--requested-before <when the upgrade went live>`, at least 24 hours
+    (stapel-notifications' `DEDUP_DEFAULT_TTL`) after the dropped requests:
+    every request for one letter carries the same `dedup_key`
+    (`billing.duplicate_subscription:<loser>`), stapel-notifications
+    delivers one per key and window, and a dropped request holds its key;
   - leaves a review row; `manage.py check --database default` (and `migrate`)
     report unresolved ones as W112 until
     `services.resolve_duplicate_subscription(...)` is called. `actor` is the
