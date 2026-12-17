@@ -1,7 +1,8 @@
 """Plan checkouts racing on a real PostgreSQL, two connections each.
 
-Two requests of one user serialise on the subscription row lock; the
-second finds the lease and is refused, so the provider is asked once. A row
+Two or eight requests of one user serialise on the subscription row lock;
+the first takes the lease and the rest are refused, so the provider is
+asked once, with ``ATOMIC_REQUESTS`` off or on. A row
 lock held elsewhere longer than ``PAYMENT_CLAIM_LOCK_TIMEOUT_MS`` makes the
 request lose its lock wait twice: 409, nothing written, nobody asked. The
 lock-order recorder (tests/lock_order.py) watches every transaction.
@@ -90,6 +91,73 @@ def test_two_concurrent_plan_checkouts_ask_the_provider_once(django_user_model,
                 .values_list("external_id", flat=True)) == [f"{user.pk}:{won['session_id']}"]
     assert not ProviderGrant.objects.filter(scope=LEASE).exists()
     assert Subscription.objects.filter(user=user).count() == 1
+
+
+def _buyer_with_retry_after(user):
+    def post():
+        client = APIClient()
+        client.force_authenticate(user=user)
+        resp = client.post(CHECKOUT_URL, {"plan": "pro"}, format="json")
+        return resp.status_code, resp.json(), resp.get("Retry-After")
+    return post
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("buyers", [2, 8])
+@pytest.mark.parametrize("atomic_requests", [False, True])
+def test_concurrent_plan_checkouts_of_one_user_ask_the_provider_once(
+    django_user_model, buyers, atomic_requests
+):
+    assert connection.vendor == "postgresql"
+    before = {alias: connections[alias].settings_dict.get("ATOMIC_REQUESTS", False)
+              for alias in connections}
+    for alias in connections:
+        connections[alias].settings_dict["ATOMIC_REQUESTS"] = atomic_requests
+    try:
+        user = django_user_model.objects.create_user(username=f"racer{buyers}", password="x")
+        STATE.on_create = lambda: time.sleep(0.7)
+        results, errors = _run_together([_buyer_with_retry_after(user)
+                                         for _ in range(buyers)])
+    finally:
+        for alias, value in before.items():
+            connections[alias].settings_dict["ATOMIC_REQUESTS"] = value
+
+    assert errors == [None] * buyers
+    assert len(STATE.creates) == 1
+    assert not STATE.creates[0]["in_transaction"]
+    assert sorted(status for status, _, _ in results) == [200] + [409] * (buyers - 1), results
+    for status, body, retry_after in results:
+        if status == 409:
+            assert body["localizable_error"] == REFUSED
+            assert body["params"]["reason"] == "checkout_in_progress"
+            assert body["params"]["resolution"] == "retry"
+            assert int(retry_after) >= 1
+        else:
+            assert retry_after is None
+    assert not ProviderGrant.objects.filter(provider=LOCAL, scope=LEASE).exists()
+    assert ProviderGrant.objects.filter(provider=LOCAL, scope=SESSION).count() == 1
+    assert Subscription.objects.filter(user=user).count() == 1
+
+
+@needs_postgres
+@pytest.mark.django_db(transaction=True)
+def test_a_failed_create_gives_the_lease_back_for_the_next_request(django_user_model):
+    assert connection.vendor == "postgresql"
+    user = django_user_model.objects.create_user(username="failed-create", password="x")
+
+    def provider_error():
+        raise RuntimeError("provider answered 500")
+
+    STATE.on_create = provider_error
+    client = APIClient(raise_request_exception=False)
+    client.force_authenticate(user=user)
+    assert client.post(CHECKOUT_URL, {"plan": "pro"}, format="json").status_code >= 500
+    assert not ProviderGrant.objects.filter(provider=LOCAL, scope=LEASE).exists()
+
+    STATE.on_create = None
+    assert client.post(CHECKOUT_URL, {"plan": "pro"}, format="json").status_code == 200
+    assert len(STATE.creates) == 2
 
 
 @needs_postgres
