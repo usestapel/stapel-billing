@@ -30,9 +30,10 @@ consumes is indistinguishable from an owner that emits nothing:
   answer for the other (``stapel_core.lifecycle.E001``). Routed through
   ``services.merge_wallets``, so the wallet's invariants have one
   implementation here too.
-* ``payment.completed`` / ``payment.failed`` / ``subscription.changed`` —
-  the receipt, the declined-card notice, and the "your plan will not renew"
-  notice. See :mod:`stapel_billing.notifications` for why the subscriber
+* ``payment.completed`` / ``payment.failed`` / ``subscription.changed`` /
+  ``subscription.duplicate_detected`` — the receipt, the declined-card
+  notice, the "your plan will not renew" notice and the "you had two
+  subscriptions, this one continues" notice. See :mod:`stapel_billing.notifications` for why the subscriber
   belongs in this library and the template belongs upstream in
   stapel-notifications.
 
@@ -193,10 +194,29 @@ def _claim_and_send(*, scope: str, external_id, notification_type, user_id, vari
     was not. Between the two there is a window in which a process death
     loses the letter — small, and the alternative (publish first, claim
     after) loses the idempotency this task exists to provide.
+
+    No claim is taken for a type stapel-notifications in this process does
+    not register: it would accept the request and drop it, and the claim
+    would then say a letter went out. The letter stays owed, and for
+    ``billing.duplicate_subscription`` ``manage.py
+    billing_request_duplicate_notices`` requests it once the type is
+    registered. Returning (not raising) keeps the bus from redelivering a
+    fact that cannot succeed before an upgrade.
     """
     from .models import ProviderGrant
-    from .notifications import _send
+    from .notifications import _send, types_not_registered_here
     from .services import claim_provider_object
+
+    if types_not_registered_here((notification_type,)):
+        logger.error(
+            "%s for %s NOT requested: stapel-notifications in this process "
+            "does not register the type and would drop it. No send-once "
+            "claim is taken; register the type (upgrade stapel-notifications), "
+            "then manage.py billing_request_duplicate_notices requests the "
+            "duplicate-subscription letters still owed.",
+            notification_type, external_id,
+        )
+        return False
 
     if not claim_provider_object(
         scope=scope,
@@ -402,10 +422,158 @@ def handle_subscription_ending_notification(event):
     )
 
 
+@on_action("subscription.duplicate_detected")
+def handle_duplicate_subscription_notification(event):
+    """Tell the customer which of their two subscriptions continues.
+
+    Once per duplicate found at a paid checkout (keyed on the subscription
+    that does not stay): which plan continues, and that the other one's
+    renewal is being turned off (it will not renew). It claims no refund —
+    returning the overlap is a person's step until a later release — and no
+    credit. A duplicate found at a renewal gets no letter: that payment
+    granted nothing and there may be no plan that continues. Without this
+    letter a customer whose lower-plan purchase lost to the higher plan goes
+    on paying the higher price against their latest action. A host that
+    replaces this subscriber sends its own.
+    """
+    from .models import ProviderGrant
+    from .notifications import (
+        TYPE_DUPLICATE_SUBSCRIPTION,
+        duplicate_subscription_variables,
+    )
+
+    payload = event.payload or {}
+    user_id = payload.get("user_id")
+    loser = payload.get("loser_subscription_id")
+    if not user_id or not loser:
+        logger.error(
+            "subscription.duplicate_detected without user_id/"
+            "loser_subscription_id (%s) — cannot address a letter",
+            getattr(event, "event_id", "?"),
+        )
+        return
+    if not payload.get("session_id"):
+        # Found at a renewal (rule ``unattached_renewal``, or ``unmeasured``
+        # from an invoice): that payment was booked without a grant and there
+        # may be no plan that continues, so the letter would not be true.
+        # No claim either; the review row and its ERROR line go to a person.
+        logger.info(
+            "subscription.duplicate_detected for %s (rule %s) found at a "
+            "renewal: no letter, a person decides",
+            loser, payload.get("rule"),
+        )
+        return
+    if _too_stale_to_send(
+        payload.get("detected_at"), what="subscription.duplicate_detected", ref=loser
+    ):
+        return
+    _claim_and_send(
+        scope=ProviderGrant.SCOPE_NOTIFY_DUPLICATE_SUBSCRIPTION,
+        external_id=loser,
+        notification_type=TYPE_DUPLICATE_SUBSCRIPTION,
+        user_id=user_id,
+        variables=duplicate_subscription_variables(payload),
+    )
+
+
+#: Outcomes of :func:`_request_owed_duplicate_notices`, per recorded duplicate.
+NOTICE_REQUESTED = "requested"
+NOTICE_WOULD_REQUEST = "would_request"
+NOTICE_ALREADY_REQUESTED = "already_requested"
+NOTICE_TYPE_NOT_REGISTERED = "type_not_registered"
+NOTICE_REFUSED = "refused"
+NOTICE_NOT_OWED = "not_owed"
+
+
+def _request_owed_duplicate_notices(*, requested_before=None, dry_run: bool = False) -> list:
+    """Request the duplicate-subscription letters still owed. Idempotent.
+
+    Owed: a duplicate the library found at a paid checkout (not one found at
+    a renewal, which gets no letter, nor one a person recorded by hand —
+    that person tells the customer) with no send-once claim, which is
+    what the subscriber leaves when stapel-notifications in its process did
+    not register the type. With *requested_before* (a past moment, e.g. when
+    a stapel-notifications that registers the type was deployed as another
+    service), a claim taken before it is treated as owed too: such a request
+    was accepted by the bus and dropped. Each letter is re-requested under a
+    fresh claim taken now, so running this again with the same moment
+    requests nothing twice.
+
+    Returns ``(loser_subscription_id, user_id, outcome)`` tuples.
+    """
+    from django.db import transaction
+
+    from .models import ProviderGrant
+    from .notifications import (
+        TYPE_DUPLICATE_SUBSCRIPTION,
+        duplicate_subscription_variables,
+        types_not_registered_here,
+    )
+    from .services import _duplicate_letter_payload
+
+    scope = ProviderGrant.SCOPE_NOTIFY_DUPLICATE_SUBSCRIPTION
+    claimed = dict(
+        ProviderGrant.objects.filter(
+            provider=ProviderGrant.PROVIDER_NOTIFY, scope=scope
+        ).values_list("external_id", "created_at")
+    )
+    unregistered = bool(types_not_registered_here((TYPE_DUPLICATE_SUBSCRIPTION,)))
+    results = []
+    reviews = ProviderGrant.objects.filter(
+        provider=ProviderGrant.PROVIDER_LOCAL,
+        scope=ProviderGrant.SCOPE_DUPLICATE_SUBSCRIPTION,
+    ).order_by("created_at", "external_id")
+    for review in reviews:
+        loser = review.external_id
+        claimed_at = claimed.get(loser)
+        stale_claim = (
+            claimed_at is not None
+            and requested_before is not None
+            and claimed_at < requested_before
+        )
+        if claimed_at is not None and not stale_claim:
+            continue
+        payload = _duplicate_letter_payload(loser, review.created_at)
+        if payload is None:
+            results.append((loser, None, NOTICE_NOT_OWED))
+            continue
+        user_id = payload["user_id"]
+        if unregistered:
+            results.append((loser, user_id, NOTICE_TYPE_NOT_REGISTERED))
+            continue
+        if dry_run:
+            results.append((loser, user_id, NOTICE_WOULD_REQUEST))
+            continue
+        try:
+            with transaction.atomic():
+                if stale_claim:
+                    ProviderGrant.objects.filter(
+                        provider=ProviderGrant.PROVIDER_NOTIFY,
+                        scope=scope,
+                        external_id=loser,
+                        created_at__lt=requested_before,
+                    ).delete()
+                sent = _claim_and_send(
+                    scope=scope,
+                    external_id=loser,
+                    notification_type=TYPE_DUPLICATE_SUBSCRIPTION,
+                    user_id=user_id,
+                    variables=duplicate_subscription_variables(payload),
+                )
+        except NotificationNotQueued:
+            results.append((loser, user_id, NOTICE_REFUSED))
+            continue
+        results.append(
+            (loser, user_id, NOTICE_REQUESTED if sent else NOTICE_ALREADY_REQUESTED)
+        )
+    return results
+
+
 __all__ = [
     "handle_user_merged",
     "handle_payment_completed_notification",
     "handle_payment_failed_notification",
     "handle_subscription_ending_notification",
+    "handle_duplicate_subscription_notification",
     "NotificationNotQueued",
 ]

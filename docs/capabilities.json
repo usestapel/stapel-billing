@@ -526,6 +526,12 @@
       ]
     },
     {
+      "name": "measure_subscription",
+      "kind": "gate_function",
+      "path": "stapel_billing.services.measure_subscription",
+      "intent": "Re-read one provider subscription for a decision (measured / missing / unavailable / unsupported); never writes or raises. Decide on it, not on reconcile_subscriptions, which stamps the clock."
+    },
+    {
       "name": "merge_idempotency_key",
       "kind": "gate_function",
       "path": "stapel_billing.services.merge_idempotency_key",
@@ -613,6 +619,12 @@
       "intent": "Report every wallet whose cached balance disagrees with the lots it summarises. Read-only on purpose: a balance rewritten to match destroys the evidence that something wrote it from outside this module."
     },
     {
+      "name": "record_duplicate_subscription",
+      "kind": "gate_function",
+      "path": "stapel_billing.services.record_duplicate_subscription",
+      "intent": "Record an orphan subscription by hand before refunding it: no debt on its refunds, then cancelled hourly."
+    },
+    {
       "name": "release",
       "kind": "factory",
       "path": "stapel_billing.services.release",
@@ -641,6 +653,12 @@
       "kind": "factory",
       "path": "stapel_billing.services.resolve_account",
       "intent": "Turn what an operator typed — a primary key or an e-mail — into the account they meant, raising rather than returning None when nothing or more than one thing matches. Use it in any manual path that names an account, so a grant cannot land on nobody or on the wrong one of two rows."
+    },
+    {
+      "name": "resolve_duplicate_subscription",
+      "kind": "gate_function",
+      "path": "stapel_billing.services.resolve_duplicate_subscription",
+      "intent": "Close a duplicate's review once the overlap is refunded (clears W112)."
     },
     {
       "name": "simulate_checkout_completed",
@@ -696,6 +714,12 @@
       "kind": "gate_function",
       "path": "stapel_billing.tasks.reconcile_wallets",
       "intent": "Daily task over reconcile_wallet_balances: logs at ERROR every wallet whose balance cache no longer matches its lots — how a deployment learns something wrote Wallet.balance directly."
+    },
+    {
+      "name": "settle_plan_checkouts",
+      "kind": "gate_function",
+      "path": "stapel_billing.tasks.settle_plan_checkouts",
+      "intent": "Hourly retry of a duplicate subscription's cancel the provider has not confirmed; wire via get_billing_beat_schedule."
     }
   ],
   "operations_total": 21,

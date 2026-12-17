@@ -99,11 +99,18 @@ logger = logging.getLogger(__name__)
 TYPE_PAYMENT_SUCCEEDED = "billing.payment_succeeded"
 TYPE_PAYMENT_FAILED = "billing.payment_failed"
 TYPE_SUBSCRIPTION_ENDING = "billing.subscription_ending"
+#: Which of two subscriptions continues, and that the other one's renewal is
+#: being turned off. It promises no refund (a person returns the overlap) and
+#: no credit. Not registered by stapel-notifications up to
+#: 0.34.1, which drops the request after the bus accepted it: see
+#: :func:`types_not_registered_here` and W114.
+TYPE_DUPLICATE_SUBSCRIPTION = "billing.duplicate_subscription"
 
 REQUESTED_TYPES = (
     TYPE_PAYMENT_SUCCEEDED,
     TYPE_PAYMENT_FAILED,
     TYPE_SUBSCRIPTION_ENDING,
+    TYPE_DUPLICATE_SUBSCRIPTION,
 )
 
 #: Symbols for the currencies this library's own catalogue can be priced in,
@@ -289,6 +296,32 @@ def billing_page_url() -> str:
     return (billing_settings.BILLING_PAGE_URL or "").strip()
 
 
+def types_not_registered_here(types=REQUESTED_TYPES) -> list[str] | None:
+    """The *types* that stapel-notifications in this process does not register.
+
+    stapel-notifications drops a request of a type it does not register,
+    with an ERROR on its side, after the bus has accepted it: nothing here
+    would learn that the letter went nowhere. ``None`` means this process
+    cannot tell — stapel-notifications is not importable here (it may run
+    as another service) or its registry could not be read.
+    """
+    import importlib
+
+    try:
+        module = importlib.import_module("stapel_notifications")
+    except ImportError:
+        return None
+    try:
+        registered = set(module.registered_types())
+    except Exception as exc:  # noqa: BLE001 — "cannot tell" is the answer
+        logger.warning(
+            "could not read stapel-notifications' registered types: %s: %s",
+            type(exc).__name__, exc,
+        )
+        return None
+    return [name for name in types if name not in registered]
+
+
 def _send(notification_type: str, *, user_id, variables: dict) -> bool:
     """Publish one notification request. False means it did not go out.
 
@@ -394,6 +427,27 @@ def _humanise_decline(reason: str) -> str:
     if "_" in reason and " " not in reason.strip():
         return ""
     return reason.strip()
+
+
+def duplicate_subscription_variables(payload: dict) -> dict:
+    """Template variables for a ``subscription.duplicate_detected`` fact.
+
+    A name is absent when the fact does not know the plan:
+    ``kept_item_name`` when no subscription of the customer continues (an
+    orphan found at its renewal), ``loser_item_name`` when nothing recorded
+    which plan the orphan was bought for.
+    """
+    variables = {}
+    for key, slug in (
+        ("kept_item_name", payload.get("kept_plan")),
+        ("loser_item_name", payload.get("loser_plan")),
+    ):
+        if slug:
+            variables[key] = item_label(plan=slug)
+    manage_url = billing_page_url()
+    if manage_url:
+        variables["manage_url"] = manage_url
+    return variables
 
 
 def subscription_ending_variables(payload: dict) -> dict | None:
