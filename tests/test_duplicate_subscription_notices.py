@@ -236,6 +236,52 @@ class TestRequestedBefore:
         first, again = notifier.of(LETTER)
         assert first["dedup_key"] == again["dedup_key"] == f"{LETTER}:{A}"
 
+    def test_a_claim_taken_after_the_cutoff_by_a_second_run_is_not_deleted(
+        self, api_client, user, remote_notifications, notifier, monkeypatch,
+        django_capture_on_commit_callbacks,
+    ):
+        """The run's snapshot says stale; the row it would delete is a newer one."""
+        from stapel_billing.actions import _request_owed_duplicate_notices
+
+        duplicate(api_client, user, django_capture_on_commit_callbacks, seed="race")
+        old_claim = ProviderGrant.objects.get(provider=NOTIFY, scope=NOTIFY_DUP)
+        cutoff = timezone.now()
+        real_payload = services._duplicate_letter_payload
+
+        def a_second_run_requests_it_meanwhile(loser, recorded_at):
+            ProviderGrant.objects.filter(pk=old_claim.pk).delete()
+            ProviderGrant.objects.create(provider=NOTIFY, scope=NOTIFY_DUP, external_id=loser)
+            return real_payload(loser, recorded_at)
+
+        monkeypatch.setattr(services, "_duplicate_letter_payload",
+                            a_second_run_requests_it_meanwhile)
+
+        results = _request_owed_duplicate_notices(requested_before=cutoff)
+
+        assert [outcome for _, _, outcome in results] == ["already_requested"]
+        assert len(notifier.of(LETTER)) == 1
+        (claim,) = ProviderGrant.objects.filter(provider=NOTIFY, scope=NOTIFY_DUP)
+        assert claim.pk != old_claim.pk and claim.created_at >= cutoff
+
+    def test_a_claim_newer_than_the_cutoff_is_skipped_before_any_delete(
+        self, api_client, user, remote_notifications, notifier,
+        django_capture_on_commit_callbacks,
+    ):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from stapel_billing.actions import _request_owed_duplicate_notices
+
+        cutoff = timezone.now() - timedelta(minutes=1)
+        duplicate(api_client, user, django_capture_on_commit_callbacks, seed="newer")
+
+        with CaptureQueriesContext(connection) as queries:
+            results = _request_owed_duplicate_notices(requested_before=cutoff)
+
+        assert results == []
+        assert not [q for q in queries if q["sql"].lstrip().upper().startswith("DELETE")]
+        assert len(notifier.of(LETTER)) == 1 and letter_claims() == [A]
+
     def test_a_cutoff_in_the_future_is_refused(self, remote_notifications):
         later = (timezone.now() + timedelta(minutes=5)).isoformat()
         with pytest.raises(CommandError):
