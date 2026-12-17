@@ -2,13 +2,33 @@
 
 ## [Unreleased]
 
-No migration. Consumer edits: a hand-built beat schedule adds
-`billing-settle-plan-checkouts` (W113); stapel-notifications >= 0.34.2
-delivers `billing.duplicate_subscription`; a front end handles
-`409 error.409.plan_not_purchasable` on `POST checkout` by
-`params.resolution`; a host that calls `services.create_checkout_session`
-inside its own transaction moves the call out of it (a WARNING now, an
-error from 0.30.0).
+No migration. Consumer edits:
+
+- A host that sells plans and writes its beat schedule by hand adds the
+  entry `billing-settle-plan-checkouts` (task
+  `stapel_billing.tasks.settle_plan_checkouts`, hourly; W113 when it is
+  missing). `get_billing_beat_schedule()` includes it.
+- stapel-notifications >= 0.34.2 delivers `billing.duplicate_subscription`.
+  `manage.py billing_request_duplicate_notices --requested-before <ISO>`
+  is run no earlier than 24 hours after the requests a remote
+  stapel-notifications dropped (its `DEDUP_DEFAULT_TTL`; a dropped request
+  holds its `dedup_key` that long).
+- Front ends handle `409 error.409.plan_not_purchasable` on `POST checkout`
+  by `params.resolution` (`none`, `manage_payment`, `cancel_first`,
+  `retry`) and honour the `Retry-After` header of `retry`.
+- `services.create_checkout_session` with a plan called inside the
+  caller's own database transaction logs a WARNING now and raises from
+  0.30.0: call it outside one (`CheckoutView` already opts out of
+  `ATOMIC_REQUESTS`).
+- Set `PORTAL_RETURN_URL` or `FRONTEND_URL` when plans are sold (W115).
+- New settings `CHECKOUT_LEASE_SECONDS` (300) and
+  `CHECKOUT_SESSION_TTL_SECONDS` (unset: the provider's 24 hours). The
+  plan checkout's lock wait follows `PAYMENT_CLAIM_LOCK_TIMEOUT_MS`.
+- Third-party payment adapters may implement
+  `expire_checkout_session(session_id)` and set
+  `checkout_session_options = True` (then `create_checkout_session`
+  receives `idempotence_key` and `expires_in_seconds`); an adapter that
+  does neither keeps working with the five keywords it always got.
 
 ### Fixed — lock order of the credit and plan lane
 
