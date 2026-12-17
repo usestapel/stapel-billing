@@ -765,6 +765,43 @@ class TestHousekeeping:
         assert left == {young_session.pk, fresh_lease.pk}
         assert services._drop_abandoned_plan_checkout_rows() == 0
 
+    def test_the_hourly_task_drops_abandoned_rows_and_keeps_live_ones(self, user, caplog):
+        from stapel_billing.tasks import settle_plan_checkouts
+
+        now = timezone.now()
+        abandoned_session = ProviderGrant.objects.create(
+            provider=LOCAL, scope=SESSION, external_id=f"{user.pk}:{sid('cs', 'abandoned')}")
+        abandoned_lease = ProviderGrant.objects.create(
+            provider=LOCAL, scope=LEASE, external_id=str(user.pk))
+        live_session = ProviderGrant.objects.create(
+            provider=LOCAL, scope=SESSION, external_id=f"{user.pk}:{sid('cs', 'live')}")
+        live_lease = ProviderGrant.objects.create(
+            provider=LOCAL, scope=LEASE, external_id="another-user")
+        ProviderGrant.objects.filter(pk=abandoned_session.pk).update(
+            created_at=now - timedelta(seconds=24 * 3600 + GRACE + 1))
+        ProviderGrant.objects.filter(pk=abandoned_lease.pk).update(
+            created_at=now - timedelta(hours=1))
+
+        with caplog.at_level(logging.INFO, logger="stapel_billing.tasks"):
+            assert settle_plan_checkouts() == {"plan_checkout_rows_dropped": 2}
+
+        assert set(ProviderGrant.objects.values_list("pk", flat=True)) == {
+            live_session.pk, live_lease.pk}
+        assert [r.getMessage() for r in caplog.records if r.name == "stapel_billing.tasks"] == [
+            "settle_plan_checkouts: dropped 2 abandoned plan checkout row(s)"]
+
+    def test_a_host_that_sells_no_plans_runs_the_task_with_one_delete(
+        self, settings, django_assert_num_queries
+    ):
+        from stapel_billing.tasks import settle_plan_checkouts
+
+        settings.STAPEL_BILLING = {
+            **settings.STAPEL_BILLING, "PLANS": [], "PAYMENT_PROVIDER": None}
+        billing_settings.reload()
+        with django_assert_num_queries(2) as queries:
+            assert settle_plan_checkouts() == {}
+        assert queries.captured_queries[-1]["sql"].startswith("DELETE")
+
     def test_erasure_deletes_the_users_lease_and_session_rows_only(self, user,
                                                                      django_user_model):
         from stapel_billing.gdpr import erase_subject

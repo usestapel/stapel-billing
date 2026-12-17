@@ -2407,9 +2407,8 @@ def _drop_abandoned_plan_checkout_rows() -> int:
     """Delete session rows past their lifetime and leases past the lease time.
 
     One DELETE. Rows of a user who checks out again are already dropped by
-    that checkout; this is for users who never come back. Not scheduled in
-    this release: ``settle_plan_checkouts`` is held to one query when it
-    has nothing to settle. Returns the number of rows deleted.
+    that checkout; this is for users who never come back. Run hourly by
+    ``tasks.settle_plan_checkouts``. Returns the number of rows deleted.
     """
     now = timezone.now()
     deleted, _ = ProviderGrant.objects.filter(

@@ -312,11 +312,25 @@ def settle_plan_checkouts() -> dict:
     A duplicate is cancelled right after the commit that records it; this
     is the retry when that call failed or never ran (a crash between commit
     and call). Each one is measured first, so one that already ended is
-    confirmed without a second cancel. Returns a count per outcome.
-    """
-    from .services import _settle_duplicate_subscriptions
+    confirmed without a second cancel.
 
-    return _settle_duplicate_subscriptions()
+    Then the plan checkout's abandoned rows are dropped in one DELETE:
+    open-session rows past the session lifetime and leases past
+    ``CHECKOUT_LEASE_SECONDS``, left by users who never checked out again.
+
+    Returns a count per outcome, and ``plan_checkout_rows_dropped`` when
+    any row was dropped.
+    """
+    from .services import _drop_abandoned_plan_checkout_rows, _settle_duplicate_subscriptions
+
+    counts = _settle_duplicate_subscriptions()
+    dropped = _drop_abandoned_plan_checkout_rows()
+    if dropped:
+        logger.info(
+            "settle_plan_checkouts: dropped %s abandoned plan checkout row(s)", dropped
+        )
+        counts["plan_checkout_rows_dropped"] = dropped
+    return counts
 
 
 def poll_payments() -> dict:

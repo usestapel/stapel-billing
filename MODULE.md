@@ -1544,10 +1544,11 @@ requests; a second click creates a new session and expires the first.
 grant never depends on it). A user's next plan checkout deletes their
 session rows past the lifetime and their stale lease; `erase_subject`
 deletes the user's rows of both scopes. Rows of a user who never checks
-out again stay (at most a lease and a few session rows each):
+out again (at most a lease and a few session rows each):
 `services._drop_abandoned_plan_checkout_rows()` deletes them in one
-query, and is not scheduled because `settle_plan_checkouts` is held to
-one query when it has nothing to settle.
+DELETE, run hourly by `tasks.settle_plan_checkouts` (beat entry
+`billing-settle-plan-checkouts`) after its duplicate retries: two queries
+when there is nothing to do, on a host that sells no plans too.
 
 **Transactions.** `CheckoutView` opts out of `ATOMIC_REQUESTS` (its own
 `as_view`, like `StripeWebhookView`). Called inside a caller's transaction

@@ -190,7 +190,9 @@ error from 0.30.0).
   is set.
 - A user's next plan checkout deletes their open-session rows past the
   session lifetime and their stale lease; `erase_subject` deletes the
-  user's rows of both kinds.
+  user's rows of both kinds; the hourly `tasks.settle_plan_checkouts`
+  deletes those of users who never check out again (one DELETE; the task
+  now runs two queries when there is nothing to do).
 - The plan checkout's lock waits are bounded by
   `PAYMENT_CLAIM_LOCK_TIMEOUT_MS`, the reference payments' setting.
 
