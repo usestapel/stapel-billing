@@ -28,6 +28,7 @@
   "error.409.payment_not_refundable": "Вернуть можно только успешный платёж.",
   "error.409.payment_not_submitted": "Платёж ещё не передан платёжному провайдеру.",
   "error.409.payments_unavailable": "Онлайн-оплата для этого получателя недоступна.",
+  "error.409.plan_not_purchasable": "Этот тариф сейчас нельзя купить.",
   "error.409.reference_not_payable": "Одну или несколько позиций сейчас нельзя оплатить.",
   "error.409.refund_amount_invalid": "Сумма возврата превышает доступную к возврату.",
   "error.409.subscription_not_paid": "Нет платной подписки, которую можно отменить",

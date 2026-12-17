@@ -2,9 +2,35 @@
 
 ## [Unreleased]
 
-No migration. Consumer edits: a hand-built beat schedule adds
-`billing-settle-plan-checkouts` (W113); stapel-notifications >= <the release that registers the type>
-delivers `billing.duplicate_subscription`.
+No migration. Consumer edits:
+
+- A host that sells plans and writes its beat schedule by hand adds the
+  entry `billing-settle-plan-checkouts` (task
+  `stapel_billing.tasks.settle_plan_checkouts`, hourly; W113 when it is
+  missing). `get_billing_beat_schedule()` includes it.
+- stapel-notifications >= 0.34.2 delivers `billing.duplicate_subscription`.
+  `manage.py billing_request_duplicate_notices --requested-before <ISO>`
+  is run no earlier than 24 hours after the requests a remote
+  stapel-notifications dropped (its `DEDUP_DEFAULT_TTL`; a dropped request
+  holds its `dedup_key` that long). With stapel-notifications 0.34.3 and
+  later the wait is not needed: they free the key when nothing was
+  delivered. The minimum stays 0.34.2.
+- Front ends handle `409 error.409.plan_not_purchasable` on `POST checkout`
+  by `params.resolution` (`none`, `manage_payment`, `cancel_first`,
+  `retry`) and honour the `Retry-After` header of `retry`.
+- `services.create_checkout_session` with a plan called inside the
+  caller's own database transaction logs a WARNING now and raises from
+  0.30.0: call it outside one (`CheckoutView` already opts out of
+  `ATOMIC_REQUESTS`).
+- Set `PORTAL_RETURN_URL` or `FRONTEND_URL` when plans are sold (W115).
+- New settings `CHECKOUT_LEASE_SECONDS` (300) and
+  `CHECKOUT_SESSION_TTL_SECONDS` (unset: the provider's 24 hours). The
+  plan checkout's lock wait follows `PAYMENT_CLAIM_LOCK_TIMEOUT_MS`.
+- Third-party payment adapters may implement
+  `expire_checkout_session(session_id)` and set
+  `checkout_session_options = True` (then `create_checkout_session`
+  receives `idempotence_key` and `expires_in_seconds`); an adapter that
+  does neither keeps working with the five keywords it always got.
 
 ### Fixed — lock order of the credit and plan lane
 
@@ -51,7 +77,7 @@ delivers `billing.duplicate_subscription`.
     continues and that the other one's renewal is being turned off (no
     refund is promised: the overlap is returned by a person; nothing is said
     to be credited) with the notification `billing.duplicate_subscription`, delivered
-    by stapel-notifications >= <the release that registers the type> (0.34.1 and older accept
+    by stapel-notifications >= 0.34.2 (0.34.1 and older accept
     the request and drop it). A duplicate found at a renewal (rule
     `unattached_renewal`, or `unmeasured` from an invoice) gets no letter
     and no send-once claim: its payment is booked without a grant and there
@@ -62,7 +88,13 @@ delivers `billing.duplicate_subscription`.
     `manage.py billing_request_duplicate_notices` requests every letter
     still owed, once. When stapel-notifications is another service, this
     library cannot see its registry: pass
-    `--requested-before <when the upgrade went live>`;
+    `--requested-before <when the upgrade went live>`, at least 24 hours
+    (stapel-notifications' `DEDUP_DEFAULT_TTL`) after the dropped requests:
+    every request for one letter carries the same `dedup_key`
+    (`billing.duplicate_subscription:<loser>`), stapel-notifications
+    delivers one per key and window, and a dropped request holds its key
+    (stapel-notifications 0.34.3 and later free the key when nothing was
+    delivered, and the wait is not needed);
   - leaves a review row; `manage.py check --database default` (and `migrate`)
     report unresolved ones as W112 until
     `services.resolve_duplicate_subscription(...)` is called. `actor` is the
@@ -110,6 +142,11 @@ delivers `billing.duplicate_subscription`.
 - A refund, credit note or dispute of a recorded duplicate's payment takes
   back the unspent credits and opens no debt for the spent part
   (`claw_back_grant(..., suppress_debt=True)`).
+- The fact `subscription.duplicate_detected` of a duplicate found at a
+  renewal, and a duplicate letter requested later, name the user's
+  subscription as the one that continues only while it is paid and live
+  (`is_active`: an entitling status and a period not yet over); a row
+  cancelled or past its period names none.
 
 ### Added
 
@@ -123,6 +160,72 @@ delivers `billing.duplicate_subscription`.
   idempotent.
 - W114: stapel-notifications in this process does not register a type this
   library requests.
+
+### Changed — a plan checkout is refused while a plan renews
+
+- `POST checkout` with a `plan` answers **`409 error.409.plan_not_purchasable`**
+  before the provider is asked, when the caller's paid subscription will
+  renew. `params` (always all five keys):
+  - `reason`: `subscription_active` (renewing), `payment_past_due`
+    (renewing with an unpaid invoice: `past_due`, `unpaid`, `incomplete`,
+    `paused`), `checkout_in_progress` (another plan checkout of this user
+    is being created, or a previous session is being paid);
+  - `resolution`: `none` (already subscribed: refetch `GET subscription`,
+    show the current plan), `manage_payment` (offer the portal to pay the
+    open invoice), `cancel_first` (offer `POST subscription/cancel`, then
+    buy), `retry` (retry once after the `Retry-After` header, seconds);
+  - `plan` (the plan asked for), `status` and `current_period_end` (the
+    caller's paid subscription, `null` when there is none).
+- Not refused, as before: a credit package; a subscription set to end at
+  its period end (`cancel_at_period_end: true`, buying again is how a
+  customer comes back today); an ended subscription; a free row or a comp
+  period alone. A row in any status other than `active`/`trialing` with a
+  future period end is first re-read at the provider; a subscription the
+  provider cannot be asked about, does not know, or cannot re-read is
+  never refused. A measured status this library does not know counts as
+  live (a renewing one refuses as `payment_past_due`) and is logged at
+  ERROR.
+- A second plan checkout of one user expires the previous open plan
+  session before it creates a new one, so at most one is payable. When the
+  expiry gets no answer the new session is created anyway; when the
+  provider refuses it because the old session is complete or being paid,
+  no new session is created (`checkout_in_progress`, `retry`) and the
+  webhook grants what was paid.
+- Two concurrent plan checkouts of one user ask the provider once; the
+  other answers `checkout_in_progress`. This holds for a request faster
+  than `CHECKOUT_LEASE_SECONDS`: a slower one's lease is collected by the
+  next request, which creates its own session; the slow request then
+  expires the session it created and does not return its URL.
+- `CheckoutView` opts out of `ATOMIC_REQUESTS`. `services.create_checkout_session`
+  called inside a database transaction still works and logs a WARNING;
+  from 0.30.0 it raises.
+- Front ends: map `error.409.plan_not_purchasable` by `params.resolution`.
+  No route, axis or capability is added; `GET capabilities` is unchanged,
+  and a client reads an absent `capabilities.subscriptions` object as
+  every feature off.
+
+### Added — plan checkout seams
+
+- `PaymentProvider.checkout_session_options` (default `False`): a provider
+  that sets it receives `idempotence_key` and `expires_in_seconds` in
+  `create_checkout_session`; any other provider gets the five keywords it
+  always got. `PaymentProvider.expire_checkout_session(session_id)`
+  (`expired` / `already_expired` / `paid`, `ProviderUnavailable` when the
+  provider did not answer); the default answers `expired` and does nothing.
+  `StripeProvider` implements both.
+- Settings `CHECKOUT_LEASE_SECONDS` (300) and `CHECKOUT_SESSION_TTL_SECONDS`
+  (unset: the provider's 24 hours; held to 1800..86400). One provider call
+  takes up to ~242 s at stripe-python 11 (3 attempts x 80 s, plus backoff);
+  the expiry of each open session runs before the create.
+- W115: plans are sold and neither `PORTAL_RETURN_URL` nor `FRONTEND_URL`
+  is set.
+- A user's next plan checkout deletes their open-session rows past the
+  session lifetime and their stale lease; `erase_subject` deletes the
+  user's rows of both kinds; the hourly `tasks.settle_plan_checkouts`
+  deletes those of users who never check out again (one DELETE; the task
+  now runs two queries when there is nothing to do).
+- The plan checkout's lock waits are bounded by
+  `PAYMENT_CLAIM_LOCK_TIMEOUT_MS`, the reference payments' setting.
 
 ### Tests
 
@@ -139,6 +242,10 @@ delivers `billing.duplicate_subscription`.
   duplicate's checkout: one grant, one review row, one fact; two different
   sessions over one row: both granted, two losers, the kept one not among
   them).
+- `tests/test_plan_checkout.py` and the PostgreSQL races
+  `tests/test_plan_checkout_postgres.py` (two concurrent plan checkouts:
+  one provider call; a row lock held past the lock timeout: 409, nothing
+  written).
 
 ## [0.29.0] — 2026-12-17
 

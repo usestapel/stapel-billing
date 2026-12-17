@@ -1,6 +1,6 @@
 # Errors — Español
 
-`79` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.es.json`.
+`80` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.es.json`.
 
 | Código | Estado | Parámetros | Acción | Texto |
 |---|---|---|---|---|
@@ -67,6 +67,7 @@
 | `error.409.payment_not_refundable` | 409 | — | `verify` | Solo se puede reembolsar un pago completado. |
 | `error.409.payment_not_submitted` | 409 | — | `wait_and_retry` | El pago aún no ha llegado al proveedor. |
 | `error.409.payments_unavailable` | 409 | — | `contact_support` | El pago en línea no está disponible para este destinatario. |
+| `error.409.plan_not_purchasable` | 409 | — | `verify` | Este plan no se puede comprar en este momento. |
 | `error.409.reference_not_payable` | 409 | — | `verify` | Uno o más conceptos no se pueden pagar en este momento. |
 | `error.409.refund_amount_invalid` | 409 | — | `fix_input` | El importe del reembolso supera lo que aún se puede reembolsar. |
 | `error.409.subscription_not_paid` | 409 | — | `verify` | No hay ninguna suscripción de pago que cancelar |

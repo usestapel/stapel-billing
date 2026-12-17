@@ -185,7 +185,8 @@ def _too_stale_to_send(timestamp, *, what: str, ref) -> bool:
     return True
 
 
-def _claim_and_send(*, scope: str, external_id, notification_type, user_id, variables):
+def _claim_and_send(*, scope: str, external_id, notification_type, user_id, variables,
+                    dedup_key=None):
     """Claim, publish, and undo the claim if the publish did not happen.
 
     The ordering is the load-bearing part. Claiming first is what makes a
@@ -229,7 +230,7 @@ def _claim_and_send(*, scope: str, external_id, notification_type, user_id, vari
         )
         return False
 
-    if _send(notification_type, user_id=user_id, variables=variables):
+    if _send(notification_type, user_id=user_id, variables=variables, dedup_key=dedup_key):
         logger.info("%s queued for user %s (%s)", notification_type, user_id, external_id)
         return True
 
@@ -473,7 +474,21 @@ def handle_duplicate_subscription_notification(event):
         notification_type=TYPE_DUPLICATE_SUBSCRIPTION,
         user_id=user_id,
         variables=duplicate_subscription_variables(payload),
+        dedup_key=duplicate_letter_dedup_key(loser),
     )
+
+
+def duplicate_letter_dedup_key(loser) -> str:
+    """The ``dedup_key`` of every request for the letter about *loser*.
+
+    The same for the subscriber and for ``billing_request_duplicate_notices``,
+    so stapel-notifications delivers one of them within its window even when
+    a send-once claim was released or replaced in between (a commit failure
+    after the bus publish, a re-request with a cutoff set too late).
+    """
+    from .notifications import TYPE_DUPLICATE_SUBSCRIPTION
+
+    return f"{TYPE_DUPLICATE_SUBSCRIPTION}:{loser}"
 
 
 #: Outcomes of :func:`_request_owed_duplicate_notices`, per recorded duplicate.
@@ -559,6 +574,7 @@ def _request_owed_duplicate_notices(*, requested_before=None, dry_run: bool = Fa
                     notification_type=TYPE_DUPLICATE_SUBSCRIPTION,
                     user_id=user_id,
                     variables=duplicate_subscription_variables(payload),
+                    dedup_key=duplicate_letter_dedup_key(loser),
                 )
         except NotificationNotQueued:
             results.append((loser, user_id, NOTICE_REFUSED))

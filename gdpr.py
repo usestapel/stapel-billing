@@ -366,6 +366,20 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
         ])
         counts['subscriptions'] += 1
 
+    # The plan checkout's lease and open-session rows name the user in their
+    # external_id. They are bookkeeping of a checkout, not a record: deleted.
+    from .models import ProviderGrant
+
+    ProviderGrant.objects.filter(
+        provider=ProviderGrant.PROVIDER_LOCAL, scope=ProviderGrant.SCOPE_PLAN_CHECKOUT,
+        external_id=key,
+    ).delete()
+    ProviderGrant.objects.filter(
+        provider=ProviderGrant.PROVIDER_LOCAL,
+        scope=ProviderGrant.SCOPE_PLAN_CHECKOUT_SESSION,
+        external_id__startswith=f'{key}:',
+    ).delete()
+
     # Pin the wallets by primary key before detaching them: everything
     # below is reached through the wallet FK, and a queryset that filters
     # on ``user_id`` would stop matching its own rows halfway through.

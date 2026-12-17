@@ -57,6 +57,12 @@ class NoProviderCustomerError(LookupError):
 # instance serves many merchants.
 
 
+#: Answers of :meth:`PaymentProvider.expire_checkout_session`.
+CHECKOUT_EXPIRED = "expired"
+CHECKOUT_ALREADY_EXPIRED = "already_expired"
+CHECKOUT_PAID = "paid"
+
+
 class ReferencePaymentsUnsupported(NotImplementedError):
     """This provider cannot take reference payments."""
 
@@ -167,6 +173,13 @@ class PaymentProvider(ABC):
     #: the first create.
     reference_payments: bool = False
 
+    #: True when ``create_checkout_session`` accepts the keywords
+    #: ``idempotence_key`` and ``expires_in_seconds`` on top of the five of
+    #: its abstract signature. A plan checkout passes them only to a
+    #: provider that declares this, so an adapter that copied the five
+    #: keywords keeps working.
+    checkout_session_options: bool = False
+
     def is_configured(self) -> bool:
         """Whether this provider can actually reach its payment system.
 
@@ -193,6 +206,22 @@ class PaymentProvider(ABC):
 
         Returns a ``(checkout_url, session_id)`` tuple.
         """
+
+    def expire_checkout_session(self, session_id: str) -> str:
+        """Make an open checkout session unpayable.
+
+        Answers :data:`CHECKOUT_EXPIRED` (expired now),
+        :data:`CHECKOUT_ALREADY_EXPIRED` (it could not be paid anyway) or
+        :data:`CHECKOUT_PAID` (the provider refused because the session is
+        complete or being paid: a new session must not be created). Raise
+        :class:`ProviderUnavailable` when the provider did not answer: the
+        caller then keeps the session on record and asks again next time.
+
+        Not abstract. The default answers :data:`CHECKOUT_EXPIRED` and does
+        nothing: a provider that cannot expire a session leaves the older
+        one payable until its own lifetime ends.
+        """
+        return CHECKOUT_EXPIRED
 
     @abstractmethod
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:

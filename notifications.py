@@ -322,13 +322,18 @@ def types_not_registered_here(types=REQUESTED_TYPES) -> list[str] | None:
     return [name for name in types if name not in registered]
 
 
-def _send(notification_type: str, *, user_id, variables: dict) -> bool:
+def _send(notification_type: str, *, user_id, variables: dict, dedup_key=None) -> bool:
     """Publish one notification request. False means it did not go out.
 
     Never raises for a missing recipient or a bad type — those are decisions
     this module already made — but does NOT swallow a transport failure:
     the caller turns that into a retry, because a receipt that was dropped
     because the bus blinked is the defect this whole module is about.
+
+    *dedup_key* (stapel-core ``request_notification``): stapel-notifications
+    delivers at most one request per ``(type, dedup_key)`` within its window
+    (``DEDUP_DEFAULT_TTL``, 24 hours by default). Passed only when given, so
+    the other letters' requests are unchanged.
     """
     from stapel_core.notifications import request_notification
 
@@ -337,6 +342,7 @@ def _send(notification_type: str, *, user_id, variables: dict) -> bool:
         user_id=str(user_id),
         variables=variables,
         source_service="stapel-billing",
+        **({"dedup_key": dedup_key} if dedup_key else {}),
     ))
 
 

@@ -1481,7 +1481,7 @@ gets no letter and no claim — that payment granted nothing and there may be
 no plan that continues — and is left to a person by its review row and
 ERROR line.
 
-The type is delivered by stapel-notifications >= <the release that registers the type>;
+The type is delivered by stapel-notifications >= 0.34.2;
 0.34.1 and older accept the request on the bus and drop it. The claim is
 therefore taken only when that cannot happen in this process: when
 stapel-notifications is importable here and its `registered_types()` lacks
@@ -1491,7 +1491,14 @@ check`. After the upgrade, `manage.py billing_request_duplicate_notices
 with no claim), under a fresh claim, so a second run requests nothing.
 When stapel-notifications runs as another service this process cannot see
 its registry and the claims were taken: pass `--requested-before <when the
-upgrade went live>` (a past moment) to request those again, once.
+upgrade went live>` (a past moment) to request those again, once. Every
+request for one letter carries `dedup_key = billing.duplicate_subscription:<loser>`,
+so stapel-notifications delivers at most one per window
+(`DEDUP_DEFAULT_TTL`, 24 h by default). Its intake claims the key before it
+looks the type up, so a request it dropped holds the key for that window:
+re-request at least one window after the dropped requests. With
+stapel-notifications 0.34.3 and later the wait is not needed: they free
+the key when nothing was delivered (the minimum stays 0.34.2).
 
 **What a person does.** `manage.py billing_report_duplicate_subscriptions
 [--json] [--offline] [--dry-run]` (read-only) lists: subscription ids on a
@@ -1514,6 +1521,92 @@ subscription; and webhook events left unprocessed with an error. Unless
 
 The review lives in `ProviderGrant` rows until 0.30.0 adds a table; no
 migration in 0.29.1.
+
+## Plan checkout (Unreleased)
+
+`services.create_checkout_session` with a `plan` (never a `package`) runs
+in four phases. Every caller and every host subclass of `CheckoutView`
+inherits it; the view maps `services.PlanCheckoutRefused` to
+`409 error.409.plan_not_purchasable` with `params` `{reason, plan, status,
+current_period_end, resolution}` and `Retry-After` for `retry`.
+
+| Phase | Transaction | What happens |
+|---|---|---|
+| 0 | none | The row is read. Live, paid, not set to end, `active`/`trialing` with a future period end: refused (`subscription_active`, `none`). Live, paid, not set to end, any other status or period: `measure_subscription`; measured renewing refuses (`active`/`trialing` → `subscription_active`, else `payment_past_due` with `manage_payment`, or `cancel_first` when the row has no provider customer; a measured status the library does not know counts as live and is logged at ERROR). Every other outcome (`missing` with a WARNING, `unavailable`, any outcome added later) proceeds. Nothing is written. |
+| 1 | one, `payments._with_lock_retry` | `get_or_create` the row, lock it `select_for_update(no_key=True)` under `payments._short_lock_wait` (`PAYMENT_CLAIM_LOCK_TIMEOUT_MS`). The trusted verdict of phase 0 refuses again. INSERT the lease (`ProviderGrant`, provider `local`, scope `plan_checkout`, `external_id` = user id) in a savepoint; a holder younger than `CHECKOUT_LEASE_SECONDS` refuses `checkout_in_progress` (`Retry-After` = what is left of it), an older one is deleted and the INSERT runs once more. Session rows (scope `plan_checkout_session`, `"<user id>:<session id>"`) older than the session lifetime plus 10 minutes are deleted; the rest are read. Two losses of the lock wait: `checkout_in_progress`, nothing written. |
+| 2 | none | Each recorded session: `expire_checkout_session`. `expired`/`already_expired`: its row goes in phase 3. No answer (any exception): the row stays, the new session is created anyway. `paid`: no session is created, the lease and the confirmed rows are deleted, `checkout_in_progress`. Then `create_checkout_session`; a provider with `checkout_session_options` gets `idempotence_key` = `plan-checkout:<lease id>:<sha256(plan, success_url, cancel_url)[:16]>` and `expires_in_seconds` = `CHECKOUT_SESSION_TTL_SECONDS` (None: the provider's default). A failed create deletes the lease and re-raises. |
+| 3 | one, same wrappers | Lock the row; delete the lease by its id and the confirmed rows; INSERT the new session's row (skipped with an ERROR when it would not fit 255 characters). The lease already gone (collected as stale), the row renewing meanwhile, or two lost lock waits: the new session is expired after the transaction and the answer is `checkout_in_progress`; its URL is never returned. |
+
+The intent key lives for one request: the lease row is committed before
+the provider is asked and its id is in the provider key, so a transport
+retry inside phase 2 gets the same session. There is no replay across
+requests; a second click creates a new session and expires the first.
+
+**One provider call per user at a time, for requests faster than the
+lease.** `CHECKOUT_LEASE_SECONDS` defaults to 300: one call takes up to
+~242 s at stripe-python 11 (3 attempts x 80 s timeout, plus backoff),
+and phase 2 expires each open session before the create, each expiry a
+call of its own. A request still in phase 2 when its lease ages out has
+it collected by the next request, which creates its own session; the slow
+request then finds its lease gone in phase 3, expires the session it
+created and answers `checkout_in_progress` without its URL.
+
+`checkout.session.completed` of a plan deletes that session's row (the
+grant never depends on it). A user's next plan checkout deletes their
+session rows past the lifetime and their stale lease; `erase_subject`
+deletes the user's rows of both scopes. Rows of a user who never checks
+out again (at most a lease and a few session rows each):
+`services._drop_abandoned_plan_checkout_rows()` deletes them in one
+DELETE, run hourly by `tasks.settle_plan_checkouts` (beat entry
+`billing-settle-plan-checkouts`) after its duplicate retries: two queries
+when there is nothing to do, on a host that sells no plans too.
+
+**Transactions.** `CheckoutView` opts out of `ATOMIC_REQUESTS` (its own
+`as_view`, like `StripeWebhookView`). Called inside a caller's transaction
+the service works and logs a WARNING (the blocks a test case opens do not
+count): the provider is called inside that transaction, and the lease and
+row lock are held until it ends, so a concurrent checkout of the same user
+waits on the row lock and is refused after the lock timeout. 0.30.0 raises
+`ProviderCallInTransaction` instead.
+
+**Imported from `payments.py`.** `_with_lock_retry`, `_short_lock_wait`,
+`PaymentBusy` are underscore-private there, so the plan checkout reads
+`PAYMENT_CLAIM_LOCK_TIMEOUT_MS`. 0.30.0 moves them to a neutral module.
+
+**Lock order.** Phase 1 and 3 take the subscription row first, then the
+grant rows; the `plan_checkout_session` scope is not forbidden before a
+subscription row (the webhook deletes its row after the subscription
+write). The recorder sees these phases on PostgreSQL.
+
+**Provider seam.** `checkout_session_options: bool = False` and
+`expire_checkout_session(session_id) -> "expired" | "already_expired" |
+"paid"` (raise `ProviderUnavailable` when there is no answer; the base
+answers `expired` and does nothing). `StripeProvider`: `Session.expire`;
+a 4xx refusal (other than 401, 403, 409, 429) is measured with
+`Session.retrieve`: `expired` or 404 → `already_expired`, anything else or
+an unreadable session → `paid`.
+
+**Left open until 0.30.0** (lease columns, replay). The safeguard of
+"Duplicate subscriptions" handles a second payment in each case:
+
+- an expiry that got no answer: two payable sessions until the next
+  checkout of the user retries it, or the session's lifetime;
+- sessions opened by an older release (no row): payable for their
+  lifetime after the last old process stops;
+- a checkout let through unmeasured (phase 0): the outage;
+- a session whose id does not fit its row (over 255 characters with the
+  user id): not expired by the next checkout;
+- a session completed while its row stays (its webhook not yet delivered,
+  or handled by an older release): the user's next plan checkouts answer
+  `checkout_in_progress` until the webhook deletes the row, at most the
+  session lifetime plus 10 minutes;
+- a request slower than `CHECKOUT_LEASE_SECONDS`, or one whose provider
+  answer was lost, leaves a provider session whose URL nobody received;
+  it is expired when the request learns it (phase 3) and otherwise ends
+  with its lifetime;
+- a cancel-pending subscription adopted over and then resumed in the
+  provider's portal charges again with no row naming it; it is found at
+  its next renewal (one renewal is charged first).
 
 ## Route axes (since 0.29.0)
 
@@ -1757,6 +1850,7 @@ reached identically by the in-process provider (monolith) and by the
 | `Transaction.description`, `CreditHold.description` | blanked — the argument is free-form, and a host that files a meeting title there has filed content |
 | `Transaction.metadata`, `CreditHold.metadata` | cut to `LEDGER_METADATA_KEYS` (`package`, `plan`, `lot_id`, `lots`, `hold_id`, `source`, `expires_at`). Allowlist, not denylist: a key nobody anticipated falls on the erasing side |
 | `Subscription.stripe_customer_id` / `stripe_subscription_id`, and the `StripeWebhookEvent.payload` rows keyed on them | cleared / replaced with `{"erased": true}` — a Stripe payload carries the person's email, address and card details. The webhook **row** stays: its `stripe_event_id` is the unique key that stops a redelivery from crediting a wallet twice |
+| `ProviderGrant` rows of scopes `plan_checkout` (`external_id` = the user id) and `plan_checkout_session` (`"<user id>:<session id>"`) | deleted — a checkout's bookkeeping, keyed by the user id. Not counted in the receipt. Other `ProviderGrant` rows (claims keyed by provider ids, the duplicate-subscription review rows keyed by a subscription id) stay: they stop a second grant or drive the cancel of a subscription that still charges |
 | amounts, credit counts, `balance_after`, lot expiries, timestamps | untouched — an erasure that restated a closed reporting period would be a bookkeeping change wearing a privacy costume |
 
 `CreditLot` and `HoldAllocation` are deliberately absent: they carry no free text and no

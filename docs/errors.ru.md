@@ -1,6 +1,6 @@
 # Errors — Русский
 
-`79` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.ru.json`.
+`80` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.ru.json`.
 
 | Код | Статус | Параметры | Действие | Текст |
 |---|---|---|---|---|
@@ -67,6 +67,7 @@
 | `error.409.payment_not_refundable` | 409 | — | `verify` | Вернуть можно только успешный платёж. |
 | `error.409.payment_not_submitted` | 409 | — | `wait_and_retry` | Платёж ещё не передан платёжному провайдеру. |
 | `error.409.payments_unavailable` | 409 | — | `contact_support` | Онлайн-оплата для этого получателя недоступна. |
+| `error.409.plan_not_purchasable` | 409 | — | `verify` | Этот тариф сейчас нельзя купить. |
 | `error.409.reference_not_payable` | 409 | — | `verify` | Одну или несколько позиций сейчас нельзя оплатить. |
 | `error.409.refund_amount_invalid` | 409 | — | `fix_input` | Сумма возврата превышает доступную к возврату. |
 | `error.409.subscription_not_paid` | 409 | — | `verify` | Нет платной подписки, которую можно отменить |

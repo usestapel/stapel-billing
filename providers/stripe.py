@@ -34,8 +34,27 @@ from .base import (
 logger = logging.getLogger(__name__)
 
 
+#: Stripe accepts ``expires_at`` between 30 minutes and 24 hours after the
+#: session's creation; the margin keeps a value at either bound inside it
+#: when the two clocks differ.
+_EXPIRES_AT_MARGIN_SECONDS = 120
+_EXPIRES_AT_MIN_SECONDS = 1800 + _EXPIRES_AT_MARGIN_SECONDS
+_EXPIRES_AT_MAX_SECONDS = 86400 - _EXPIRES_AT_MARGIN_SECONDS
+
+#: HTTP statuses of a Stripe error that are not an answer about the session:
+#: a key without access, a conflicting idempotent request, a rate limit.
+_NOT_A_REFUSAL = frozenset({401, 403, 409, 429})
+
+
+def _refused(exc: BaseException) -> bool:
+    """*exc* is the provider answering "no" about the request itself (4xx)."""
+    status = getattr(exc, "http_status", None)
+    return isinstance(status, int) and 400 <= status < 500 and status not in _NOT_A_REFUSAL
+
+
 class StripeProvider(PaymentProvider):
     name = "stripe"
+    checkout_session_options = True
 
     # ── lazy configuration ─────────────────────────────────
 
@@ -105,6 +124,8 @@ class StripeProvider(PaymentProvider):
         plan: Optional[str],
         success_url: str,
         cancel_url: str,
+        idempotence_key: Optional[str] = None,
+        expires_in_seconds: Optional[int] = None,
     ) -> Tuple[str, str]:
         stripe = self._configured_stripe()
         if package:
@@ -141,7 +162,15 @@ class StripeProvider(PaymentProvider):
         if not stripe:
             self._refuse_unless_dev_placeholders_allowed("a plan checkout")
             return self._placeholder_checkout("plan", plan_entry.slug)
+        options = {}
+        if idempotence_key:
+            options["idempotency_key"] = idempotence_key
+        if expires_in_seconds:
+            seconds = min(max(int(expires_in_seconds), _EXPIRES_AT_MIN_SECONDS),
+                          _EXPIRES_AT_MAX_SECONDS)
+            options["expires_at"] = int(time.time()) + seconds
         session = stripe.checkout.Session.create(
+            **options,
             mode="subscription",
             payment_method_types=["card"],
             success_url=success_url,
@@ -176,6 +205,54 @@ class StripeProvider(PaymentProvider):
             f"https://example.invalid/stripe-not-configured/{kind}/{slug}",
             f"cs_dev_{slug}",
         )
+
+    def expire_checkout_session(self, session_id: str) -> str:
+        """Expire an open session; on a refusal, read the session to say why.
+
+        Stripe expires only an ``open`` session. A refusal is measured with
+        a retrieve: ``expired`` (or no such session) is
+        ``already_expired``; anything else (complete, or open but refused) is
+        ``paid``, the reading under which no second session is created (also
+        when the retrieve fails). No answer to the expire call itself
+        (transport, timeout, 5xx, 401/403/409/429) is
+        :class:`ProviderUnavailable`: nothing was measured.
+        """
+        from .base import CHECKOUT_ALREADY_EXPIRED, CHECKOUT_EXPIRED, CHECKOUT_PAID
+
+        stripe = self._configured_stripe()
+        if not stripe:
+            self._refuse_unless_dev_placeholders_allowed("a checkout session expiry")
+            return CHECKOUT_EXPIRED
+        if not session_id:
+            return CHECKOUT_ALREADY_EXPIRED
+        try:
+            stripe.checkout.Session.expire(session_id)
+            return CHECKOUT_EXPIRED
+        except Exception as exc:  # stripe.error.* — classified by status
+            if not _refused(exc):
+                raise ProviderUnavailable(
+                    f"expiring checkout session {session_id}: {type(exc).__name__}: {exc}"
+                ) from exc
+            refusal = exc
+        try:
+            session = stripe.checkout.Session.retrieve(session_id)
+        except Exception as exc:
+            if getattr(exc, "http_status", None) == 404:
+                return CHECKOUT_ALREADY_EXPIRED
+            # The refusal is the provider's answer; without the session's
+            # status it is read the cautious way.
+            logger.warning(
+                "checkout session %s was not expired (%s) and could not be read "
+                "(%s: %s): treated as paid", session_id, refusal, type(exc).__name__, exc,
+            )
+            return CHECKOUT_PAID
+        if (session or {}).get("status") == "expired":
+            return CHECKOUT_ALREADY_EXPIRED
+        logger.warning(
+            "checkout session %s was not expired (%s); its status is %r: "
+            "treated as paid", session_id, refusal, (session or {}).get("status"),
+        )
+        return CHECKOUT_PAID
 
     # ── portal ─────────────────────────────────────────────
 

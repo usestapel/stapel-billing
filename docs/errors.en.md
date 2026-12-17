@@ -1,6 +1,6 @@
 # Errors — English
 
-`79` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.en.json`.
+`80` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.en.json`.
 
 | Code | Status | Params | Remediation | Text |
 |---|---|---|---|---|
@@ -67,6 +67,7 @@
 | `error.409.payment_not_refundable` | 409 | — | `verify` | Only a succeeded payment can be refunded |
 | `error.409.payment_not_submitted` | 409 | — | `wait_and_retry` | The payment has not reached the provider yet |
 | `error.409.payments_unavailable` | 409 | — | `contact_support` | Online payment is not available for this recipient |
+| `error.409.plan_not_purchasable` | 409 | — | `verify` | This plan cannot be bought right now |
 | `error.409.reference_not_payable` | 409 | — | `verify` | One or more items cannot be paid right now |
 | `error.409.refund_amount_invalid` | 409 | — | `fix_input` | The refund amount exceeds what can still be refunded |
 | `error.409.subscription_not_paid` | 409 | — | `verify` | There is no paid subscription to cancel |

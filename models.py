@@ -813,6 +813,15 @@ class ProviderGrant(models.Model):
     SCOPE_DUPLICATE_SUBSCRIPTION_CANCELLED = "duplicate_subscription_cancelled"
     SCOPE_DUPLICATE_SUBSCRIPTION_RESOLVED = "duplicate_subscription_resolved"
 
+    #: A plan checkout in progress (``services``, "Plan checkout"):
+    #: ``provider=PROVIDER_LOCAL``, ``external_id`` = the user id, one per
+    #: user. Its primary key is the request's intent key; ``created_at``
+    #: tells a crashed request's lease from a live one.
+    SCOPE_PLAN_CHECKOUT = "plan_checkout"
+    #: A plan checkout session whose URL was handed out and not yet seen
+    #: completed or expired: ``external_id`` = ``"<user id>:<session id>"``.
+    SCOPE_PLAN_CHECKOUT_SESSION = "plan_checkout_session"
+
     #: Rows written by this library about its own decisions, not about an
     #: object a provider issued (also used by SCOPE_PLAN_BUNDLE).
     PROVIDER_LOCAL = "local"
