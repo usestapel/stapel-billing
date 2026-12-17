@@ -100,8 +100,9 @@ TYPE_PAYMENT_SUCCEEDED = "billing.payment_succeeded"
 TYPE_PAYMENT_FAILED = "billing.payment_failed"
 TYPE_SUBSCRIPTION_ENDING = "billing.subscription_ending"
 #: Which of two subscriptions continues, that the other will not renew, and
-#: that the overlap is refunded. Its copy is registered in
-#: stapel-notifications like the three above.
+#: that the overlap is refunded. Not registered by stapel-notifications up to
+#: 0.34.1, which drops the request after the bus accepted it: see
+#: :func:`types_not_registered_here` and W114.
 TYPE_DUPLICATE_SUBSCRIPTION = "billing.duplicate_subscription"
 
 REQUESTED_TYPES = (
@@ -292,6 +293,32 @@ def billing_page_url() -> str:
     from .conf import billing_settings
 
     return (billing_settings.BILLING_PAGE_URL or "").strip()
+
+
+def types_not_registered_here(types=REQUESTED_TYPES) -> list[str] | None:
+    """The *types* that stapel-notifications in this process does not register.
+
+    stapel-notifications drops a request of a type it does not register,
+    with an ERROR on its side, after the bus has accepted it: nothing here
+    would learn that the letter went nowhere. ``None`` means this process
+    cannot tell — stapel-notifications is not importable here (it may run
+    as another service) or its registry could not be read.
+    """
+    import importlib
+
+    try:
+        module = importlib.import_module("stapel_notifications")
+    except ImportError:
+        return None
+    try:
+        registered = set(module.registered_types())
+    except Exception as exc:  # noqa: BLE001 — "cannot tell" is the answer
+        logger.warning(
+            "could not read stapel-notifications' registered types: %s: %s",
+            type(exc).__name__, exc,
+        )
+        return None
+    return [name for name in types if name not in registered]
 
 
 def _send(notification_type: str, *, user_id, variables: dict) -> bool:

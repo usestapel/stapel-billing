@@ -2804,9 +2804,13 @@ def _apply_checkout_completed(event: dict, plan_row: _PlanCheckoutRow) -> None:
             period_end = _take_parked_period_end(session_sub, measured)
         duplicate_meta = {}
         if duplicate is not None:
+            session_lost = duplicate.loser == session_sub
             duplicate_meta["duplicate_of"] = (
-                duplicate.kept if duplicate.loser == session_sub else duplicate.loser
+                duplicate.kept if session_lost else duplicate.loser
             )
+            other_plan = duplicate.kept_plan if session_lost else duplicate.loser_plan
+            if other_plan:
+                duplicate_meta["duplicate_of_plan"] = other_plan
         # Initial monthly credit grant for plans that bundle credits.
         monthly = plan_entry.monthly_credits_included
         # What the first invoice actually charged (coupon, trial and
@@ -3702,10 +3706,22 @@ def handle_subscription_deleted(event: dict) -> None:
 MEASURED = "measured"
 MISSING = "missing"
 UNAVAILABLE = "unavailable"
+#: The provider cannot re-read a subscription at all (``fetch_subscription``
+#: raises ``NotImplementedError``): no retry will ever measure it.
+UNSUPPORTED = "unsupported"
 
 _DEAD_STATUSES = frozenset(
     {SubscriptionStatus.CANCELLED, SubscriptionStatus.INCOMPLETE_EXPIRED}
 )
+#: A subscription the customer is paying for, and one that is not being
+#: paid; the first stays over the second before any price is compared.
+_PAID_STATUSES = frozenset({SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING})
+_UNPAID_STATUSES = frozenset({
+    SubscriptionStatus.PAST_DUE,
+    SubscriptionStatus.UNPAID,
+    SubscriptionStatus.INCOMPLETE,
+    SubscriptionStatus.PAUSED,
+})
 
 
 class SubscriptionNotMeasured(RuntimeError):
@@ -3723,10 +3739,12 @@ class SubscriptionMeasurement:
     Attributes:
         subscription_id: The provider id that was asked about.
         outcome: :data:`MEASURED`, :data:`MISSING` (the provider has no
-            such subscription) or :data:`UNAVAILABLE` (the provider could
-            not be asked, or answered something unreadable).
+            such subscription), :data:`UNAVAILABLE` (the provider could
+            not be asked, or answered something unreadable; a retry may
+            measure it) or :data:`UNSUPPORTED` (the provider cannot re-read
+            subscriptions; no retry will).
         subscription: The provider's subscription object when measured.
-        error: Why the measurement is unavailable.
+        error: Why the measurement is unavailable or unsupported.
     """
 
     subscription_id: str
@@ -3770,7 +3788,11 @@ def measure_subscription(subscription_ref) -> SubscriptionMeasurement:
         )
     try:
         obj = get_provider().fetch_subscription(ref)
-    except Exception as exc:  # noqa: BLE001 — every failure is "unavailable"
+    except NotImplementedError as exc:
+        return SubscriptionMeasurement(
+            ref, UNSUPPORTED, error=f"{type(exc).__name__}: {exc}"
+        )
+    except Exception as exc:  # noqa: BLE001 — every other failure is "unavailable"
         error = f"{type(exc).__name__}: {exc}"
         logger.warning("could not measure subscription %s — %s", ref, error)
         return SubscriptionMeasurement(ref, UNAVAILABLE, error=error)
@@ -3839,7 +3861,10 @@ def _prepare_checkout_completed(event: dict) -> None:
     a non-empty subscription id other than the session's: a first purchase
     or a redelivery makes no provider call. An unavailable measurement, or
     a session subscription the provider does not know, raises and the event
-    is redelivered: "duplicate" is never decided unmeasured.
+    is redelivered: "duplicate" is never decided unmeasured. A provider that
+    cannot re-read subscriptions at all (:data:`UNSUPPORTED`) does not
+    raise, since no redelivery would measure it: the handler decides from
+    the local row (:func:`_second_subscription_decision`).
     """
     _checkout_measurements.set(None)
     obj = (event.get("data") or {}).get("object") or {}
@@ -3865,6 +3890,14 @@ def _prepare_checkout_completed(event: dict) -> None:
         return
     measured_current = measure_subscription(current)
     measured_session = measure_subscription(session_sub)
+    measurements = _CheckoutMeasurements(
+        session_id=str(obj.get("id") or ""),
+        current=measured_current,
+        session=measured_session,
+    )
+    if UNSUPPORTED in (measured_current.outcome, measured_session.outcome):
+        _checkout_measurements.set(measurements)
+        return
     for measured in (measured_current, measured_session):
         if measured.outcome == UNAVAILABLE:
             raise SubscriptionNotMeasured(
@@ -3877,13 +3910,7 @@ def _prepare_checkout_completed(event: dict) -> None:
             f"{obj.get('id')}; nothing is decided, the event is retried"
         )
     _park_measured_period(measured_session.subscription, provider_event_time(event))
-    _checkout_measurements.set(
-        _CheckoutMeasurements(
-            session_id=str(obj.get("id") or ""),
-            current=measured_current,
-            session=measured_session,
-        )
-    )
+    _checkout_measurements.set(measurements)
 
 
 def _take_checkout_measurements(
@@ -3906,11 +3933,16 @@ class _Candidate:
     subscription_id: str
     plan: Optional[str]
     created: Optional[datetime]
+    #: The measured local status (``SubscriptionStatus``), or None.
+    status: Optional[str] = None
 
 
 def _choose_kept(current: _Candidate, incoming: _Candidate) -> tuple[_Candidate, str]:
     """Which of two renewing subscriptions stays on the row, and by which rule.
 
+    * One is paid (``active``, ``trialing``) and the other is not
+      (``past_due``, ``unpaid``, ``incomplete``, ``paused``): the paid one,
+      before any other rule — it is what the customer pays for now.
     * Both plans in the catalogue, same currency: the higher ``price_cents``;
       an equal price keeps the newer.
     * Different currencies are not comparable: the newer.
@@ -3928,6 +3960,10 @@ def _choose_kept(current: _Candidate, incoming: _Candidate) -> tuple[_Candidate,
         and current.created > incoming.created
     ):
         newer = current
+    if current.status in _PAID_STATUSES and incoming.status in _UNPAID_STATUSES:
+        return current, "paid_over_unpaid"
+    if incoming.status in _PAID_STATUSES and current.status in _UNPAID_STATUSES:
+        return incoming, "paid_over_unpaid"
     if current_plan is None and incoming_plan is None:
         return newer, "both_plans_unknown"
     if current_plan is None:
@@ -3960,6 +3996,13 @@ def _second_subscription_decision(
     ``adopt`` (the row's subscription is ended, missing or will not renew),
     ``keep`` (the session's own subscription will not renew: the purchase
     is granted, the row stays) or ``duplicate``.
+
+    A provider that cannot re-read subscriptions (:data:`UNSUPPORTED`)
+    leaves only the local row to go by: a row the provider already ended
+    (``cancelled``, ``incomplete_expired``) is adopted over with no review;
+    any other row is adopted over too, and its subscription is recorded as
+    the loser with rule ``unmeasured`` and cancelled, so the session just
+    paid for is granted and never cancelled on a guess.
     """
     current_id = existing.stripe_subscription_id
     session_sub = _provider_id(obj.get("subscription")) or ""
@@ -3971,6 +4014,16 @@ def _second_subscription_decision(
             "without its prepare step); nothing is decided"
         )
     current = measured.current
+    if UNSUPPORTED in (current.outcome, measured.session.outcome):
+        if existing.status in _DEAD_STATUSES:
+            return "adopt", None, measured
+        return "adopt", _Duplicate(
+            kept=session_sub,
+            loser=current_id,
+            kept_plan=plan_slug,
+            loser_plan=existing.plan,
+            rule="unmeasured",
+        ), measured
     if current.outcome == MISSING or not current.is_renewing:
         return "adopt", None, measured
     if not measured.session.is_renewing:
@@ -3981,8 +4034,10 @@ def _second_subscription_decision(
         )
         return "keep", None, measured
     kept, rule = _choose_kept(
-        _Candidate(current_id, existing.plan, current.created),
-        _Candidate(session_sub, plan_slug, measured.session.created),
+        _Candidate(current_id, existing.plan, current.created, current.status),
+        _Candidate(
+            session_sub, plan_slug, measured.session.created, measured.session.status
+        ),
     )
     loser = session_sub if kept.subscription_id == current_id else current_id
     loser_plan = plan_slug if loser == session_sub else existing.plan
@@ -4029,7 +4084,12 @@ def _loser_cancel_confirmed(subscription_id) -> bool:
 
 
 def _drop_loser_event(event: dict, obj: dict) -> bool:
-    """Acknowledge and drop a lifecycle event of a recorded loser. Not parked."""
+    """Acknowledge and drop a lifecycle event of a recorded loser. Not parked.
+
+    After commit the loser is measured again, its cancel confirmed or not:
+    a customer who resumes it in the provider's portal makes it renew, and
+    that event is the first sign of it.
+    """
     sub_id = obj.get("id")
     if not _is_recorded_loser(sub_id):
         return False
@@ -4037,6 +4097,10 @@ def _drop_loser_event(event: dict, obj: dict) -> bool:
         "ignoring %s for subscription %s: it is a recorded duplicate, and no "
         "row follows it",
         event.get("type"), sub_id,
+    )
+    loser = str(sub_id)
+    transaction.on_commit(
+        lambda: _settle_duplicate_subscription(loser, recheck=True), robust=True
     )
     return True
 
@@ -4108,7 +4172,20 @@ def _confirm_loser_cancelled(loser: str) -> None:
         )
 
 
-def _settle_duplicate_subscription(subscription_id) -> str:
+def _reopen_duplicate_review(loser: str) -> None:
+    """A confirmed loser renews again: drop its confirmation and resolution."""
+    with transaction.atomic():
+        ProviderGrant.objects.filter(
+            provider=ProviderGrant.PROVIDER_LOCAL,
+            scope__in=(
+                ProviderGrant.SCOPE_DUPLICATE_SUBSCRIPTION_CANCELLED,
+                ProviderGrant.SCOPE_DUPLICATE_SUBSCRIPTION_RESOLVED,
+            ),
+            external_id=loser,
+        ).delete()
+
+
+def _settle_duplicate_subscription(subscription_id, *, recheck: bool = False) -> str:
     """Stop a recorded duplicate from renewing; record the measured outcome.
 
     Measures first: a loser already ended, missing at the provider or set
@@ -4117,11 +4194,20 @@ def _settle_duplicate_subscription(subscription_id) -> str:
     success is recorded as the ``duplicate_subscription_cancelled`` row. A
     failure is logged and left for the next run of
     :func:`settle_plan_checkouts`. Never called inside a transaction.
+
+    ``recheck`` measures a loser whose cancel is already confirmed (its
+    renewal or its own event arrived): measured renewing again — resumed in
+    the provider's portal — it is logged at ERROR, its confirmation and any
+    resolution are dropped (the review is open again) and it is cancelled
+    again. A provider that cannot re-read subscriptions gets the cancel
+    without a measurement, once: a confirmed loser is not cancelled again on
+    its events, which would answer every cancel's own event with a cancel.
     """
     loser = str(subscription_id or "")
     if not _is_recorded_loser(loser):
         return SETTLE_NOT_RECORDED
-    if _loser_cancel_confirmed(loser):
+    confirmed = _loser_cancel_confirmed(loser)
+    if confirmed and not recheck:
         return SETTLE_CONFIRMED
     measured = measure_subscription(loser)
     if measured.outcome == UNAVAILABLE:
@@ -4129,9 +4215,23 @@ def _settle_duplicate_subscription(subscription_id) -> str:
             "duplicate subscription %s not cancelled yet: %s", loser, measured.error
         )
         return SETTLE_UNAVAILABLE
-    if measured.outcome == MISSING or not measured.is_renewing:
+    if measured.outcome == UNSUPPORTED and confirmed:
+        return SETTLE_CONFIRMED
+    if measured.outcome == MISSING or (
+        measured.outcome == MEASURED and not measured.is_renewing
+    ):
+        if confirmed:
+            return SETTLE_CONFIRMED
         _confirm_loser_cancelled(loser)
         return SETTLE_ENDED
+    if confirmed:
+        logger.error(
+            "duplicate subscription %s renews again although its cancel was "
+            "confirmed (resumed at the provider?): its review is reopened and "
+            "it is cancelled again",
+            loser,
+        )
+        _reopen_duplicate_review(loser)
     try:
         get_provider().cancel_subscription(loser)
     except Exception as exc:  # noqa: BLE001 — retried by settle_plan_checkouts
@@ -4178,28 +4278,39 @@ def _settle_duplicate_subscriptions() -> dict[str, int]:
     return counts
 
 
-def _review_row_for_person(scope: str, loser: str, *, actor: str, note: str) -> bool:
-    if not actor:
+def _actor_id(actor) -> str:
+    """The id a person's decision is logged under; never an e-mail address."""
+    ref = getattr(actor, "pk", actor)
+    ref = "" if ref is None else str(ref).strip()
+    if not ref:
         raise ValueError("actor is required: name the person who decided")
+    if "@" in ref:
+        raise ValueError("actor is logged: pass the person's user or id, not an e-mail")
+    return ref
+
+
+def _review_row_for_person(scope: str, loser: str, *, actor, note: str) -> bool:
+    actor_id = _actor_id(actor)
     with transaction.atomic():
         created = claim_provider_object(
             scope=scope, external_id=loser, provider=ProviderGrant.PROVIDER_LOCAL
         )
     logger.warning(
-        "%s %s by %s%s%s",
-        scope, loser, actor, ": " if note else "", note,
+        "%s %s by actor %s%s%s",
+        scope, loser, actor_id, ": " if note else "", note,
     )
     return created
 
 
-def record_duplicate_subscription(subscription_id, *, actor: str, note: str = "") -> bool:
+def record_duplicate_subscription(subscription_id, *, actor, note: str = "") -> bool:
     """Record a provider subscription as a duplicate by hand. False if known.
 
     For an orphan from before 0.29.1 that a person found (the report): once
     recorded, a refund of its payments opens no debt, its lifecycle events
     are dropped and :func:`settle_plan_checkouts` cancels it. Refused for a
     subscription a row names. No letter is sent; the person tells the
-    customer.
+    customer. *actor* is the person's user or user id (logged by id; an
+    e-mail address is refused).
     """
     loser = str(subscription_id or "")
     if not loser:
@@ -4214,11 +4325,12 @@ def record_duplicate_subscription(subscription_id, *, actor: str, note: str = ""
     )
 
 
-def resolve_duplicate_subscription(subscription_id, *, actor: str, note: str = "") -> bool:
+def resolve_duplicate_subscription(subscription_id, *, actor, note: str = "") -> bool:
     """Close the review of a recorded duplicate. False if already closed.
 
-    Records a person's word (logged with *actor* and *note*); it measures
-    no refund.
+    Records a person's word (logged with the id of *actor*, a user or user
+    id, and *note*); it measures no refund. A duplicate that renews again
+    afterwards reopens its review.
     """
     loser = str(subscription_id or "")
     if not _is_recorded_loser(loser):
@@ -4226,6 +4338,50 @@ def resolve_duplicate_subscription(subscription_id, *, actor: str, note: str = "
     return _review_row_for_person(
         ProviderGrant.SCOPE_DUPLICATE_SUBSCRIPTION_RESOLVED, loser, actor=actor, note=note
     )
+
+
+def _duplicate_letter_payload(loser: str, recorded_at) -> Optional[dict]:
+    """The letter's variables for a duplicate found at a paid checkout, or None.
+
+    Found through the paid session's ledger row, written in the transaction
+    that recorded *loser* (no later than *recorded_at*), naming it as its
+    own subscription or as ``duplicate_of``. A duplicate found at a renewal
+    (booked without a grant) is owed no letter, nor is one a person recorded
+    by hand — that person tells the customer — or one whose user is gone.
+    """
+    row = (
+        Transaction.objects.filter(
+            Q(metadata__duplicate_of=loser)
+            | Q(metadata__stripe_subscription_id=loser, metadata__has_key="duplicate_of"),
+            wallet__user__isnull=False,
+            created_at__lte=recorded_at,
+        )
+        .select_related("wallet__user")
+        .order_by("created_at", "id")
+        .first()
+    )
+    if row is None:
+        return None
+    meta = row.metadata or {}
+    user = row.wallet.user
+    if meta.get("duplicate_of") == loser:
+        loser_plan = meta.get("duplicate_of_plan")
+    else:
+        loser_plan = meta.get("plan")
+    kept = Subscription.objects.filter(user=user).first()
+    keeps = (
+        kept is not None
+        and kept.is_paid
+        and bool(kept.stripe_subscription_id)
+        and kept.stripe_subscription_id != loser
+    )
+    return {
+        "user_id": str(user.pk),
+        "loser_subscription_id": loser,
+        "kept_subscription_id": kept.stripe_subscription_id if keeps else None,
+        "kept_plan": kept.plan if keeps else None,
+        "loser_plan": loser_plan,
+    }
 
 
 def _invoice_subscription_user_id(obj: dict) -> Optional[str]:
@@ -4281,24 +4437,67 @@ def _duplicate_plan(subscription_id: str) -> Optional[str]:
     return None
 
 
+@dataclass(frozen=True)
+class _InvoiceMeasurement:
+    invoice_id: str
+    subscription: SubscriptionMeasurement
+
+
+#: Set by the invoice's ``prepare`` step for a subscription no row names
+#: and no review records; read by the handler of the same event.
+_invoice_measurements = contextvars.ContextVar(
+    "stapel_billing_invoice_measurements", default=None
+)
+
+
+def _take_invoice_measurement(invoice_id, subscription_id: str):
+    measured = _invoice_measurements.get()
+    _invoice_measurements.set(None)
+    if (
+        measured is None
+        or measured.invoice_id != str(invoice_id or "")
+        or measured.subscription.subscription_id != subscription_id
+    ):
+        return None
+    return measured.subscription
+
+
 def _book_duplicate_renewal(obj: dict, owner, subscription_id: str) -> None:
     """A paid invoice of a subscription no row names, attributed to *owner*.
 
     The money is booked (a zero-credit ledger row and ``payment.completed``);
-    nothing is granted; the subscription is recorded as a duplicate and
-    cancelled after commit.
+    nothing is granted. A subscription not recorded yet is recorded as a
+    duplicate and cancelled after commit only when its ``prepare``
+    measured it renewing (or the provider cannot measure it, rule
+    ``unmeasured``); an ended, missing or cancel-pending one is a late
+    payment of a subscription that was replaced, and only its money is
+    booked.
     """
     invoice_id = obj.get("id")
     if not claim_provider_object(scope=ProviderGrant.SCOPE_INVOICE, external_id=invoice_id):
         return
+    rule = None
+    if not _is_recorded_loser(subscription_id):
+        measured = _take_invoice_measurement(invoice_id, subscription_id)
+        if measured is None:
+            raise SubscriptionNotMeasured(
+                f"invoice {invoice_id} of subscription {subscription_id}, which "
+                "no row names, was not measured (the handler ran without its "
+                "prepare step); nothing is booked"
+            )
+        if measured.outcome == UNSUPPORTED:
+            rule = "unmeasured"
+        elif measured.outcome == MEASURED and measured.is_renewing:
+            rule = "unattached_renewal"
     plan = _duplicate_plan(subscription_id)
     amount = obj.get("amount_paid")
     currency = (obj.get("currency") or "").lower()
     reason = _invoice_reason(obj)
+    duplicate = rule is not None or _is_recorded_loser(subscription_id)
     metadata = {
         "stripe_subscription_id": subscription_id,
         "stripe_invoice_id": invoice_id,
-        "duplicate_subscription": True,
+        **({"duplicate_subscription": True} if duplicate else {}),
         **({"plan": plan} if plan else {}),
         **reason,
     }
@@ -4308,14 +4507,26 @@ def _book_duplicate_renewal(obj: dict, owner, subscription_id: str) -> None:
     txn = _record_payment_without_credits(
         user=owner,
         amount_cents=amount,
-        description=f"Duplicate subscription payment: {subscription_id}",
+        description=(
+            f"Duplicate subscription payment: {subscription_id}"
+            if duplicate
+            else f"Late payment of a replaced subscription: {subscription_id}"
+        ),
         metadata=metadata,
     )
-    logger.error(
-        "invoice %s paid for subscription %s, which no row names: booked for "
-        "user %s without credits and recorded as a duplicate",
-        invoice_id, subscription_id, owner.id,
-    )
+    if duplicate:
+        logger.error(
+            "invoice %s paid for subscription %s, which no row names: booked "
+            "for user %s without credits and recorded as a duplicate",
+            invoice_id, subscription_id, owner.id,
+        )
+    else:
+        logger.warning(
+            "invoice %s paid for subscription %s, which no row names and which "
+            "no longer renews: booked for user %s without credits, not a "
+            "duplicate",
+            invoice_id, subscription_id, owner.id,
+        )
     if txn is not None and currency:
         _stamp_recorded_after_commit(invoice_id)
         _announce_payment(
@@ -4332,6 +4543,8 @@ def _book_duplicate_renewal(obj: dict, owner, subscription_id: str) -> None:
             ),
             **reason,
         )
+    if rule is None:
+        return
     kept = Subscription.objects.filter(user=owner).first()
     _record_duplicate(
         user=owner,
@@ -4339,20 +4552,49 @@ def _book_duplicate_renewal(obj: dict, owner, subscription_id: str) -> None:
         kept=(kept.stripe_subscription_id or None) if kept and kept.is_paid else None,
         kept_plan=kept.plan if kept and kept.is_paid else None,
         loser_plan=plan,
-        rule="unattached_renewal",
+        rule=rule,
         invoice_id=invoice_id,
     )
 
 
 def _prepare_invoice_paid(event: dict) -> None:
-    """Re-send the cancel of a recorded duplicate before its invoice is booked."""
+    """Before a paid invoice of a subscription no row names is booked.
+
+    A recorded duplicate is measured again, its cancel confirmed or not,
+    and cancelled again if it renews (:func:`_settle_duplicate_subscription`,
+    ``recheck``). Any other such subscription its user can be found for is
+    measured, so the handler can tell a duplicate that renews from a late
+    payment of one that was replaced; ``unavailable`` raises and the event
+    is redelivered. No transaction is open here.
+    """
+    _invoice_measurements.set(None)
     obj = (event.get("data") or {}).get("object") or {}
     subscription_id = _invoice_subscription_id(obj)
-    if not subscription_id or not _is_recorded_loser(subscription_id):
+    if not subscription_id:
+        return
+    if (obj.get("billing_reason") or "") == "subscription_create":
+        return
+    if obj.get("status") is not None and obj.get("status") != "paid":
         return
     if Subscription.objects.filter(stripe_subscription_id=subscription_id).exists():
         return
-    _settle_duplicate_subscription(subscription_id)
+    if _is_recorded_loser(subscription_id):
+        _settle_duplicate_subscription(subscription_id, recheck=True)
+        return
+    invoice_id = _provider_id(obj.get("id"))
+    if not invoice_id or ProviderGrant.objects.filter(
+        provider="stripe", scope=ProviderGrant.SCOPE_INVOICE, external_id=invoice_id
+    ).exists():
+        return
+    if _duplicate_owner(subscription_id, obj) is None:
+        return
+    measured = measure_subscription(subscription_id)
+    if measured.outcome == UNAVAILABLE:
+        raise SubscriptionNotMeasured(
+            f"subscription {subscription_id} of invoice {invoice_id} could not be "
+            f"measured ({measured.error}); the invoice is retried"
+        )
+    _invoice_measurements.set(_InvoiceMeasurement(invoice_id, measured))
 
 
 handle_invoice_paid.prepare = _prepare_invoice_paid
@@ -4833,9 +5075,10 @@ def _claw_back_remaining(obj: dict, txn: Transaction, *, label: str, event_id) -
 
 
 #: The clawback labels whose debt is suppressed for a recorded duplicate:
-#: money this deployment returns (a refund, a credit note). A dispute is the
-#: payer's bank taking it back and keeps the ordinary clawback.
-_DEBT_FREE_FOR_DUPLICATES = frozenset({"refund", "credit_note"})
+#: money this deployment returns (a refund, a credit note) and money the
+#: customer's bank takes back (a dispute), which for a duplicate is the
+#: customer's answer to being charged twice by this deployment's defect.
+_DEBT_FREE_FOR_DUPLICATES = frozenset({"refund", "credit_note", "dispute"})
 
 
 @transaction.atomic

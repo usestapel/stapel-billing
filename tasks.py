@@ -201,10 +201,11 @@ def _reference_payments_scheduled(reference_payments: bool | None) -> bool:
 def _plan_checkouts_scheduled(plan_checkouts: bool | None = None) -> bool:
     """Whether the schedule carries ``billing-settle-plan-checkouts``.
 
-    An explicit argument wins. With Django settings ready: credit purchases
-    are on and the payment provider reports itself configured. Inside a
-    settings module they are not ready, and the entry is included: it is
-    one indexed query an hour where there is nothing to settle.
+    An explicit argument wins. With Django settings ready: the catalogue
+    has plans, credit purchases are on and the payment provider reports
+    itself configured. Inside a settings module they are not ready, and the
+    entry is included: it is one indexed query an hour where there is
+    nothing to settle.
     """
     if plan_checkouts is not None:
         return bool(plan_checkouts)
@@ -212,8 +213,11 @@ def _plan_checkouts_scheduled(plan_checkouts: bool | None = None) -> bool:
 
     if not settings.configured:
         return True
+    from .catalog import get_plans
     from .conf import axis_on, credit_purchases_disabled
 
+    if not get_plans():
+        return False
     if credit_purchases_disabled() or not axis_on("BILLING_CREDIT_PURCHASES"):
         return False
     try:
