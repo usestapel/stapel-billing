@@ -4,7 +4,11 @@
 
 No migration. Consumer edits: a hand-built beat schedule adds
 `billing-settle-plan-checkouts` (W113); stapel-notifications >= <the release that registers the type>
-delivers `billing.duplicate_subscription`.
+delivers `billing.duplicate_subscription`; a front end handles
+`409 error.409.plan_not_purchasable` on `POST checkout` by
+`params.resolution`; a host that calls `services.create_checkout_session`
+inside its own transaction moves the call out of it (a WARNING now, an
+error from 0.30.0).
 
 ### Fixed — lock order of the credit and plan lane
 
