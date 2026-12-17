@@ -99,8 +99,9 @@ logger = logging.getLogger(__name__)
 TYPE_PAYMENT_SUCCEEDED = "billing.payment_succeeded"
 TYPE_PAYMENT_FAILED = "billing.payment_failed"
 TYPE_SUBSCRIPTION_ENDING = "billing.subscription_ending"
-#: Which of two subscriptions continues, that the other will not renew, and
-#: that the overlap is refunded. Not registered by stapel-notifications up to
+#: Which of two subscriptions continues, and that the other one's renewal is
+#: being turned off. It promises no refund (a person returns the overlap) and
+#: no credit. Not registered by stapel-notifications up to
 #: 0.34.1, which drops the request after the bus accepted it: see
 #: :func:`types_not_registered_here` and W114.
 TYPE_DUPLICATE_SUBSCRIPTION = "billing.duplicate_subscription"

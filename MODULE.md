@@ -1472,11 +1472,14 @@ is the switch.
 sends `billing.duplicate_subscription` once per loser found at a paid
 checkout (send-once claim, provider `notify`, scope
 `notify_duplicate_subscription`) with `kept_item_name`, `loser_item_name`
-and `manage_url` when known; a host that replaces this subscriber sends its
-own. A duplicate found at a renewal (fact without `session_id`: rule
-`unattached_renewal`, or `unmeasured` from an invoice) gets no letter and
-no claim — that payment granted nothing, so the letter would be untrue —
-and is left to a person by its review row and ERROR line.
+and `manage_url` when known: which plan continues and that the other one's
+renewal is being turned off. It promises no refund (returning the overlap
+is a person's step until S3) and claims no credit. A host that replaces this
+subscriber sends its own. A duplicate found at a renewal (fact without
+`session_id`: rule `unattached_renewal`, or `unmeasured` from an invoice)
+gets no letter and no claim — that payment granted nothing and there may be
+no plan that continues — and is left to a person by its review row and
+ERROR line.
 
 The type is delivered by stapel-notifications >= <the release that registers the type>;
 0.34.1 and older accept the request on the bus and drop it. The claim is

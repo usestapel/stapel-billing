@@ -47,13 +47,15 @@ delivers `billing.duplicate_subscription`.
     `plan_checkouts=False` leaves it out. A host that sells plans and writes
     its beat schedule by hand adds it (W113);
   - emits the new fact `subscription.duplicate_detected`. When the
-    duplicate was found at a paid checkout, the customer is asked to be
-    told with the notification `billing.duplicate_subscription`, delivered
+    duplicate was found at a paid checkout, the customer is told which plan
+    continues and that the other one's renewal is being turned off (no
+    refund is promised: the overlap is returned by a person; nothing is said
+    to be credited) with the notification `billing.duplicate_subscription`, delivered
     by stapel-notifications >= <the release that registers the type> (0.34.1 and older accept
     the request and drop it). A duplicate found at a renewal (rule
     `unattached_renewal`, or `unmeasured` from an invoice) gets no letter
-    and no send-once claim: its payment is booked without a grant, so the
-    letter's text would be untrue; the review row and the ERROR line leave
+    and no send-once claim: its payment is booked without a grant and there
+    may be no plan that continues; the review row and the ERROR line leave
     it to a person. When stapel-notifications runs in the same process and
     does not register the type, W114 says so, no send-once claim is taken
     (ERROR in the log) and the letter stays owed; after the upgrade
@@ -94,8 +96,8 @@ delivers `billing.duplicate_subscription`.
   with its own period; a paid one (`active`, `trialing`) stays over one that
   is not (`past_due`, `unpaid`, `incomplete`, `paused`); otherwise the dearer
   plan stays on the row (same currency; otherwise the newer; a plan no
-  longer in the catalogue loses); the other is cancelled, recorded for
-  review, announced and the customer is told.
+  longer in the catalogue loses); the other is set not to renew, recorded
+  for review and announced, and the customer is told which one continues.
 - A duplicate whose cancel was confirmed and that the customer resumes in
   the provider's portal is measured again at its renewal and at its own
   events, cancelled again, logged at ERROR, and its review reopened.

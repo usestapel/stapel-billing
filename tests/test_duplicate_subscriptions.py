@@ -1081,7 +1081,7 @@ class TestRenewalsOfADuplicate:
             "unattached_renewal", B, "pro",
         )
         assert fact["invoice_id"] == sid("in", "orphan-1")
-        # Booked without a grant: "everything you paid for was credited" would be untrue.
+        # Found at a renewal: booked without a grant, so no letter.
         assert notifier.of("billing.duplicate_subscription") == []
 
     def test_an_unattached_renewal_requests_no_letter_and_takes_no_claim(

@@ -427,11 +427,13 @@ def handle_duplicate_subscription_notification(event):
     """Tell the customer which of their two subscriptions continues.
 
     Once per duplicate found at a paid checkout (keyed on the subscription
-    that does not stay): the plan that continues, that the other will not
-    renew, and that the overlap is refunded. A duplicate found at a renewal
-    gets no letter: that payment granted nothing. Without this letter a
-    customer whose lower-plan purchase lost to the higher plan goes on
-    paying the higher price against their latest action. A host that
+    that does not stay): which plan continues, and that the other one's
+    renewal is being turned off (it will not renew). It claims no refund —
+    returning the overlap is a person's step until a later release — and no
+    credit. A duplicate found at a renewal gets no letter: that payment
+    granted nothing and there may be no plan that continues. Without this
+    letter a customer whose lower-plan purchase lost to the higher plan goes
+    on paying the higher price against their latest action. A host that
     replaces this subscriber sends its own.
     """
     from .models import ProviderGrant
@@ -452,8 +454,8 @@ def handle_duplicate_subscription_notification(event):
         return
     if not payload.get("session_id"):
         # Found at a renewal (rule ``unattached_renewal``, or ``unmeasured``
-        # from an invoice): that payment was booked without a grant, so the
-        # letter's "everything you paid for was credited" would be untrue.
+        # from an invoice): that payment was booked without a grant and there
+        # may be no plan that continues, so the letter would not be true.
         # No claim either; the review row and its ERROR line go to a person.
         logger.info(
             "subscription.duplicate_detected for %s (rule %s) found at a "
