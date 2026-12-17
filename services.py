@@ -1934,16 +1934,496 @@ def create_checkout_session(
 ):
     """Create a checkout session for either a one-off package or a plan.
 
-    Returns a (checkout_url, session_id) tuple.  Delegates to the
-    configured payment provider.
+    Returns a (checkout_url, session_id) tuple. A package goes straight to
+    the configured payment provider. A plan goes through the plan checkout
+    (MODULE.md, "Plan checkout"): it raises :class:`PlanCheckoutRefused`
+    when the caller's subscription will renew, or while another request of
+    theirs is creating a session; otherwise the caller's older open session
+    is expired and one new session is created and recorded.
+
+    Call it outside a database transaction. Inside one it still works and
+    logs a WARNING: the provider is then asked inside that transaction.
     """
-    return get_provider().create_checkout_session(
-        user=user,
-        package=package,
-        plan=plan,
-        success_url=success_url,
-        cancel_url=cancel_url,
+    if package or not plan:
+        return get_provider().create_checkout_session(
+            user=user,
+            package=package,
+            plan=plan,
+            success_url=success_url,
+            cancel_url=cancel_url,
+        )
+    return _create_plan_checkout_session(
+        user=user, plan=plan, success_url=success_url, cancel_url=cancel_url
     )
+
+
+# ─── Plan checkout: refusal, lease, open sessions ───────────
+
+#: ``params.reason`` of a refused plan checkout.
+PLAN_REFUSED_SUBSCRIPTION_ACTIVE = "subscription_active"
+PLAN_REFUSED_PAYMENT_PAST_DUE = "payment_past_due"
+PLAN_REFUSED_CHECKOUT_IN_PROGRESS = "checkout_in_progress"
+
+#: ``params.resolution``: what a client offers instead.
+PLAN_RESOLUTION_NONE = "none"
+PLAN_RESOLUTION_MANAGE_PAYMENT = "manage_payment"
+PLAN_RESOLUTION_CANCEL_FIRST = "cancel_first"
+PLAN_RESOLUTION_RETRY = "retry"
+
+#: ``Retry-After`` of a ``checkout_in_progress`` refusal that no lease age
+#: can bound (a session being paid, a lost lock wait).
+PLAN_CHECKOUT_RETRY_AFTER_SECONDS = 5
+
+#: The provider's default session lifetime (24 hours at Stripe), and the
+#: bounds a configured ``CHECKOUT_SESSION_TTL_SECONDS`` is held to.
+DEFAULT_CHECKOUT_SESSION_LIFETIME_SECONDS = 24 * 3600
+MIN_CHECKOUT_SESSION_TTL_SECONDS = 1800
+
+#: A session row is dropped without asking the provider only this long
+#: after the session's lifetime ended, so a provider whose clock or
+#: lifetime runs a little longer has expired it by then.
+CHECKOUT_SESSION_ROW_GRACE_SECONDS = 600
+
+#: Statuses the local row is trusted in without asking the provider, while
+#: its period end is in the future.
+_TRUSTED_RENEWING_STATUSES = frozenset(
+    {SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING}
+)
+
+_PROCEED, _REFUSE, _MEASURE = "proceed", "refuse", "measure"
+
+
+class PlanCheckoutRefused(Exception):
+    """A plan checkout refused before or instead of a provider session.
+
+    ``params`` is the ``409 error.409.plan_not_purchasable`` body's
+    ``params``: ``reason``, ``plan``, ``status``, ``current_period_end``,
+    ``resolution``. ``retry_after`` (seconds) is set for
+    ``checkout_in_progress``.
+    """
+
+    def __init__(self, params: dict, retry_after: Optional[int] = None):
+        super().__init__(params["reason"])
+        self.params = params
+        self.retry_after = retry_after
+
+
+def _plan_refusal(reason, *, plan, sub, resolution, status=None, retry_after=None):
+    paid = sub is not None and sub.is_paid
+    if status is None and paid:
+        status = sub.status
+    period_end = sub.current_period_end if paid else None
+    return PlanCheckoutRefused(
+        {
+            "reason": reason,
+            "plan": plan,
+            "status": status,
+            "current_period_end": period_end.isoformat() if period_end else None,
+            "resolution": resolution,
+        },
+        retry_after=retry_after,
+    )
+
+
+def _in_progress(plan, sub=None, retry_after=PLAN_CHECKOUT_RETRY_AFTER_SECONDS):
+    return _plan_refusal(
+        PLAN_REFUSED_CHECKOUT_IN_PROGRESS, plan=plan, sub=sub,
+        resolution=PLAN_RESOLUTION_RETRY, retry_after=retry_after,
+    )
+
+
+def _plan_checkout_verdict(sub, now) -> str:
+    """What the local row alone says about a new plan checkout.
+
+    ``refuse``: a live paid subscription that will renew, in a status the
+    row is trusted in (``active``, ``trialing``) and a period end still
+    ahead. ``measure``: live, paid, not set to end, any other status or
+    period. ``proceed``: no paid subscription, an ended one, or one set to
+    end at its period end (it will not charge again).
+    """
+    if sub is None or not sub.is_paid or sub.status in _DEAD_STATUSES:
+        return _PROCEED
+    if sub.cancel_at_period_end:
+        return _PROCEED
+    if (
+        sub.status in _TRUSTED_RENEWING_STATUSES
+        and sub.current_period_end is not None
+        and sub.current_period_end > now
+    ):
+        return _REFUSE
+    return _MEASURE
+
+
+def _refuse_renewing(plan, sub, measured_status=None):
+    status = measured_status or sub.status
+    if status in _TRUSTED_RENEWING_STATUSES:
+        return _plan_refusal(
+            PLAN_REFUSED_SUBSCRIPTION_ACTIVE, plan=plan, sub=sub,
+            resolution=PLAN_RESOLUTION_NONE, status=status,
+        )
+    return _plan_refusal(
+        PLAN_REFUSED_PAYMENT_PAST_DUE, plan=plan, sub=sub, status=status,
+        resolution=(
+            PLAN_RESOLUTION_MANAGE_PAYMENT if sub.stripe_customer_id
+            else PLAN_RESOLUTION_CANCEL_FIRST
+        ),
+    )
+
+
+def _plan_checkout_measure(user, plan) -> None:
+    """Phase 0, no transaction: refuse on a state that can be trusted.
+
+    A row in a status the verdict does not trust is measured at the
+    provider first. Only a measurement of a renewing subscription refuses;
+    ``missing``, ``unavailable`` and every other outcome proceed: what was
+    not measured never refuses a customer. Nothing is written.
+    """
+    sub = Subscription.objects.filter(user=user).first()
+    verdict = _plan_checkout_verdict(sub, timezone.now())
+    if verdict == _REFUSE:
+        raise _refuse_renewing(plan, sub)
+    if verdict != _MEASURE:
+        return
+    measured = measure_subscription(sub.stripe_subscription_id)
+    if measured.outcome == MEASURED:
+        if measured.is_renewing:
+            raw = (measured.subscription or {}).get("status")
+            raise _refuse_renewing(plan, sub, measured.status or raw)
+        return
+    if measured.outcome == MISSING:
+        logger.warning(
+            "plan checkout for user %s: subscription %s on their row is missing "
+            "at the provider; the checkout proceeds and the row is left as it is",
+            user.pk, measured.subscription_id,
+        )
+        return
+    logger.info(
+        "plan checkout for user %s: subscription %s not measured (%s: %s); "
+        "the checkout proceeds",
+        user.pk, measured.subscription_id, measured.outcome, measured.error,
+    )
+
+
+def _setting_seconds(key: str, default: Optional[int]) -> Optional[int]:
+    from .conf import billing_settings
+
+    value = getattr(billing_settings, key)
+    if value in (None, ""):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        logger.error("STAPEL_BILLING[%r] = %r is not a number of seconds; using %r",
+                     key, value, default)
+        return default
+
+
+def _plan_checkout_lease_seconds() -> int:
+    return max(1, _setting_seconds("CHECKOUT_LEASE_SECONDS", 90))
+
+
+def _plan_checkout_session_ttl() -> Optional[int]:
+    """The configured session lifetime, held to 1800..86400; None: the provider's."""
+    ttl = _setting_seconds("CHECKOUT_SESSION_TTL_SECONDS", None)
+    if ttl is None:
+        return None
+    return min(max(ttl, MIN_CHECKOUT_SESSION_TTL_SECONDS),
+               DEFAULT_CHECKOUT_SESSION_LIFETIME_SECONDS)
+
+
+def _plan_checkout_row_lifetime() -> timedelta:
+    """How long a session row is kept before it is dropped without a call."""
+    ttl = _plan_checkout_session_ttl() or DEFAULT_CHECKOUT_SESSION_LIFETIME_SECONDS
+    return timedelta(seconds=ttl + CHECKOUT_SESSION_ROW_GRACE_SECONDS)
+
+
+def _plan_checkout_session_rows(user_id):
+    return ProviderGrant.objects.filter(
+        provider=ProviderGrant.PROVIDER_LOCAL,
+        scope=ProviderGrant.SCOPE_PLAN_CHECKOUT_SESSION,
+        external_id__startswith=f"{user_id}:",
+    )
+
+
+def _plan_checkout_leases():
+    return ProviderGrant.objects.filter(
+        provider=ProviderGrant.PROVIDER_LOCAL, scope=ProviderGrant.SCOPE_PLAN_CHECKOUT
+    )
+
+
+def _lock_plan_checkout_row(user):
+    """The buyer's subscription row, locked; a lock wait is bounded."""
+    from .payments import _short_lock_wait
+
+    with transaction.atomic(), _short_lock_wait():
+        return (
+            Subscription.objects.select_for_update(no_key=True).filter(user=user).first()
+        )
+
+
+def _insert_plan_checkout_lease(user, plan, sub, now):
+    """INSERT the user's lease; a live holder refuses, a stale one is collected."""
+    leases = _plan_checkout_leases().filter(external_id=str(user.pk))
+    try:
+        with transaction.atomic():
+            return ProviderGrant.objects.create(
+                provider=ProviderGrant.PROVIDER_LOCAL,
+                scope=ProviderGrant.SCOPE_PLAN_CHECKOUT,
+                external_id=str(user.pk),
+            ).pk
+    except IntegrityError:
+        holder = leases.values_list("pk", "created_at").first()
+    if holder is not None:
+        held_for = now - holder[1]
+        lease = timedelta(seconds=_plan_checkout_lease_seconds())
+        if held_for < lease:
+            left = int((lease - held_for).total_seconds()) + 1
+            raise _in_progress(plan, sub, retry_after=max(1, left))
+        logger.warning(
+            "plan checkout for user %s: collecting a lease held for %s (a request "
+            "that did not finish)", user.pk, held_for,
+        )
+        leases.filter(pk=holder[0]).delete()
+    with transaction.atomic():
+        return ProviderGrant.objects.create(
+            provider=ProviderGrant.PROVIDER_LOCAL,
+            scope=ProviderGrant.SCOPE_PLAN_CHECKOUT,
+            external_id=str(user.pk),
+        ).pk
+
+
+def _plan_checkout_take_lease(user, plan):
+    """Phase 1, one transaction: refuse, take the lease, read open sessions.
+
+    Returns ``(lease_id, [(row_id, session_id), ...])``. Session rows older
+    than their lifetime are deleted here without asking the provider.
+    """
+    now = timezone.now()
+    with transaction.atomic():
+        Subscription.objects.get_or_create(user=user)
+        sub = _lock_plan_checkout_row(user)
+        if _plan_checkout_verdict(sub, now) == _REFUSE:
+            raise _refuse_renewing(plan, sub)
+        lease_id = _insert_plan_checkout_lease(user, plan, sub, now)
+        rows = _plan_checkout_session_rows(user.pk)
+        rows.filter(created_at__lte=now - _plan_checkout_row_lifetime()).delete()
+        open_sessions = [
+            (pk, external_id.split(":", 1)[1])
+            for pk, external_id in rows.order_by("created_at").values_list("pk", "external_id")
+        ]
+    return lease_id, open_sessions
+
+
+def _plan_checkout_record_session(user, lease_id, expired_row_ids, session_id) -> bool:
+    """Phase 3, one transaction: give back the lease, record the new session.
+
+    False when the lease is no longer this request's (collected as stale)
+    or the row became renewing meanwhile: the session must not be handed
+    out. The rows of sessions whose expiry was confirmed are deleted either
+    way.
+    """
+    now = timezone.now()
+    with transaction.atomic():
+        sub = _lock_plan_checkout_row(user)
+        held, _ = _plan_checkout_leases().filter(pk=lease_id).delete()
+        if expired_row_ids:
+            _plan_checkout_session_rows(user.pk).filter(pk__in=expired_row_ids).delete()
+        if not held or _plan_checkout_verdict(sub, now) == _REFUSE:
+            return False
+        external_id = f"{user.pk}:{session_id}"
+        width = ProviderGrant._meta.get_field("external_id").max_length
+        if width and len(external_id) > width:
+            logger.error(
+                "plan checkout session %s of user %s is too long for its record "
+                "(%d > %d characters): not recorded, so the next checkout cannot "
+                "expire it", session_id, user.pk, len(external_id), width,
+            )
+            return True
+        try:
+            with transaction.atomic():
+                ProviderGrant.objects.create(
+                    provider=ProviderGrant.PROVIDER_LOCAL,
+                    scope=ProviderGrant.SCOPE_PLAN_CHECKOUT_SESSION,
+                    external_id=external_id,
+                )
+        except IntegrityError:
+            pass
+    return True
+
+
+def _release_plan_checkout_lease(user, lease_id, expired_row_ids) -> None:
+    """Give back the lease of a request that creates no session. Never raises."""
+    try:
+        with transaction.atomic():
+            _plan_checkout_leases().filter(pk=lease_id).delete()
+            if expired_row_ids:
+                _plan_checkout_session_rows(user.pk).filter(pk__in=expired_row_ids).delete()
+    except Exception:  # noqa: BLE001 — the lease then ends by its age
+        logger.exception("plan checkout for user %s: could not give back lease %s",
+                         user.pk, lease_id)
+
+
+def _plan_checkout_key(lease_id, plan, success_url, cancel_url) -> str:
+    """The provider idempotency key: the stored lease id and the request."""
+    import hashlib
+    import json
+
+    digest = hashlib.sha256(
+        json.dumps([plan, success_url, cancel_url]).encode()
+    ).hexdigest()[:16]
+    return f"plan-checkout:{lease_id}:{digest}"
+
+
+def _expire_plan_sessions(provider, open_sessions):
+    """Phase 2: expire each recorded session. Returns (confirmed row ids, paid ids).
+
+    A session the provider did not answer about stays recorded; the next
+    request asks again. Never called inside a transaction of this module.
+    """
+    from .providers.base import (
+        CHECKOUT_ALREADY_EXPIRED,
+        CHECKOUT_EXPIRED,
+        CHECKOUT_PAID,
+    )
+
+    confirmed, paid = [], []
+    for row_id, session_id in open_sessions:
+        try:
+            answer = provider.expire_checkout_session(session_id)
+        except Exception as exc:  # noqa: BLE001 — unreachable, not paid
+            logger.warning(
+                "plan checkout session %s could not be expired (%s: %s); the new "
+                "session is created anyway and the old one stays on record",
+                session_id, type(exc).__name__, exc,
+            )
+            continue
+        if answer in (CHECKOUT_EXPIRED, CHECKOUT_ALREADY_EXPIRED):
+            confirmed.append(row_id)
+        elif answer == CHECKOUT_PAID:
+            paid.append(session_id)
+        else:
+            logger.warning(
+                "plan checkout session %s: the provider's expiry answered %r; kept "
+                "on record", session_id, answer,
+            )
+    return confirmed, paid
+
+
+def _expire_unreturned_session(provider, user, session_id) -> None:
+    """Expire a session whose URL is not handed out. Never raises."""
+    try:
+        provider.expire_checkout_session(session_id)
+    except Exception as exc:  # noqa: BLE001 — nobody holds its URL
+        logger.warning(
+            "plan checkout session %s of user %s was not handed out and could not "
+            "be expired (%s: %s)", session_id, user.pk, type(exc).__name__, exc,
+        )
+
+
+def _plan_checkout_in_caller_transaction() -> bool:
+    """A transaction of the caller is open on the connection of ``Subscription``.
+
+    The blocks a test case opens around each test do not count.
+    """
+    from django.db import connections, router
+
+    conn = connections[router.db_for_write(Subscription)]
+    if any(not getattr(b, "_from_testcase", False) for b in conn.atomic_blocks):
+        return True
+    return not conn.in_atomic_block and not conn.get_autocommit()
+
+
+def _create_plan_checkout_session(*, user, plan, success_url, cancel_url):
+    from .payments import PaymentBusy, _with_lock_retry
+
+    if _plan_checkout_in_caller_transaction():
+        logger.warning(
+            "services.create_checkout_session runs inside a database transaction: "
+            "the payment provider is called inside it, and the checkout lease and "
+            "the subscription row lock are held until that transaction ends, so "
+            "a concurrent checkout of the same user waits on the row lock and is "
+            "refused when the lock timeout passes. Call it outside a transaction "
+            "(transaction.non_atomic_requests on the view); from 0.30.0 this raises."
+        )
+    provider = get_provider()
+    _plan_checkout_measure(user, plan)
+    try:
+        lease_id, open_sessions = _with_lock_retry(
+            "plan checkout", lambda: _plan_checkout_take_lease(user, plan)
+        )
+    except PaymentBusy:
+        raise _in_progress(plan) from None
+
+    confirmed, paid = _expire_plan_sessions(provider, open_sessions)
+    if paid:
+        _release_plan_checkout_lease(user, lease_id, confirmed)
+        logger.warning(
+            "plan checkout for user %s: session %s is being paid; no new session",
+            user.pk, ", ".join(paid),
+        )
+        raise _in_progress(plan)
+    kwargs = {"user": user, "package": None, "plan": plan,
+              "success_url": success_url, "cancel_url": cancel_url}
+    if getattr(provider, "checkout_session_options", False) is True:
+        kwargs["idempotence_key"] = _plan_checkout_key(lease_id, plan, success_url, cancel_url)
+        kwargs["expires_in_seconds"] = _plan_checkout_session_ttl()
+    try:
+        url, session_id = provider.create_checkout_session(**kwargs)
+    except BaseException:
+        _release_plan_checkout_lease(user, lease_id, confirmed)
+        raise
+
+    try:
+        recorded = _with_lock_retry(
+            "plan checkout",
+            lambda: _plan_checkout_record_session(user, lease_id, confirmed, session_id),
+        )
+    except PaymentBusy:
+        _release_plan_checkout_lease(user, lease_id, [])
+        recorded = False
+    except BaseException:
+        _release_plan_checkout_lease(user, lease_id, [])
+        _expire_unreturned_session(provider, user, session_id)
+        raise
+    if not recorded:
+        _expire_unreturned_session(provider, user, session_id)
+        raise _in_progress(plan)
+    return url, session_id
+
+
+def _forget_plan_checkout_session(event: dict) -> None:
+    """A completed plan session is no longer open: delete its row, if any."""
+    obj = (event.get("data") or {}).get("object") or {}
+    metadata = obj.get("metadata") or {}
+    user_id, session_id = metadata.get("user_id"), obj.get("id")
+    if not (metadata.get("plan") and user_id and session_id):
+        return
+    _plan_checkout_session_rows(user_id).filter(
+        external_id=f"{user_id}:{session_id}"
+    ).delete()
+
+
+def _drop_abandoned_plan_checkout_rows() -> int:
+    """Delete session rows past their lifetime and leases past the lease time.
+
+    One DELETE. Rows of a user who checks out again are already dropped by
+    that checkout; this is for users who never come back. Not scheduled in
+    this release: ``settle_plan_checkouts`` is held to one query when it
+    has nothing to settle. Returns the number of rows deleted.
+    """
+    now = timezone.now()
+    deleted, _ = ProviderGrant.objects.filter(
+        Q(
+            scope=ProviderGrant.SCOPE_PLAN_CHECKOUT_SESSION,
+            created_at__lte=now - _plan_checkout_row_lifetime(),
+        )
+        | Q(
+            scope=ProviderGrant.SCOPE_PLAN_CHECKOUT,
+            created_at__lte=now - timedelta(seconds=_plan_checkout_lease_seconds()),
+        ),
+        provider=ProviderGrant.PROVIDER_LOCAL,
+    ).delete()
+    return deleted
 
 
 def create_customer_portal(*, customer_id: str, return_url: str) -> str:
@@ -2602,6 +3082,7 @@ def handle_checkout_completed(event: dict) -> None:
     # (a lost claim, a refusal) leaves nothing behind.
     if plan_row.created is not None and not plan_row.written:
         plan_row.created.delete()
+    _forget_plan_checkout_session(event)
 
 
 def _apply_checkout_completed(event: dict, plan_row: _PlanCheckoutRow) -> None:

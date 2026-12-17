@@ -33,7 +33,7 @@
     "/billing/api/v1/checkout": {
       "post": {
         "operationId": "billing_api_v1_checkout_create",
-        "description": "Overridable serializer seam for every billing APIView.\n\nHost projects can swap the request/response serializer of any view by\nsubclassing and setting ``request_serializer_class`` /\n``response_serializer_class`` (or overriding the getters for\nper-request decisions) — no need to rewrite the HTTP method bodies.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "Start a provider checkout for a credit package or a plan. A plan is refused with 409 `error.409.plan_not_purchasable` before the provider is asked, `params`: `reason` (`subscription_active`, `payment_past_due`, `checkout_in_progress`), `plan`, `status`, `current_period_end`, `resolution` (`none`: already subscribed; `manage_payment`: open the portal to pay the open invoice; `cancel_first`: cancel, then buy; `retry`: once, after the `Retry-After` header). A subscription set to end at its period end is not refused. A second plan checkout expires the caller's previous open plan session.\n\n**Permissions:** `IsAuthenticated`",
         "tags": [
           "Checkout"
         ],
@@ -67,6 +67,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CheckoutResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
                 }
               }
             },

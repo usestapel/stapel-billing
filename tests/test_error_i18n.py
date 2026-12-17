@@ -113,6 +113,8 @@ _MACHINE_RU = {
         "Одну из этих позиций можно оплатить только отдельно.",
     "error.501.credit_purchases_disabled":
         "В этом сервисе нельзя купить кредиты.",
+    "error.409.plan_not_purchasable":
+        "Этот тариф сейчас нельзя купить.",
 }
 
 _MACHINE_ES = {
@@ -144,6 +146,8 @@ _MACHINE_ES = {
         "Uno o más conceptos no se pueden pagar en este momento.",
     "error.409.payments_unavailable":
         "El pago en línea no está disponible para este destinatario.",
+    "error.409.plan_not_purchasable":
+        "Este plan no se puede comprar en este momento.",
     "error.409.payment_amount_changed":
         "El importe a pagar ha cambiado; confirme el nuevo importe.",
     "error.409.idempotency_key_reused":

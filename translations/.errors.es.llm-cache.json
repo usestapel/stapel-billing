@@ -75,6 +75,10 @@
     "hash": "c50e735b69caa6a0",
     "text": "El pago en línea no está disponible para este destinatario."
   },
+  "error.409.plan_not_purchasable": {
+    "hash": "16a09e3f79b2d350",
+    "text": "Este plan no se puede comprar en este momento."
+  },
   "error.409.reference_not_payable": {
     "hash": "7dcbd2d2df1108b7",
     "text": "Uno o más conceptos no se pueden pagar en este momento."

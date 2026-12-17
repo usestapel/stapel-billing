@@ -47,6 +47,13 @@ DEFAULTS = {
     "CHECKOUT_SUCCESS_URL": "",
     "CHECKOUT_CANCEL_URL": "",
     "PORTAL_RETURN_URL": "",
+    # A plan checkout holds a per-user lease while it asks the provider for
+    # a session; a lease older than this is a crashed request's and is
+    # collected. Keep it above the provider SDK's request timeout.
+    "CHECKOUT_LEASE_SECONDS": 90,
+    # Lifetime of a plan checkout session at the provider, in seconds
+    # (1800 to 86400). None: the provider's default (24 hours at Stripe).
+    "CHECKOUT_SESSION_TTL_SECONDS": None,
     # Where a person manages their card and their plan. Used ONLY as the
     # call to action in the billing notifications (notifications.py): the
     # "update your payment method" button on a declined charge, and the

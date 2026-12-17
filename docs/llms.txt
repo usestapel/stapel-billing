@@ -2,7 +2,7 @@
 
 Payments and billing: per-user credit wallets held as expiry-aware credit lots over an immutable ledger, reservations (hold/capture/release) for work priced only after it runs, partial charges that record what a wallet could not cover as a collectable debt, plan bundles granted with or without a payment provider, one-off credit packages and subscription plans, Stripe-backed checkout, customer portal and refund clawback, idempotent webhooks and a service-to-service debit endpoint. Reference payments (`stapel_billing.payments`: a host's own invoices paid through any registered provider): `create_payment`, `refund_payment`, `refresh_payment`, `refresh_refund`, `handle_callback` and `apply_snapshot`, healed by `poll_payments`. Each raises `ProviderCallInTransaction` inside a caller's open transaction (use `ProviderCallViewMixin` / `non_atomic_requests` on the view, or call after the commit). A payment freezes the merchant's `recipient_name` and `desk_ref` at creation and no provider call goes out through another desk. A contradiction raises `needs_review` with one `review_reason` by `payments.REVIEW_PRECEDENCE` (amount, currency, recipient, held, refund mismatches, repeat_reference, status_after_success, desk_unreachable, late_success, late_submit, desk_changed) and one `payment.needs_review` per reason.
 
-Contract: axes 6 · surface 76 · extension points 6 · operations 21 · error codes 79.
+Contract: axes 6 · surface 76 · extension points 6 · operations 21 · error codes 80.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Configuration axes — what a product switches on
@@ -271,7 +271,7 @@ Paths are relative to `/billing/api/v1/`.
 ### Webhooks
 - POST /webhooks/stripe — billing_api_v1_webhooks_stripe_create
 
-## Error codes (79) — the StapelError envelope
+## Error codes (80) — the StapelError envelope
 Render `t(code, params)`; branch UX on the remediation. Localized text lives in docs/errors.<lang>.md, not here.
 - error.400.amount_invalid [400] fix_input
 - error.400.bad_request [400] fix_input
@@ -336,6 +336,7 @@ Render `t(code, params)`; branch UX on the remediation. Localized text lives in 
 - error.409.payment_not_refundable [409] verify
 - error.409.payment_not_submitted [409] wait_and_retry
 - error.409.payments_unavailable [409] contact_support
+- error.409.plan_not_purchasable [409] verify
 - error.409.reference_not_payable [409] verify
 - error.409.refund_amount_invalid [409] fix_input
 - error.409.subscription_not_paid [409] verify

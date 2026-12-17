@@ -87,6 +87,63 @@ No migration, no consumer edit.
   read-only list of customers charged by a subscription their row does not
   name, measured at the provider.
 
+### Changed — a plan checkout is refused while a plan renews
+
+- `POST checkout` with a `plan` answers **`409 error.409.plan_not_purchasable`**
+  before the provider is asked, when the caller's paid subscription will
+  renew. `params` (always all five keys):
+  - `reason`: `subscription_active` (renewing), `payment_past_due`
+    (renewing with an unpaid invoice: `past_due`, `unpaid`, `incomplete`,
+    `paused`), `checkout_in_progress` (another plan checkout of this user
+    is being created, or a previous session is being paid);
+  - `resolution`: `none` (already subscribed: refetch `GET subscription`,
+    show the current plan), `manage_payment` (offer the portal to pay the
+    open invoice), `cancel_first` (offer `POST subscription/cancel`, then
+    buy), `retry` (retry once after the `Retry-After` header, seconds);
+  - `plan` (the plan asked for), `status` and `current_period_end` (the
+    caller's paid subscription, `null` when there is none).
+- Not refused, as before: a credit package; a subscription set to end at
+  its period end (`cancel_at_period_end: true`, buying again is how a
+  customer comes back today); an ended subscription; a free row or a comp
+  period alone. A row in any status other than `active`/`trialing` with a
+  future period end is first re-read at the provider; a subscription the
+  provider cannot be asked about, does not know, or cannot re-read is
+  never refused.
+- A second plan checkout of one user expires the previous open plan
+  session before it creates a new one, so at most one is payable. When the
+  expiry gets no answer the new session is created anyway; when the
+  provider refuses it because the old session is complete or being paid,
+  no new session is created (`checkout_in_progress`, `retry`) and the
+  webhook grants what was paid.
+- Two concurrent plan checkouts of one user ask the provider once; the
+  other answers `checkout_in_progress`.
+- `CheckoutView` opts out of `ATOMIC_REQUESTS`. `services.create_checkout_session`
+  called inside a database transaction still works and logs a WARNING;
+  from 0.30.0 it raises.
+- Front ends: map `error.409.plan_not_purchasable` by `params.resolution`.
+  No route, axis or capability is added; `GET capabilities` is unchanged,
+  and a client reads an absent `capabilities.subscriptions` object as
+  every feature off.
+
+### Added — plan checkout seams
+
+- `PaymentProvider.checkout_session_options` (default `False`): a provider
+  that sets it receives `idempotence_key` and `expires_in_seconds` in
+  `create_checkout_session`; any other provider gets the five keywords it
+  always got. `PaymentProvider.expire_checkout_session(session_id)`
+  (`expired` / `already_expired` / `paid`, `ProviderUnavailable` when the
+  provider did not answer); the default answers `expired` and does nothing.
+  `StripeProvider` implements both.
+- Settings `CHECKOUT_LEASE_SECONDS` (90) and `CHECKOUT_SESSION_TTL_SECONDS`
+  (unset: the provider's 24 hours; held to 1800..86400).
+- W114: plans are sold and neither `PORTAL_RETURN_URL` nor `FRONTEND_URL`
+  is set.
+- A user's next plan checkout deletes their open-session rows past the
+  session lifetime and their stale lease; `erase_subject` deletes the
+  user's rows of both kinds.
+- The plan checkout's lock waits are bounded by
+  `PAYMENT_CLAIM_LOCK_TIMEOUT_MS`, the reference payments' setting.
+
 ### Tests
 
 - `tests/lock_order.py`: a runtime recorder on PostgreSQL that fails any
@@ -99,6 +156,10 @@ No migration, no consumer edit.
   `tests/test_duplicate_subscription_report.py` and the PostgreSQL race
   `tests/test_duplicate_subscriptions_postgres.py` (two deliveries of one
   duplicate's checkout: one grant, one review row, one fact).
+- `tests/test_plan_checkout.py` and the PostgreSQL races
+  `tests/test_plan_checkout_postgres.py` (two concurrent plan checkouts:
+  one provider call; a row lock held past the lock timeout: 409, nothing
+  written).
 
 ## [0.29.0] — 2026-12-17
 

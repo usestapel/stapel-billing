@@ -545,6 +545,41 @@ def check_plan_checkouts_are_settled(app_configs, **kwargs):
     )]
 
 
+@checks.register(checks.Tags.compatibility)
+def check_plan_exits(app_configs, **kwargs):
+    """W114: plans are sold and no return URL for the customer portal is set.
+
+    A refused plan checkout (``payment_past_due``) offers the portal to pay
+    the open invoice. Without ``PORTAL_RETURN_URL`` or ``FRONTEND_URL`` the
+    portal opens only when the client sends its own ``return_url``. This
+    check cannot see whether the provider account has its portal configured
+    (the portal then answers 502); ``POST subscription/cancel`` stays an
+    exit either way.
+    """
+    from .catalog import get_plans
+    from .conf import axis_on, billing_settings, credit_purchases_disabled
+    from .redirects import frontend_url
+
+    if credit_purchases_disabled() or not axis_on("BILLING_CREDIT_PURCHASES"):
+        return []
+    if not any(plan.price_cents > 0 for plan in get_plans()):
+        return []
+    if billing_settings.PORTAL_RETURN_URL or frontend_url():
+        return []
+    return [checks.Warning(
+        "Plans are sold and neither STAPEL_BILLING['PORTAL_RETURN_URL'] nor "
+        "FRONTEND_URL is set: GET portal works only when the client sends "
+        "return_url, so a customer refused with payment_past_due may have "
+        "no way to the provider's portal.",
+        hint=(
+            "Set PORTAL_RETURN_URL (or FRONTEND_URL). This check cannot see "
+            "whether the provider account has its customer portal configured; "
+            "check that in the provider's dashboard."
+        ),
+        id="stapel_billing.W114",
+    )]
+
+
 @checks.register(checks.Tags.database)
 def check_duplicate_subscription_reviews(app_configs, databases=None, **kwargs):
     """W112: duplicate subscriptions recorded and not yet resolved by a person.
