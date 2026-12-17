@@ -801,6 +801,21 @@ class ProviderGrant(models.Model):
     SCOPE_NOTIFY_PAYMENT = "notify_payment"
     SCOPE_NOTIFY_PAYMENT_FAILED = "notify_payment_failed"
     SCOPE_NOTIFY_SUBSCRIPTION_ENDING = "notify_subscription_ending"
+    SCOPE_NOTIFY_DUPLICATE_SUBSCRIPTION = "notify_duplicate_subscription"
+
+    #: The review record of a second provider subscription that charged one
+    #: user beside the one their row names (``services``, "Duplicate
+    #: subscriptions"). ``provider=PROVIDER_LOCAL``, ``external_id`` = the
+    #: subscription that does not stay (the loser). ``_CANCELLED``: the
+    #: provider confirmed it will not renew (or it had already ended).
+    #: ``_RESOLVED``: a person closed the review.
+    SCOPE_DUPLICATE_SUBSCRIPTION = "duplicate_subscription"
+    SCOPE_DUPLICATE_SUBSCRIPTION_CANCELLED = "duplicate_subscription_cancelled"
+    SCOPE_DUPLICATE_SUBSCRIPTION_RESOLVED = "duplicate_subscription_resolved"
+
+    #: Rows written by this library about its own decisions, not about an
+    #: object a provider issued (also used by SCOPE_PLAN_BUNDLE).
+    PROVIDER_LOCAL = "local"
 
     #: The pseudo-provider the notification claims above are taken under.
     #: Same precedent as ``"local"`` for SCOPE_PLAN_BUNDLE: the column

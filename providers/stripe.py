@@ -148,6 +148,13 @@ class StripeProvider(PaymentProvider):
             cancel_url=cancel_url,
             client_reference_id=str(user.id),
             metadata={"user_id": str(user.id), "plan": plan_entry.slug},
+            # On the subscription itself, so its events and invoices name
+            # their buyer. Safe only with the routing rule of
+            # services._resolve_local_subscription (a row that names another
+            # subscription is never returned by user or customer).
+            subscription_data={
+                "metadata": {"user_id": str(user.id), "plan": plan_entry.slug}
+            },
             line_items=[
                 {
                     "price_data": {

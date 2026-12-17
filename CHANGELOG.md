@@ -35,6 +35,57 @@ No migration, no consumer edit.
     `post_save(created=True)` and a `post_delete` for a row that never
     commits.
   No receiver on `Subscription` exists in the Stapel libraries.
+- A second renewing subscription of one user (MODULE.md, "Duplicate
+  subscriptions"):
+  - is now cancelled at its period end by the library, after commit, and
+    retried hourly by the new task `stapel_billing.tasks.settle_plan_checkouts`
+    (beat entry `billing-settle-plan-checkouts`). `get_billing_beat_schedule()`
+    includes it when credit purchases are on and the provider is configured,
+    and when called from a settings module; `plan_checkouts=False` leaves it
+    out. A host that writes its beat schedule by hand adds it (W113);
+  - emits the new fact `subscription.duplicate_detected` and asks for the
+    notification `billing.duplicate_subscription`, which stapel-notifications
+    must register (copy en/ru/es) before the letter is delivered;
+  - leaves a review row; `manage.py check --database default` (and `migrate`)
+    report unresolved ones as W112 until
+    `services.resolve_duplicate_subscription(...)` is called.
+- A plan checkout whose user's row names another subscription asks the
+  provider twice before it is granted (both subscriptions are re-read).
+  When the provider cannot be asked, the webhook answers 500 with
+  `SubscriptionNotMeasured` and the provider redelivers it; nothing is
+  granted until it can. A provider that cannot re-read subscriptions
+  (`fetch_subscription` not implemented) cannot complete such a checkout.
+- Plan checkout sessions carry `subscription_data.metadata`
+  (`user_id`, `plan`) on the provider subscription.
+
+### Fixed — a second subscription no longer damages the first
+
+- Events of a subscription that is not the one a user's row names no longer
+  reach that row through the customer id or `metadata.user_id`: a
+  duplicate's `customer.subscription.updated` / `.deleted` cannot overwrite
+  or cancel the paying row. Events of a recorded duplicate are dropped.
+- A customer who cancelled and buys again is `active` with the new
+  subscription's period as soon as the checkout is processed. The provider
+  clock now restarts when the row starts naming another subscription, so the
+  new subscription's earlier events no longer leave the row `cancelled`.
+- Two renewing subscriptions: the session's bundle is granted once and dated
+  with its own period; the dearer plan stays on the row (same currency;
+  otherwise the newer; a plan no longer in the catalogue loses); the other
+  is cancelled, recorded for review, announced and the customer is told.
+- A renewal of a subscription no row names is booked (zero credits,
+  `payment.completed`) for the user its ledger or metadata names, recorded
+  and cancelled, instead of an ERROR line only.
+- A refund or credit note of a recorded duplicate's payment takes back the
+  unspent credits and opens no debt for the spent part
+  (`claw_back_grant(..., suppress_debt=True)`).
+
+### Added
+
+- `services.measure_subscription`, `services.record_duplicate_subscription`,
+  `services.resolve_duplicate_subscription`, `tasks.settle_plan_checkouts`.
+- `manage.py billing_report_duplicate_subscriptions [--json] [--offline]`:
+  read-only list of customers charged by a subscription their row does not
+  name, measured at the provider.
 
 ### Tests
 
@@ -44,6 +95,10 @@ No migration, no consumer edit.
 - `tests/test_subscription_routes.py` pins route 3 of
   `_resolve_local_subscription` (by `metadata.user_id`) for a row without
   provider ids.
+- `tests/test_duplicate_subscriptions.py`,
+  `tests/test_duplicate_subscription_report.py` and the PostgreSQL race
+  `tests/test_duplicate_subscriptions_postgres.py` (two deliveries of one
+  duplicate's checkout: one grant, one review row, one fact).
 
 ## [0.29.0] — 2026-12-17
 

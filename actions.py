@@ -30,9 +30,10 @@ consumes is indistinguishable from an owner that emits nothing:
   answer for the other (``stapel_core.lifecycle.E001``). Routed through
   ``services.merge_wallets``, so the wallet's invariants have one
   implementation here too.
-* ``payment.completed`` / ``payment.failed`` / ``subscription.changed`` —
-  the receipt, the declined-card notice, and the "your plan will not renew"
-  notice. See :mod:`stapel_billing.notifications` for why the subscriber
+* ``payment.completed`` / ``payment.failed`` / ``subscription.changed`` /
+  ``subscription.duplicate_detected`` — the receipt, the declined-card
+  notice, the "your plan will not renew" notice and the "you had two
+  subscriptions, this one continues" notice. See :mod:`stapel_billing.notifications` for why the subscriber
   belongs in this library and the template belongs upstream in
   stapel-notifications.
 
@@ -402,10 +403,50 @@ def handle_subscription_ending_notification(event):
     )
 
 
+@on_action("subscription.duplicate_detected")
+def handle_duplicate_subscription_notification(event):
+    """Tell the customer which of their two subscriptions continues.
+
+    Once per duplicate (keyed on the subscription that does not stay): the
+    plan that continues, that the other will not renew, and that the
+    overlap is refunded. Without this letter a customer whose lower-plan
+    purchase lost to the higher plan goes on paying the higher price against
+    their latest action. A host that replaces this subscriber sends its own.
+    """
+    from .models import ProviderGrant
+    from .notifications import (
+        TYPE_DUPLICATE_SUBSCRIPTION,
+        duplicate_subscription_variables,
+    )
+
+    payload = event.payload or {}
+    user_id = payload.get("user_id")
+    loser = payload.get("loser_subscription_id")
+    if not user_id or not loser:
+        logger.error(
+            "subscription.duplicate_detected without user_id/"
+            "loser_subscription_id (%s) — cannot address a letter",
+            getattr(event, "event_id", "?"),
+        )
+        return
+    if _too_stale_to_send(
+        payload.get("detected_at"), what="subscription.duplicate_detected", ref=loser
+    ):
+        return
+    _claim_and_send(
+        scope=ProviderGrant.SCOPE_NOTIFY_DUPLICATE_SUBSCRIPTION,
+        external_id=loser,
+        notification_type=TYPE_DUPLICATE_SUBSCRIPTION,
+        user_id=user_id,
+        variables=duplicate_subscription_variables(payload),
+    )
+
+
 __all__ = [
     "handle_user_merged",
     "handle_payment_completed_notification",
     "handle_payment_failed_notification",
     "handle_subscription_ending_notification",
+    "handle_duplicate_subscription_notification",
     "NotificationNotQueued",
 ]

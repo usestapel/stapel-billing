@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "subscription.duplicate_detected",
+  "description": "A second provider subscription charged the same user beside the one their subscription row names. One of the two stays on the row; the other (the loser) is cancelled at its period end after commit, retried until the provider confirms, and recorded for review. Emitted once per loser: when a paid checkout session meets a renewing subscription (session_id is the dedupe key), or when a renewal of a subscription no row names is booked for its user (invoice_id). The customer has received what they paid for; the overlap is refunded by a person.",
+  "type": "object",
+  "required": [
+    "user_id",
+    "loser_subscription_id",
+    "rule",
+    "detected_at"
+  ],
+  "properties": {
+    "user_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "loser_subscription_id": {
+      "type": "string",
+      "description": "The provider subscription that does not stay and is cancelled."
+    },
+    "kept_subscription_id": {
+      "type": "string",
+      "description": "The provider subscription the row names after the decision. Absent when the user's row renews no subscription."
+    },
+    "kept_plan": {
+      "type": "string",
+      "description": "Plan slug of the kept subscription. Absent with kept_subscription_id."
+    },
+    "loser_plan": {
+      "type": "string",
+      "description": "Plan slug the loser was bought for, when known."
+    },
+    "rule": {
+      "type": "string",
+      "enum": [
+        "higher_price",
+        "equal_price_newer",
+        "other_currency_newer",
+        "unknown_plan_loses",
+        "both_plans_unknown",
+        "unattached_renewal"
+      ],
+      "description": "Why the kept subscription stays. unattached_renewal: found at a renewal of a subscription no row names."
+    },
+    "session_id": {
+      "type": "string",
+      "description": "The checkout session that revealed the duplicate; the dedupe key of this fact."
+    },
+    "invoice_id": {
+      "type": "string",
+      "description": "The renewal invoice that revealed the duplicate, when no session did."
+    },
+    "detected_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": true
+}

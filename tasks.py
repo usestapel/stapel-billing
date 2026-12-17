@@ -30,6 +30,8 @@ GRANT_PLAN_BUNDLES_TASK_NAME = "stapel_billing.tasks.grant_plan_bundles"
 POLL_PAYMENTS_TASK_NAME = "stapel_billing.tasks.poll_payments"
 #: The beat entry name ``get_billing_beat_schedule()`` gives the poll.
 POLL_PAYMENTS_BEAT_ENTRY = "billing-poll-payments"
+SETTLE_PLAN_CHECKOUTS_TASK_NAME = "stapel_billing.tasks.settle_plan_checkouts"
+SETTLE_PLAN_CHECKOUTS_BEAT_ENTRY = "billing-settle-plan-checkouts"
 
 
 def expire_credit_lots() -> int:
@@ -196,7 +198,35 @@ def _reference_payments_scheduled(reference_payments: bool | None) -> bool:
     return reference_payments_on()
 
 
-def get_billing_beat_schedule(*, reference_payments: bool | None = None) -> dict:
+def _plan_checkouts_scheduled(plan_checkouts: bool | None = None) -> bool:
+    """Whether the schedule carries ``billing-settle-plan-checkouts``.
+
+    An explicit argument wins. With Django settings ready: credit purchases
+    are on and the payment provider reports itself configured. Inside a
+    settings module they are not ready, and the entry is included: it is
+    one indexed query an hour where there is nothing to settle.
+    """
+    if plan_checkouts is not None:
+        return bool(plan_checkouts)
+    from django.conf import settings
+
+    if not settings.configured:
+        return True
+    from .conf import axis_on, credit_purchases_disabled
+
+    if credit_purchases_disabled() or not axis_on("BILLING_CREDIT_PURCHASES"):
+        return False
+    try:
+        from .services import get_provider
+
+        return bool(get_provider().is_configured())
+    except Exception:  # noqa: BLE001 — a provider that cannot load sells nothing
+        return False
+
+
+def get_billing_beat_schedule(
+    *, reference_payments: bool | None = None, plan_checkouts: bool | None = None
+) -> dict:
     """Add to ``CELERY_BEAT_SCHEDULE`` in your Django settings.
 
     Hourly expiry rather than daily: the credits die at a moment the
@@ -217,6 +247,11 @@ def get_billing_beat_schedule(*, reference_payments: bool | None = None) -> dict
     A mismatch is a system check finding: E112 (axis on, no entry) or W109
     (entry, axis off), seen by ``manage.py check`` (not when a worker
     starts).
+
+    ``billing-settle-plan-checkouts`` (hourly) retries the cancel of a
+    duplicate subscription the provider has not confirmed; see
+    :func:`_plan_checkouts_scheduled` for when it is included. A host that
+    sells plans and builds its schedule without it gets W113.
     """
     try:
         from celery.schedules import crontab
@@ -259,7 +294,25 @@ def get_billing_beat_schedule(*, reference_payments: bool | None = None) -> dict
             "task": POLL_PAYMENTS_TASK_NAME,
             "schedule": crontab(),
         }
+    if _plan_checkouts_scheduled(plan_checkouts):
+        schedule[SETTLE_PLAN_CHECKOUTS_BEAT_ENTRY] = {
+            "task": SETTLE_PLAN_CHECKOUTS_TASK_NAME,
+            "schedule": crontab(minute=45),         # every hour at :45
+        }
     return schedule
+
+
+def settle_plan_checkouts() -> dict:
+    """Retry the cancel of every duplicate subscription not yet confirmed.
+
+    A duplicate is cancelled right after the commit that records it; this
+    is the retry when that call failed or never ran (a crash between commit
+    and call). Each one is measured first, so one that already ended is
+    confirmed without a second cancel. Returns a count per outcome.
+    """
+    from .services import _settle_duplicate_subscriptions
+
+    return _settle_duplicate_subscriptions()
 
 
 def poll_payments() -> dict:
@@ -288,6 +341,9 @@ else:
         grant_plan_bundles
     )
     poll_payments = shared_task(name=POLL_PAYMENTS_TASK_NAME)(poll_payments)
+    settle_plan_checkouts = shared_task(name=SETTLE_PLAN_CHECKOUTS_TASK_NAME)(
+        settle_plan_checkouts
+    )
 
 
 __all__ = [
@@ -297,10 +353,13 @@ __all__ = [
     "POLL_PAYMENTS_BEAT_ENTRY",
     "POLL_PAYMENTS_TASK_NAME",
     "RECONCILE_TASK_NAME",
+    "SETTLE_PLAN_CHECKOUTS_BEAT_ENTRY",
+    "SETTLE_PLAN_CHECKOUTS_TASK_NAME",
     "expire_credit_lots",
     "expire_holds",
     "get_billing_beat_schedule",
     "grant_plan_bundles",
     "poll_payments",
     "reconcile_wallets",
+    "settle_plan_checkouts",
 ]

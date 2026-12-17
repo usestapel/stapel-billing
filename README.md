@@ -28,7 +28,7 @@ pip install stapel-billing
 | Python | `>=3.11` (3.11, 3.12, 3.13, 3.14) |
 | HTTP operations | 21 |
 | Config axes | 6 |
-| Usage surface | 72 |
+| Usage surface | 76 |
 | Extension points | 6 |
 | Error codes | 79 |
 | Fleet dependencies | [`stapel-auth`](https://github.com/usestapel/stapel-auth) (optional) · [`stapel-core`](https://github.com/usestapel/stapel-core) |

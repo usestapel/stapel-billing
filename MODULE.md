@@ -1334,6 +1334,142 @@ suite on PostgreSQL. It cannot see:
 - raw SQL outside Django cursors, shared (`KEY SHARE`) locks, and locks
   host code takes around billing calls.
 
+The duplicate-subscription claims (scopes `duplicate_subscription*`, below)
+are inserted after every write to the subscription row in their
+transaction. The recorder does not list these scopes and labels them
+`grant:?`, which it treats like an `invoice` claim: a subscription write
+after one fails the test.
+
+## Duplicate subscriptions (Unreleased)
+
+A user's `Subscription` row names one provider subscription. A second one
+can still be paid for (a session opened before the first existed, an older
+pod during a rolling deploy). From 0.29.1 the customer receives what that
+session paid for, at most one of the two goes on renewing, and nothing
+depends on a person acting first.
+
+**Routing.** `_resolve_local_subscription` finds a subscription's row by id;
+by customer (route 2) and by `metadata.user_id` (route 3) only a row that
+names no subscription or this one. A row naming another subscription
+belongs to that one, so the events of a second subscription never overwrite
+or cancel it. The plan checkout sets `subscription_data.metadata =
+{user_id, plan}` (Stripe adapter); the two ship together. Events of a
+recorded duplicate are acknowledged and dropped, not parked.
+
+**The provider clock belongs to a subscription.** The staleness test of a
+checkout applies only when the row already names the session's
+subscription. When the row starts naming another one, status is written
+`active`, `last_provider_event_at` is set to the checkout event's own
+`created`, the previous subscription's `cancel_at_period_end`,
+`cancelled_at` and period are cleared, and the period comes from the
+parked measurement. A `prepare` step never writes the clock.
+
+**Measurement.** `measure_subscription(id) -> SubscriptionMeasurement`:
+`outcome` is `measured`, `missing` or `unavailable`; it never raises for a
+provider failure, never writes, and answers `unavailable` inside a
+database transaction without calling the provider. `missing` changes no row
+by itself. `reconcile_subscriptions` is not used by these decisions and is
+unchanged.
+
+**The checkout (`handle_checkout_completed.prepare`, no transaction).** Only
+when the buyer's row names a non-empty subscription other than the
+session's, both are measured. `unavailable` for either, or `missing` for
+the session's own, raises `SubscriptionNotMeasured`: the event stays
+unprocessed with that error and is redelivered. The session's measured
+period is parked (`PendingSubscriptionPeriod`, stamped with the event's
+`created`). The handler reads the measurements of this event only; called
+without its `prepare` in that case, it raises.
+
+**The decision (the handler's transaction, row locked first).**
+
+| Row's subscription, measured | Session's subscription | Result |
+|---|---|---|
+| missing, `canceled`, `incomplete_expired`, or set to end at period end | any | adopt the session's (clock rule above); no review |
+| renewing | set to end, or ended | keep the row; grant the session; no review |
+| renewing | renewing | **duplicate** |
+
+A duplicate: the session's bundle is granted once (`SUBSCRIPTION_BONUS`,
+`metadata.stripe_subscription_id` = the session's subscription,
+`duplicate_of` = the other one), its lot dated with the session
+subscription's measured period end; `payment.completed` as for any plan
+payment. Which one stays on the row:
+
+- both plans in the catalogue, same currency: the higher `price_cents`;
+  equal price: the newer (provider `created`; when it cannot tell, the
+  session's);
+- different currencies: the newer;
+- a plan the catalogue no longer has loses; both unknown: the newer.
+
+Known limits: the catalogue price is compared, not what is charged (a
+trialing or discounted plan counts at its list price); a host whose ladder
+is not ordered by price gets the price rule until `PLAN_CHANGE_DIRECTION`
+(0.30.0); only monthly plans exist, other intervals would need
+normalising.
+
+Then, in the same transaction and after the row is written: the review row
+(`ProviderGrant`, provider `local`, scope `duplicate_subscription`,
+`external_id` = the loser), the fact `subscription.duplicate_detected`
+(dedupe key `session_id`; `invoice_id` when found at a renewal) and, after
+commit, the cancel.
+
+**The cancel is durable.** After commit the loser is measured, then
+`cancel_subscription` (cancel at period end) is called; success, or a
+loser already ended, missing or set to end, writes scope
+`duplicate_subscription_cancelled`. A failure is logged. The hourly task
+`tasks.settle_plan_checkouts` (beat entry `billing-settle-plan-checkouts`)
+retries every review row without that confirmation; with nothing to do it
+is one indexed query. `get_billing_beat_schedule()` includes the entry when
+credit purchases are on and the provider reports itself configured, and
+always when called before settings are ready (a settings module); pass
+`plan_checkouts=False` to leave it out. W113: a beat-driven host that sells
+plans without the entry.
+
+**Renewals of a duplicate.** `invoice.paid` for a subscription no row names
+is attributed by a ledger row that names it (as its own or as
+`duplicate_of`), else by the subscription metadata on the invoice. It is
+booked as a zero-credit `SUBSCRIPTION_BONUS` row with
+`duplicate_subscription: true` and `payment.completed`; nothing is granted;
+the review row is recorded if missing (with the fact, rule
+`unattached_renewal`) and the cancel follows after commit. Its `prepare`
+re-sends the cancel of a recorded duplicate that is not confirmed. An
+invoice nobody can be attributed keeps the 0.29.0 ERROR.
+
+**Refunds of a duplicate open no debt.** A `charge.refunded` or
+`credit_note.created` whose grant row names a recorded duplicate
+(`metadata.stripe_subscription_id`) claws back what is unspent and books
+the spent part as forgiven (`forgiven_spent`, `forgiven_reason:
+duplicate_subscription`) instead of opening a `CreditDebt`. Disputes keep
+the ordinary clawback. `claw_back_grant(..., suppress_debt=True)` is the
+switch.
+
+**Telling the customer.** `actions.handle_duplicate_subscription_notification`
+sends `billing.duplicate_subscription` once per loser (send-once claim,
+provider `notify`, scope `notify_duplicate_subscription`) with
+`kept_item_name`, `loser_item_name` and `manage_url` when known. The type
+and its copy are registered in stapel-notifications like the other
+`billing.*` types; a host that replaces this subscriber sends its own.
+
+**What a person does.** `manage.py billing_report_duplicate_subscriptions
+[--json] [--offline] [--dry-run]` (read-only) lists: subscription ids on a
+user's plan ledger rows that differ from the row's; parked periods no row
+names; recorded duplicates with whether the cancel is confirmed and the
+review resolved; rows detached from their user that still name a
+subscription; and webhook events left unprocessed with an error. Unless
+`--offline`, each candidate is measured. Then:
+
+1. refund the overlap (the duplicate's payments) in the provider's
+   dashboard; for an orphan from before 0.29.1 call
+   `services.record_duplicate_subscription(id, actor=..., note=...)` first,
+   so the refund opens no debt and the hourly task cancels it;
+2. `services.resolve_duplicate_subscription(id, actor=..., note=...)`
+   closes the review (it records a person's word, logged with actor and
+   note; it measures no refund);
+3. W112 (a database check: `migrate`, `check --database`) counts reviews
+   not resolved.
+
+The review lives in `ProviderGrant` rows until 0.30.0 adds a table; no
+migration in 0.29.1.
+
 ## Route axes (since 0.29.0)
 
 Each block of the URLconf is mounted through
@@ -1516,6 +1652,7 @@ live in `schemas/emits/`, `schemas/consumes/` and `schemas/functions/`.
 | `payment.refunded` (credit and plan payments) | `user_id`, `refund_amount_minor` (this refund), `currency`, `created_at`, `refund_id`, `refund_kind`, `provider`, `simulated` | `charge.refunded` (once per provider refund), a dispute closed lost |
 | `payment.completed` / `payment.failed` / `payment.needs_review` / `payment.refunded` (reference payments, since 0.26.0), `payment.refund_failed` (since 0.26.1) | `payment_id`, `items`, … — see **Reference payments** | Provider-measured transitions of a reference payment |
 | `subscription.changed` | `user_id`, `plan`, `status` (+ `current_period_end`) | Subscription created / status updated / deleted |
+| `subscription.duplicate_detected` (Unreleased) | `user_id`, `loser_subscription_id`, `rule`, `detected_at` (+ `kept_subscription_id`, `kept_plan`, `loser_plan`, `session_id` or `invoice_id`) | Once per duplicate subscription recorded (see **Duplicate subscriptions**); the bundled subscriber sends `billing.duplicate_subscription` |
 | `gdpr.section.erased` | `owner`, `subject_type`, `subject_key`, `correlation_id`, `receipt_id`, `counts` | Receipt for one erasure — same transaction as the erasure (see **Erasure**) |
 | `gdpr.owner.alive` | `owner`, `subject_types` (+ `correlation_id`) | Answer to the liveness probe |
 

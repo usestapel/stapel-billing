@@ -511,6 +511,87 @@ def check_route_axes(app_configs, **kwargs):
     return found
 
 
+@checks.register(checks.Tags.compatibility)
+def check_plan_checkouts_are_settled(app_configs, **kwargs):
+    """W113: plans are sold and nothing retries a duplicate's cancel.
+
+    A duplicate subscription is cancelled right after the commit that
+    records it; when that call fails or never runs, only
+    ``settle_plan_checkouts`` cancels it before its next renewal. Fires for
+    hosts that drive a ``CELERY_BEAT_SCHEDULE``, sell through a configured
+    provider and have no entry for it.
+    """
+    from django.conf import settings
+
+    from .tasks import SETTLE_PLAN_CHECKOUTS_TASK_NAME, _plan_checkouts_scheduled
+
+    schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None)
+    if not schedule or not _plan_checkouts_scheduled():
+        return []
+    if SETTLE_PLAN_CHECKOUTS_TASK_NAME in {
+        (entry or {}).get("task") for entry in schedule.values()
+    }:
+        return []
+    return [checks.Warning(
+        f"CELERY_BEAT_SCHEDULE has no entry for {SETTLE_PLAN_CHECKOUTS_TASK_NAME}: "
+        "a duplicate subscription whose cancel failed keeps renewing until "
+        "someone cancels it by hand.",
+        hint=(
+            "CELERY_BEAT_SCHEDULE = {**get_billing_beat_schedule(), ...} "
+            "(stapel_billing.tasks), or run stapel_billing.tasks."
+            "settle_plan_checkouts hourly from your own scheduler."
+        ),
+        id="stapel_billing.W113",
+    )]
+
+
+@checks.register(checks.Tags.database)
+def check_duplicate_subscription_reviews(app_configs, databases=None, **kwargs):
+    """W112: duplicate subscriptions recorded and not yet resolved by a person.
+
+    Each needs a person: the overlap is refunded by hand, then
+    ``services.resolve_duplicate_subscription`` closes it. Runs where Django
+    runs database checks (``migrate``, ``check --database <alias>``), not
+    when a web or worker process starts; an absent table is not a finding.
+    """
+    from django.db import DatabaseError, router
+
+    from .models import ProviderGrant
+
+    found = []
+    for alias in databases or ():
+        if not router.allow_migrate_model(alias, ProviderGrant):
+            continue
+        grants = ProviderGrant.objects.using(alias).filter(
+            provider=ProviderGrant.PROVIDER_LOCAL
+        )
+        open_reviews = grants.filter(
+            scope=ProviderGrant.SCOPE_DUPLICATE_SUBSCRIPTION
+        ).exclude(
+            external_id__in=grants.filter(
+                scope=ProviderGrant.SCOPE_DUPLICATE_SUBSCRIPTION_RESOLVED
+            ).values("external_id")
+        )
+        try:
+            if not open_reviews.exists():
+                continue
+            count = _bounded_count(open_reviews)
+        except DatabaseError:
+            continue
+        found.append(checks.Warning(
+            f"Database '{alias}' has {count} duplicate subscription(s) recorded "
+            "and not resolved: a customer was charged twice in parallel and the "
+            "overlap has not been confirmed as refunded.",
+            hint=(
+                "manage.py billing_report_duplicate_subscriptions lists them; "
+                "refund the overlap, then call stapel_billing.services."
+                "resolve_duplicate_subscription(<id>, actor=..., note=...)."
+            ),
+            id="stapel_billing.W112",
+        ))
+    return found
+
+
 #: A dormant-data count stops here and reports "at least".
 DORMANT_COUNT_CAP = 1000
 

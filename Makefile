@@ -113,7 +113,12 @@ PYTHON ?= python3
 # the file says nothing about the payment path a host is most likely to call.
 # Raised again in 0.29.0, by the five route axes (one line each, summaries
 # cut to a sentence first) and GET capabilities: measured 9037.
-LLMS_BUDGET ?= 9050
+# Raised again for the duplicate-subscription safeguard (0.29.1), by four
+# entries: measure_subscription (the read every subscription decision must
+# use instead of reconcile_subscriptions), record_/resolve_duplicate_subscription
+# (the operator's half of the review) and the settle_plan_checkouts task.
+# Each intent was cut to one sentence first; measured 9237.
+LLMS_BUDGET ?= 9250
 
 contract:
 	$(PYTHON) -m stapel_billing._codegen --out docs
