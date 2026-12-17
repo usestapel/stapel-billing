@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "subscription.duplicate_detected",
-  "description": "A second provider subscription charged the same user beside the one their subscription row names. One of the two stays on the row; the other (the loser) is cancelled at its period end after commit, retried until the provider confirms, and recorded for review. Emitted once per loser: when a paid checkout session meets a renewing subscription (session_id is the dedupe key), or when a renewal of a subscription no row names is booked for its user (invoice_id). The customer has received what they paid for; the overlap is refunded by a person.",
+  "description": "A second provider subscription charged the same user beside the one their subscription row names. One of the two stays on the row; the other (the loser) is cancelled at its period end after commit, retried until the provider confirms, and recorded for review. Emitted once per loser, in the transaction that writes its review row (that row's unique claim is what makes it once; the outbox partitions by user_id): when a paid checkout session meets a renewing subscription (session_id), or when a renewal of a renewing subscription no row names is booked for its user (invoice_id). The customer has received what they paid for; the overlap is refunded by a person.",
   "type": "object",
   "required": [
     "user_id",
@@ -38,13 +38,15 @@
         "other_currency_newer",
         "unknown_plan_loses",
         "both_plans_unknown",
-        "unattached_renewal"
+        "paid_over_unpaid",
+        "unattached_renewal",
+        "unmeasured"
       ],
-      "description": "Why the kept subscription stays. unattached_renewal: found at a renewal of a subscription no row names."
+      "description": "Why the kept subscription stays. paid_over_unpaid: one is active or trialing, the other past_due, unpaid, incomplete or paused. unattached_renewal: found at a renewal of a subscription no row names. unmeasured: the provider cannot re-read subscriptions, so the one just paid for stays."
     },
     "session_id": {
       "type": "string",
-      "description": "The checkout session that revealed the duplicate; the dedupe key of this fact."
+      "description": "The checkout session that revealed the duplicate."
     },
     "invoice_id": {
       "type": "string",

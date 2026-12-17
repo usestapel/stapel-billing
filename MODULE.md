@@ -1365,10 +1365,11 @@ subscription. When the row starts naming another one, status is written
 parked measurement. A `prepare` step never writes the clock.
 
 **Measurement.** `measure_subscription(id) -> SubscriptionMeasurement`:
-`outcome` is `measured`, `missing` or `unavailable`; it never raises for a
-provider failure, never writes, and answers `unavailable` inside a
-database transaction without calling the provider. `missing` changes no row
-by itself. `reconcile_subscriptions` is not used by these decisions and is
+`outcome` is `measured`, `missing`, `unavailable` (a retry may measure it)
+or `unsupported` (`fetch_subscription` raises `NotImplementedError`; no
+retry will); it never raises for a provider failure, never writes, and
+answers `unavailable` inside a database transaction without calling the
+provider. `missing` changes no row by itself. `reconcile_subscriptions` is not used by these decisions and is
 unchanged.
 
 **The checkout (`handle_checkout_completed.prepare`, no transaction).** Only
@@ -1378,7 +1379,12 @@ the session's own, raises `SubscriptionNotMeasured`: the event stays
 unprocessed with that error and is redelivered. The session's measured
 period is parked (`PendingSubscriptionPeriod`, stamped with the event's
 `created`). The handler reads the measurements of this event only; called
-without its `prepare` in that case, it raises.
+without its `prepare` in that case, it raises. `unsupported` does not
+raise (no redelivery would measure it): the handler adopts the session's
+subscription onto the row and grants it; a row whose status is already
+`cancelled` or `incomplete_expired` gets no review, any other row's
+subscription is recorded as the loser (rule `unmeasured`) and cancelled
+without a measurement.
 
 **The decision (the handler's transaction, row locked first).**
 
@@ -1390,10 +1396,13 @@ without its `prepare` in that case, it raises.
 
 A duplicate: the session's bundle is granted once (`SUBSCRIPTION_BONUS`,
 `metadata.stripe_subscription_id` = the session's subscription,
-`duplicate_of` = the other one), its lot dated with the session
-subscription's measured period end; `payment.completed` as for any plan
-payment. Which one stays on the row:
+`duplicate_of` = the other one, `duplicate_of_plan` = its plan), its lot
+dated with the session subscription's measured period end;
+`payment.completed` as for any plan payment. Which one stays on the row:
 
+- one is paid (`active`, `trialing`) and the other is not (`past_due`,
+  `unpaid`, `incomplete`, `paused`): the paid one, before every rule below
+  (rule `paid_over_unpaid`);
 - both plans in the catalogue, same currency: the higher `price_cents`;
   equal price: the newer (provider `created`; when it cannot tell, the
   session's);
@@ -1409,7 +1418,9 @@ normalising.
 Then, in the same transaction and after the row is written: the review row
 (`ProviderGrant`, provider `local`, scope `duplicate_subscription`,
 `external_id` = the loser), the fact `subscription.duplicate_detected`
-(dedupe key `session_id`; `invoice_id` when found at a renewal) and, after
+(`session_id`, or `invoice_id` when found at a renewal; emitted with
+`key=user_id`, which is the outbox partition, not a dedupe key: the review
+row's unique claim is what makes the fact once per loser) and, after
 commit, the cancel.
 
 **The cancel is durable.** After commit the loser is measured, then
@@ -1419,35 +1430,68 @@ loser already ended, missing or set to end, writes scope
 `tasks.settle_plan_checkouts` (beat entry `billing-settle-plan-checkouts`)
 retries every review row without that confirmation; with nothing to do it
 is one indexed query. `get_billing_beat_schedule()` includes the entry when
-credit purchases are on and the provider reports itself configured, and
-always when called before settings are ready (a settings module); pass
-`plan_checkouts=False` to leave it out. W113: a beat-driven host that sells
-plans without the entry.
+the catalogue has plans, credit purchases are on and the provider reports
+itself configured, and always when called before settings are ready (a
+settings module); pass `plan_checkouts=False` to leave it out. W113: a
+beat-driven host that sells plans without the entry. A provider that
+cannot measure (`unsupported`) gets the cancel without a measurement.
+
+**A resumed loser.** The `invoice.paid` `prepare` of a recorded loser, and
+(after commit) each of its own `customer.subscription.*` events, measure it
+whether or not its cancel is confirmed. Measured renewing although
+confirmed (the customer resumed it in the provider's portal): ERROR, the
+`duplicate_subscription_cancelled` and `_resolved` rows are deleted (the
+review is open again, W112 counts it) and the cancel is sent again; a
+failure is left to the hourly task. A provider that cannot measure sends
+no second cancel for a confirmed loser, so a cancel's own event never
+answers with another cancel.
 
 **Renewals of a duplicate.** `invoice.paid` for a subscription no row names
 is attributed by a ledger row that names it (as its own or as
 `duplicate_of`), else by the subscription metadata on the invoice. It is
-booked as a zero-credit `SUBSCRIPTION_BONUS` row with
-`duplicate_subscription: true` and `payment.completed`; nothing is granted;
-the review row is recorded if missing (with the fact, rule
-`unattached_renewal`) and the cancel follows after commit. Its `prepare`
-re-sends the cancel of a recorded duplicate that is not confirmed. An
-invoice nobody can be attributed keeps the 0.29.0 ERROR.
+booked as a zero-credit `SUBSCRIPTION_BONUS` row and `payment.completed`;
+nothing is granted. A subscription not recorded yet is measured by the
+`prepare` (`unavailable` raises, the invoice is redelivered): renewing, it
+is recorded (fact rule `unattached_renewal`; `unmeasured` when the provider
+cannot measure), the row carries `duplicate_subscription: true` and the
+cancel follows after commit; ended, missing or set to end, it is a late
+payment of a subscription a purchase replaced and only the money is booked
+(no review, fact or letter). An invoice nobody can be attributed keeps the
+0.29.0 ERROR.
 
-**Refunds of a duplicate open no debt.** A `charge.refunded` or
-`credit_note.created` whose grant row names a recorded duplicate
-(`metadata.stripe_subscription_id`) claws back what is unspent and books
-the spent part as forgiven (`forgiven_spent`, `forgiven_reason:
-duplicate_subscription`) instead of opening a `CreditDebt`. Disputes keep
-the ordinary clawback. `claw_back_grant(..., suppress_debt=True)` is the
-switch.
+**Refunds of a duplicate open no debt.** A `charge.refunded`,
+`credit_note.created` or `charge.dispute.created` whose grant row names a
+recorded duplicate (`metadata.stripe_subscription_id`) claws back what is
+unspent and books the spent part as forgiven (`forgiven_spent`,
+`forgiven_reason: duplicate_subscription`) instead of opening a
+`CreditDebt`. A dispute is included: for a duplicate it is the customer's
+answer to being charged twice. `claw_back_grant(..., suppress_debt=True)`
+is the switch.
 
 **Telling the customer.** `actions.handle_duplicate_subscription_notification`
-sends `billing.duplicate_subscription` once per loser (send-once claim,
-provider `notify`, scope `notify_duplicate_subscription`) with
-`kept_item_name`, `loser_item_name` and `manage_url` when known. The type
-and its copy are registered in stapel-notifications like the other
-`billing.*` types; a host that replaces this subscriber sends its own.
+sends `billing.duplicate_subscription` once per loser found at a paid
+checkout (send-once claim, provider `notify`, scope
+`notify_duplicate_subscription`) with `kept_item_name`, `loser_item_name`
+and `manage_url` when known: which plan continues and that the other one's
+renewal is being turned off. It promises no refund (returning the overlap
+is a person's step until S3) and claims no credit. A host that replaces this
+subscriber sends its own. A duplicate found at a renewal (fact without
+`session_id`: rule `unattached_renewal`, or `unmeasured` from an invoice)
+gets no letter and no claim — that payment granted nothing and there may be
+no plan that continues — and is left to a person by its review row and
+ERROR line.
+
+The type is delivered by stapel-notifications >= <the release that registers the type>;
+0.34.1 and older accept the request on the bus and drop it. The claim is
+therefore taken only when that cannot happen in this process: when
+stapel-notifications is importable here and its `registered_types()` lacks
+the type, nothing is claimed or sent (ERROR) and W114 fires at `manage.py
+check`. After the upgrade, `manage.py billing_request_duplicate_notices
+[--dry-run]` requests every letter still owed (a checkout-found duplicate
+with no claim), under a fresh claim, so a second run requests nothing.
+When stapel-notifications runs as another service this process cannot see
+its registry and the claims were taken: pass `--requested-before <when the
+upgrade went live>` (a past moment) to request those again, once.
 
 **What a person does.** `manage.py billing_report_duplicate_subscriptions
 [--json] [--offline] [--dry-run]` (read-only) lists: subscription ids on a
@@ -1462,8 +1506,9 @@ subscription; and webhook events left unprocessed with an error. Unless
    `services.record_duplicate_subscription(id, actor=..., note=...)` first,
    so the refund opens no debt and the hourly task cancels it;
 2. `services.resolve_duplicate_subscription(id, actor=..., note=...)`
-   closes the review (it records a person's word, logged with actor and
-   note; it measures no refund);
+   closes the review (it records a person's word, logged with the actor's
+   id and the note; `actor` is a user or user id, an e-mail address is
+   refused; it measures no refund);
 3. W112 (a database check: `migrate`, `check --database`) counts reviews
    not resolved.
 
@@ -1728,7 +1773,7 @@ live in `schemas/emits/`, `schemas/consumes/` and `schemas/functions/`.
 | `payment.refunded` (credit and plan payments) | `user_id`, `refund_amount_minor` (this refund), `currency`, `created_at`, `refund_id`, `refund_kind`, `provider`, `simulated` | `charge.refunded` (once per provider refund), a dispute closed lost |
 | `payment.completed` / `payment.failed` / `payment.needs_review` / `payment.refunded` (reference payments, since 0.26.0), `payment.refund_failed` (since 0.26.1) | `payment_id`, `items`, … — see **Reference payments** | Provider-measured transitions of a reference payment |
 | `subscription.changed` | `user_id`, `plan`, `status` (+ `current_period_end`) | Subscription created / status updated / deleted |
-| `subscription.duplicate_detected` (Unreleased) | `user_id`, `loser_subscription_id`, `rule`, `detected_at` (+ `kept_subscription_id`, `kept_plan`, `loser_plan`, `session_id` or `invoice_id`) | Once per duplicate subscription recorded (see **Duplicate subscriptions**); the bundled subscriber sends `billing.duplicate_subscription` |
+| `subscription.duplicate_detected` (Unreleased) | `user_id`, `loser_subscription_id`, `rule`, `detected_at` (+ `kept_subscription_id`, `kept_plan`, `loser_plan`, `session_id` or `invoice_id`) | Once per duplicate subscription recorded (see **Duplicate subscriptions**); the bundled subscriber sends `billing.duplicate_subscription` when it carries `session_id` (found at a paid checkout), never for one found at a renewal |
 | `gdpr.section.erased` | `owner`, `subject_type`, `subject_key`, `correlation_id`, `receipt_id`, `counts` | Receipt for one erasure — same transaction as the erasure (see **Erasure**) |
 | `gdpr.owner.alive` | `owner`, `subject_types` (+ `correlation_id`) | Answer to the liveness probe |
 

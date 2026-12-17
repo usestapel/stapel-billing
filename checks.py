@@ -546,8 +546,37 @@ def check_plan_checkouts_are_settled(app_configs, **kwargs):
 
 
 @checks.register(checks.Tags.compatibility)
+def check_requested_notification_types(app_configs, **kwargs):
+    """W114: stapel-notifications here does not register a type billing requests.
+
+    It would accept the request on the bus and drop it. The bundled
+    subscriber takes no send-once claim for such a type, so the letter stays
+    owed until the type is registered. Silent when stapel-notifications is
+    not importable in this process: it may run as another service, and this
+    check cannot see that one.
+    """
+    from .notifications import types_not_registered_here
+
+    missing = types_not_registered_here()
+    if not missing:
+        return []
+    return [checks.Warning(
+        f"stapel-notifications in this process does not register "
+        f"{', '.join(missing)}: stapel-billing requests it and no letter is "
+        "delivered.",
+        hint=(
+            "Upgrade stapel-notifications to a release that registers it (or "
+            "register it with a template in STAPEL_NOTIFICATIONS['TYPES']), "
+            "then run manage.py billing_request_duplicate_notices. This check "
+            "cannot see a stapel-notifications that runs in another service."
+        ),
+        id="stapel_billing.W114",
+    )]
+
+
+@checks.register(checks.Tags.compatibility)
 def check_plan_exits(app_configs, **kwargs):
-    """W114: plans are sold and no return URL for the customer portal is set.
+    """W115: plans are sold and no return URL for the customer portal is set.
 
     A refused plan checkout (``payment_past_due``) offers the portal to pay
     the open invoice. Without ``PORTAL_RETURN_URL`` or ``FRONTEND_URL`` the
@@ -576,7 +605,7 @@ def check_plan_exits(app_configs, **kwargs):
             "whether the provider account has its customer portal configured; "
             "check that in the provider's dashboard."
         ),
-        id="stapel_billing.W114",
+        id="stapel_billing.W115",
     )]
 
 

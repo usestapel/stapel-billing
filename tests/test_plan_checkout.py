@@ -800,7 +800,7 @@ class TestPortalCheck:
         settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "PORTAL_RETURN_URL": ""}
         settings.FRONTEND_URL = ""
         billing_settings.reload()
-        assert self._run() == ["stapel_billing.W114"]
+        assert self._run() == ["stapel_billing.W115"]
 
     def test_a_frontend_url_is_enough(self, settings):
         settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "PORTAL_RETURN_URL": ""}

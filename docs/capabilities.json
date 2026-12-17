@@ -529,7 +529,7 @@
       "name": "measure_subscription",
       "kind": "gate_function",
       "path": "stapel_billing.services.measure_subscription",
-      "intent": "Re-read one provider subscription for a decision (measured / missing / unavailable); never writes or raises. Decide on it, not on reconcile_subscriptions, which stamps the clock."
+      "intent": "Re-read one provider subscription for a decision (measured / missing / unavailable / unsupported); never writes or raises. Decide on it, not on reconcile_subscriptions, which stamps the clock."
     },
     {
       "name": "merge_idempotency_key",
