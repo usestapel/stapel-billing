@@ -1419,9 +1419,13 @@ def merge_wallets(*, from_user_id, into_user_id) -> dict[str, int]:
         logger.info("wallet merge %s already applied — nothing to do", key)
         return counts
 
+    # Lock order (MODULE.md): the subscription rows before any wallet. A
+    # webhook for either user takes its subscription and then its wallet.
+    _lock_subscriptions_of(from_user_id, into_user_id)
+    counts["subscriptions"] = _merge_subscription(from_user_id, into_user_id)
+
     merged = Wallet.objects.filter(user_id=from_user_id).first()
     if merged is None:
-        counts["subscriptions"] = _merge_subscription(from_user_id, into_user_id)
         return counts
 
     survivor, _ = Wallet.objects.get_or_create(
@@ -1498,7 +1502,6 @@ def merge_wallets(*, from_user_id, into_user_id) -> dict[str, int]:
                   "idempotency_key": key},
         idempotency_key=key,
     )
-    counts["subscriptions"] = _merge_subscription(from_user_id, into_user_id)
     # After the merge row, so the ledger reads in the order it happened: the
     # credits arrived, then any debt the survivor carries took its share.
     _settle_debts(survivor, now=now)
@@ -1566,6 +1569,20 @@ def _forfeit_lots_on_merge(wallet, *, now) -> int:
         wallet.id,
     )
     return total
+
+
+def _lock_subscriptions_of(*user_ids) -> None:
+    """Lock the existing subscription rows of *user_ids*, in primary-key order.
+
+    ``no_key``: a plain ``FOR UPDATE`` would also block foreign-key inserts
+    that reference the row (``CompPeriod``).
+    """
+    list(
+        Subscription.objects.select_for_update(no_key=True)
+        .filter(user_id__in=user_ids)
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
 
 
 def _merge_subscription(from_user_id, into_user_id) -> int:
@@ -2218,15 +2235,30 @@ def _stamp_subscription_period(sub: Subscription) -> int:
     """
     if not sub.current_period_end or not sub.stripe_subscription_id:
         return 0
-    return CreditLot.objects.filter(
-        wallet__user_id=sub.user_id,
+    lots = CreditLot.objects.filter(
         source=LotSource.SUBSCRIPTION,
         expires_at__isnull=True,
         credits_remaining__gt=0,
         granting_transaction__metadata__stripe_subscription_id=(
             sub.stripe_subscription_id
         ),
-    ).update(expires_at=sub.current_period_end)
+    )
+    if sub.user_id is None:
+        # A detached row (merge). Its lots can only sit in wallets without
+        # an owner, which no spending path locks; locking every ownerless
+        # wallet here would serialise unrelated work for nothing.
+        return lots.filter(wallet__user_id__isnull=True).update(
+            expires_at=sub.current_period_end
+        )
+    # Lots are written under their wallet's lock (MODULE.md, lock order).
+    # Only an existing wallet: no wallet means no lots to stamp, and
+    # _lock_wallet would create one.
+    wallet = (
+        Wallet.objects.select_for_update().filter(user_id=sub.user_id).first()
+    )
+    if wallet is None:
+        return 0
+    return lots.filter(wallet=wallet).update(expires_at=sub.current_period_end)
 
 
 def _stripe_period(obj: dict) -> tuple[Optional[datetime], Optional[datetime]]:
@@ -2520,9 +2552,59 @@ def _record_payment_without_credits(
 # and nesting inside the view's block stays a free savepoint.
 
 
+def _lock_subscription_for_plan_checkout(
+    user, obj: dict, *, package_slug, plan_slug
+) -> Optional[Subscription]:
+    """Lock the buyer's subscription row before the session is claimed.
+
+    Lock order (MODULE.md): the subscription row before the
+    ``checkout_session`` claim and before any wallet. Taken only when the
+    plan branch of :func:`handle_checkout_completed` can reach the row: a
+    known plan whose session reconciles and no catalogue package (a package
+    branch claims the session first, so the plan branch never writes).
+
+    A first purchase has no row; it is created here so that it can be
+    locked. Returns that new row, so that :func:`handle_checkout_completed`
+    can delete it whenever the handler ends without writing it; ``None``
+    when the row already existed or no lock was taken.
+    """
+    if package_slug and package_slug in CREDIT_PACKAGES_BY_SLUG:
+        return None
+    plan_entry = get_plan(plan_slug)
+    if plan_entry is None:
+        return None
+    if _reconcile_checkout_session(
+        obj,
+        expected_mode="subscription",
+        expected_currency=plan_entry.currency,
+        expected_amount_cents=None,
+    ):
+        return None
+    sub, created = Subscription.objects.get_or_create(user=user)
+    _lock_subscriptions_of(user.pk)
+    return sub if created else None
+
+
+@dataclass
+class _PlanCheckoutRow:
+    """A subscription row the checkout handler created only to lock it."""
+
+    created: Optional[Subscription] = None
+    written: bool = False
+
+
 @transaction.atomic
 def handle_checkout_completed(event: dict) -> None:
     """Award credits for a one-off package purchase."""
+    plan_row = _PlanCheckoutRow()
+    _apply_checkout_completed(event, plan_row)
+    # Every return of the handler that did not write the row it created
+    # (a lost claim, a refusal) leaves nothing behind.
+    if plan_row.created is not None and not plan_row.written:
+        plan_row.created.delete()
+
+
+def _apply_checkout_completed(event: dict, plan_row: _PlanCheckoutRow) -> None:
     obj = event["data"]["object"]
     metadata = obj.get("metadata") or {}
     user_id = metadata.get("user_id")
@@ -2553,6 +2635,9 @@ def handle_checkout_completed(event: dict) -> None:
             user_id,
         )
         return
+    plan_row.created = _lock_subscription_for_plan_checkout(
+        user, obj, package_slug=package_slug, plan_slug=plan_slug
+    )
     if package_slug and package_slug in CREDIT_PACKAGES_BY_SLUG:
         pkg = CREDIT_PACKAGES_BY_SLUG[package_slug]
         mismatch = _reconcile_checkout_session(
@@ -2674,6 +2759,7 @@ def handle_checkout_completed(event: dict) -> None:
             previous = existing.last_provider_event_at if existing else None
             defaults["last_provider_event_at"] = max(when, previous or when)
         sub, _ = Subscription.objects.update_or_create(user=user, defaults=defaults)
+        plan_row.written = True
         # Stripe does not promise event order: the subscription event that
         # carries the billing period can land BEFORE this checkout. When it
         # did, its period is parked under the subscription id — claim it

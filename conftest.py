@@ -38,8 +38,54 @@ def pytest_configure(config):
             "PLANS": host_style_plans(),
         }
 
+        # The lock-order recorder (tests/lock_order.py). Armed on PostgreSQL
+        # only; on any other database it reports NOT ARMED.
+        from stapel_billing.tests.lock_order import recorder
+
+        recorder.install()
+
 
 import pytest  # noqa: E402
+
+
+# ─── Lock order: forbidden edges, recorded at run time ───
+#
+# Every test's call phase runs under the recorder; a forbidden edge fails
+# the test that took it. The session prints how many transactions were
+# checked and fails when the recorder was armed and saw none.
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_pyfunc_call(pyfuncitem):
+    from stapel_billing.tests.lock_order import recorder
+
+    if not recorder.armed:
+        return (yield)
+    recorder.begin_test(pyfuncitem.nodeid)
+    try:
+        result = yield
+    finally:
+        found = recorder.end_test()
+    if found:
+        raise AssertionError(
+            "lock order violated:\n" + "\n".join(str(v) for v in found)
+        )
+    return result
+
+
+def pytest_terminal_summary(terminalreporter):
+    from stapel_billing.tests.lock_order import recorder
+
+    terminalreporter.section("lock order")
+    for line in recorder.summary_lines():
+        terminalreporter.write_line(line)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    from stapel_billing.tests.lock_order import recorder
+
+    if recorder.armed and recorder.transactions == 0 and exitstatus == 0:
+        session.exitstatus = 1
 
 
 # ─── emit() outside transaction.atomic() is an error here ───

@@ -2,6 +2,49 @@
 
 ## [Unreleased]
 
+No migration, no consumer edit.
+
+### Fixed — lock order of the credit and plan lane
+
+- The lane follows a set of forbidden edges (`MODULE.md`, "Lock order"):
+  after a wallet, never a subscription; after a lot or debt, never a
+  wallet; after an `invoice`, `checkout_session` or `plan_checkout` claim,
+  never a subscription; the webhook event row first.
+- `merge_wallets` locks the subscription rows of both users and moves the
+  subscription before it locks the wallets. The replay check stays first;
+  what a merge moves and returns is unchanged.
+- `handle_checkout_completed` creates (when missing) and locks the buyer's
+  subscription row before it claims a plan session. A row created there is
+  removed on every exit that does not write it (a lost claim, a refusal),
+  so no session leaves a row that 0.29.0 would not have written.
+- `_stamp_subscription_period` locks the user's existing wallet before it
+  dates lots, and still creates no wallet. A detached subscription (after a
+  merge) locks no wallet and dates the same lots as before.
+- The first lock on a subscription row is `select_for_update(no_key=True)`.
+
+### Upgrade notes
+
+- Model signals on `Subscription` change shape; the rows that end up in the
+  database do not. A host with `post_save` / `post_delete` receivers on
+  `Subscription` sees:
+  - on a first plan purchase, `post_save(created=True)` for a default row
+    (plan `free`, status `active`, no provider ids), then
+    `post_save(created=False)` with the purchased plan. 0.29.0 sent one
+    `post_save(created=True)` with the purchased plan;
+  - on a redelivered or refused plan session for a user who had no row, a
+    `post_save(created=True)` and a `post_delete` for a row that never
+    commits.
+  No receiver on `Subscription` exists in the Stapel libraries.
+
+### Tests
+
+- `tests/lock_order.py`: a runtime recorder on PostgreSQL that fails any
+  test whose transaction takes a forbidden edge and prints
+  `checked N transactions`. The PostgreSQL CI job runs the whole suite.
+- `tests/test_subscription_routes.py` pins route 3 of
+  `_resolve_local_subscription` (by `metadata.user_id`) for a row without
+  provider ids.
+
 ## [0.29.0] — 2026-12-17
 
 ### Breaking — reference payments are off by default

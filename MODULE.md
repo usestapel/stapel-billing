@@ -254,8 +254,9 @@ payment total is `payment_amount_cents`. Optional, when resolvable:
   event that arrives after a later one is already inside the later fact.
   `refund_id` is a UUID derived from that key, stable across deliveries.
 - Lock order: the wallet row, then the rows under it (lots, debts, ledger
-  rows). It is the only order this module takes; the clawback beside a
-  refund fact locks the same wallet. No user row is locked.
+  rows), then the `refund_fact` claim; the clawback beside a refund fact
+  locks the same wallet. No user row is locked. The module-wide rule is in
+  "Lock order" below.
 - Only money this library took is announced: the payer is the wallet of a
   ledger row the refunded or disputed payment matches. A customer or
   subscription match alone is not enough: the same provider account may sell
@@ -1269,6 +1270,69 @@ touches, and why it is not done in 0.26.0:
   throughout: they need a provider-neutral event layer first.
 - Boot checks `E101`–`E106`/`W101`–`W104` (key, webhook secret, provider
   configured, handler registry).
+
+## Lock order (Unreleased)
+
+The credit and plan lane (`services.py`) follows a set of **forbidden
+edges**, not one total order. Within one transaction, after a row on the
+left has been locked or written, a row on the right may not be locked or
+written:
+
+| After | Never | Why |
+|---|---|---|
+| a `Wallet` row | a `Subscription` row | the merge-versus-webhook cycle |
+| a `CreditLot` or `CreditDebt` row | a `Wallet` row | the wallet lock is what serialises lots |
+| a `ProviderGrant` of scope `invoice`, `checkout_session` or `plan_checkout` | a `Subscription` row | these claims are taken under the subscription lock |
+| anything else of this lane | the `StripeWebhookEvent` row of the event being handled | it is taken first (`apply_stored_event`) |
+
+Everything not listed is allowed, in particular wallet → grant for the
+scopes `refund_fact`, `plan_bundle`, `clawback` and the notification scopes
+(`_announce_charge_refund`, `grant_plan_bundle`). The reference-payment
+lane (`payments.py`: payment → claim) shares no table with these rows.
+
+Where the code takes the subscription first:
+
+- `merge_wallets`: after the replay check, the subscription rows of both
+  users (primary-key order), then `_merge_subscription`, then the wallets.
+- `handle_checkout_completed`: when the plan branch can write the row (a
+  known plan, a session that reconciles, no catalogue package), the row is
+  created if missing and locked before the `checkout_session` claim. A row
+  created there is deleted again on every exit of the handler that did not
+  write it (a lost claim, a refusal).
+- `_stamp_subscription_period`: locks the user's existing wallet before it
+  updates lots; it never creates a wallet. A detached row (`user` NULL,
+  after a merge) locks no wallet: it dates only lots in wallets without an
+  owner, as before.
+
+Lock strength. The locks this module takes **first** on a subscription row
+(`_lock_subscriptions_of`) are `select_for_update(no_key=True)`, so they do
+not block foreign-key inserts into `CompPeriod`. Later writes in the same
+transaction can still raise the row to `FOR UPDATE` strength: the
+`update_or_create` of `handle_checkout_completed` reads with a plain
+`FOR UPDATE`, and moving `user` in `_merge_subscription` and in erasure
+updates a unique key. While those transactions run, a `CompPeriod` insert
+for that row waits.
+
+**Enforcement.** `tests/lock_order.py` is a runtime recorder installed by
+`conftest.py` on PostgreSQL: an `execute_wrapper` labels every locking
+statement (`SELECT … FOR [NO KEY] UPDATE`, `UPDATE`, `INSERT`, `DELETE`,
+with the grant `scope`), the outermost atomic block opened by the code under
+test is one transaction, and a forbidden edge fails the test that took it.
+The session prints `checked N transactions` and fails when the recorder was
+armed and `N` is 0; on SQLite it prints `NOT ARMED`. CI runs the whole
+suite on PostgreSQL. It cannot see:
+
+- paths no test runs on PostgreSQL, and fixtures (only a test's call phase
+  is recorded);
+- statements of code that opens no atomic block of its own: they run in
+  the test case's transaction (or, in production, a caller's) and are not
+  attributed to any recorded transaction;
+- anything but the first touch of each table: an edge is "table A first
+  touched before table B first touched", so a later lock of another row of
+  an already touched table adds no edge, and the order inside one
+  statement is not checked;
+- raw SQL outside Django cursors, shared (`KEY SHARE`) locks, and locks
+  host code takes around billing calls.
 
 ## Route axes (since 0.29.0)
 
