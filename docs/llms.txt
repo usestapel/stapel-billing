@@ -106,7 +106,7 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 - resolve_duplicate_subscription — stapel_billing.services.resolve_duplicate_subscription
   Close a duplicate's review once the overlap is refunded (clears W112).
 - settle_plan_checkouts — stapel_billing.tasks.settle_plan_checkouts
-  Hourly retry of a duplicate subscription's cancel the provider has not confirmed; wire via get_billing_beat_schedule.
+  Hourly retry of a duplicate subscription's unconfirmed cancel, and drops abandoned plan-checkout rows; wire via get_billing_beat_schedule.
 - staff_is_internal — stapel_billing.internal.staff_is_internal
   The default INTERNAL_ACCOUNT_RESOLVER: is_staff or is_superuser. Point the setting at your own callable when 'ours' means something else here.
 - verify_stripe_signature — stapel_billing.services.verify_stripe_signature
