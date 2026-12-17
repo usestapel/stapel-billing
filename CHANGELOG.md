@@ -158,7 +158,9 @@ error from 0.30.0).
   period alone. A row in any status other than `active`/`trialing` with a
   future period end is first re-read at the provider; a subscription the
   provider cannot be asked about, does not know, or cannot re-read is
-  never refused.
+  never refused. A measured status this library does not know counts as
+  live (a renewing one refuses as `payment_past_due`) and is logged at
+  ERROR.
 - A second plan checkout of one user expires the previous open plan
   session before it creates a new one, so at most one is payable. When the
   expiry gets no answer the new session is created anyway; when the

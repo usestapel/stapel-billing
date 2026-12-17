@@ -358,6 +358,30 @@ class TestStatesThatAreMeasuredFirst:
                        resolution="none", status="active")
         assert STATE.fetches == [SUB]
 
+    def test_an_unknown_measured_status_is_refused_as_before_with_one_error(
+        self, authed_client, user, caplog
+    ):
+        row(user, status="past_due")
+        measured(status="a_status_from_the_future")
+        with caplog.at_level(logging.WARNING, logger="stapel_billing"):
+            assert_refused(buy(authed_client), reason="payment_past_due",
+                           resolution="manage_payment", status="a_status_from_the_future")
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert len(errors) == 1
+        message = errors[0].getMessage()
+        assert "a_status_from_the_future" in message and SUB in message
+        assert STATE.creates == [] and STATE.fetches == [SUB]
+
+    def test_an_unknown_measured_status_set_to_end_proceeds_with_one_error(
+        self, authed_client, user, caplog
+    ):
+        row(user, status="past_due")
+        measured(status="a_status_from_the_future", cancel_at_period_end=True)
+        with caplog.at_level(logging.WARNING, logger="stapel_billing"):
+            assert buy(authed_client).status_code == 200
+        assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
+        assert len(STATE.creates) == 1
+
     def test_unavailable_proceeds(self, authed_client, user):
         row(user, status="past_due")
         STATE.unavailable.add(SUB)

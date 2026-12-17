@@ -2086,8 +2086,16 @@ def _plan_checkout_measure(user, plan) -> None:
         return
     measured = measure_subscription(sub.stripe_subscription_id)
     if measured.outcome == MEASURED:
+        raw = (measured.subscription or {}).get("status")
+        if measured.status is None:
+            logger.error(
+                "plan checkout for user %s: subscription %s has status %r, which "
+                "this library does not know; it counts as live (a renewing one "
+                "refuses as payment_past_due). "
+                "stapel_billing.services._STRIPE_STATUS_MAP needs an entry.",
+                user.pk, measured.subscription_id, raw,
+            )
         if measured.is_renewing:
-            raw = (measured.subscription or {}).get("status")
             raise _refuse_renewing(plan, sub, measured.status or raw)
         return
     if measured.outcome == MISSING:
