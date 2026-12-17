@@ -23,7 +23,9 @@ delivers at most one of them within its window (``DEDUP_DEFAULT_TTL``, 24
 hours by default). Its intake claims that key before it looks the type up,
 so a request it dropped for an unregistered type holds the key for that
 window too: run this command at least one window after the dropped
-requests, or a re-request inside it is skipped there as a duplicate.
+requests, or a re-request inside it is skipped there as a duplicate. With
+stapel-notifications 0.34.3 and later the wait is not needed: they free the
+key when nothing was delivered.
 
 Idempotent: a letter is requested under a fresh claim taken now, so a second
 run (with the same moment, or none) requests nothing again. A duplicate a
@@ -51,7 +53,9 @@ class Command(BaseCommand):
             help=(
                 "Also request again the letters claimed before this past "
                 "moment: when stapel-notifications runs as another service, "
-                "the moment the release registering the type went live."
+                "the moment the release registering the type went live. Run "
+                "it at least 24 hours after the dropped requests, unless "
+                "stapel-notifications is 0.34.3 or later."
             ),
         )
         parser.add_argument(

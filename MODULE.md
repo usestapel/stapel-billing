@@ -1496,7 +1496,9 @@ request for one letter carries `dedup_key = billing.duplicate_subscription:<lose
 so stapel-notifications delivers at most one per window
 (`DEDUP_DEFAULT_TTL`, 24 h by default). Its intake claims the key before it
 looks the type up, so a request it dropped holds the key for that window:
-re-request at least one window after the dropped requests.
+re-request at least one window after the dropped requests. With
+stapel-notifications 0.34.3 and later the wait is not needed: they free
+the key when nothing was delivered (the minimum stays 0.34.2).
 
 **What a person does.** `manage.py billing_report_duplicate_subscriptions
 [--json] [--offline] [--dry-run]` (read-only) lists: subscription ids on a

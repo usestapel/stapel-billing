@@ -12,7 +12,9 @@ No migration. Consumer edits:
   `manage.py billing_request_duplicate_notices --requested-before <ISO>`
   is run no earlier than 24 hours after the requests a remote
   stapel-notifications dropped (its `DEDUP_DEFAULT_TTL`; a dropped request
-  holds its `dedup_key` that long).
+  holds its `dedup_key` that long). With stapel-notifications 0.34.3 and
+  later the wait is not needed: they free the key when nothing was
+  delivered. The minimum stays 0.34.2.
 - Front ends handle `409 error.409.plan_not_purchasable` on `POST checkout`
   by `params.resolution` (`none`, `manage_payment`, `cancel_first`,
   `retry`) and honour the `Retry-After` header of `retry`.
@@ -90,7 +92,9 @@ No migration. Consumer edits:
     (stapel-notifications' `DEDUP_DEFAULT_TTL`) after the dropped requests:
     every request for one letter carries the same `dedup_key`
     (`billing.duplicate_subscription:<loser>`), stapel-notifications
-    delivers one per key and window, and a dropped request holds its key;
+    delivers one per key and window, and a dropped request holds its key
+    (stapel-notifications 0.34.3 and later free the key when nothing was
+    delivered, and the wait is not needed);
   - leaves a review row; `manage.py check --database default` (and `migrate`)
     report unresolved ones as W112 until
     `services.resolve_duplicate_subscription(...)` is called. `actor` is the
