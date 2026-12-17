@@ -1481,7 +1481,7 @@ gets no letter and no claim — that payment granted nothing and there may be
 no plan that continues — and is left to a person by its review row and
 ERROR line.
 
-The type is delivered by stapel-notifications >= <the release that registers the type>;
+The type is delivered by stapel-notifications >= 0.34.2;
 0.34.1 and older accept the request on the bus and drop it. The claim is
 therefore taken only when that cannot happen in this process: when
 stapel-notifications is importable here and its `registered_types()` lacks

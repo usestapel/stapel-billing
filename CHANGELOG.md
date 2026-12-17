@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 No migration. Consumer edits: a hand-built beat schedule adds
-`billing-settle-plan-checkouts` (W113); stapel-notifications >= <the release that registers the type>
+`billing-settle-plan-checkouts` (W113); stapel-notifications >= 0.34.2
 delivers `billing.duplicate_subscription`; a front end handles
 `409 error.409.plan_not_purchasable` on `POST checkout` by
 `params.resolution`; a host that calls `services.create_checkout_session`
@@ -55,7 +55,7 @@ error from 0.30.0).
     continues and that the other one's renewal is being turned off (no
     refund is promised: the overlap is returned by a person; nothing is said
     to be credited) with the notification `billing.duplicate_subscription`, delivered
-    by stapel-notifications >= <the release that registers the type> (0.34.1 and older accept
+    by stapel-notifications >= 0.34.2 (0.34.1 and older accept
     the request and drop it). A duplicate found at a renewal (rule
     `unattached_renewal`, or `unmeasured` from an invoice) gets no letter
     and no send-once claim: its payment is booked without a grant and there
