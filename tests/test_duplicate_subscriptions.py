@@ -121,6 +121,19 @@ class SubscriptionsProvider(PaymentProvider):
 
 PROVIDER_PATH = f"{SubscriptionsProvider.__module__}.{SubscriptionsProvider.__qualname__}"
 
+
+class NoFetchProvider(SubscriptionsProvider):
+    """Cannot re-read a subscription: the base class's ``NotImplementedError``."""
+
+    name = "no-fetch-test"
+
+    def fetch_subscription(self, subscription_id):
+        STATE.calls.append(("fetch", subscription_id))
+        return PaymentProvider.fetch_subscription(self, subscription_id)
+
+
+NO_FETCH_PATH = f"{NoFetchProvider.__module__}.{NoFetchProvider.__qualname__}"
+
 #: A plan priced in another currency than the shipped ladder (USD).
 EUR_PLAN = PlanCatalogEntry(
     slug="pro_eur",
@@ -531,14 +544,15 @@ class TestMeasureSubscription:
         assert measured.outcome == services.UNAVAILABLE
         assert "ConnectionError" in measured.error
 
-    def test_a_provider_that_cannot_read_subscriptions_is_unavailable(self, settings):
+    def test_a_provider_that_cannot_read_subscriptions_is_unsupported(self, settings):
         from .test_webhooks import PROVIDER_PATH as JSON_PROVIDER
 
         settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "PAYMENT_PROVIDER": JSON_PROVIDER}
         billing_settings.reload()
         measured = services.measure_subscription(A)
-        assert measured.outcome == services.UNAVAILABLE
+        assert measured.outcome == "unsupported"
         assert "NotImplementedError" in measured.error
+        assert not measured.is_live and not measured.is_renewing
 
     def test_it_writes_nothing(self):
         provider_subscription(A, customer=CUS_A)
@@ -665,6 +679,44 @@ class TestTwoRenewingSubscriptions:
         assert fact["kept_subscription_id"] == kept
         assert fact["loser_subscription_id"] == ({A, B} - {kept}).pop()
 
+    def test_a_kept_rows_own_update_after_the_decision_is_applied(self, api_client, user):
+        """The row keeps A; A's own update, created after the checkout, applies."""
+        two_renewing(user, row_plan="team")
+        post(api_client, checkout(user, seed="kept-clock", plan="pro"))
+        assert Subscription.objects.get(user=user).stripe_subscription_id == A
+
+        post(api_client, {
+            "id": sid("evt", "kept-clock-upd"),
+            "type": "customer.subscription.updated",
+            "created": T + 1,
+            "data": {"object": {
+                "id": A, "customer": CUS_A, "status": "active",
+                "cancel_at_period_end": True, "current_period_end": A_END,
+            }},
+        })
+
+        sub = Subscription.objects.get(user=user)
+        assert sub.cancel_at_period_end is True
+        assert sub.last_provider_event_at == at(T + 1)
+
+    def test_a_paid_session_beats_a_dearer_past_due_row(
+        self, api_client, user, facts, django_capture_on_commit_callbacks
+    ):
+        provider_subscription(A, customer=CUS_A, status="past_due", end=A_END)
+        provider_subscription(B, customer=CUS_B, created=T, start=T, end=B_END)
+        local_row(user, plan="team", status=SubscriptionStatus.PAST_DUE)
+
+        with django_capture_on_commit_callbacks(execute=True):
+            post(api_client, checkout(user, seed="pastdue", plan="pro"))
+
+        sub = Subscription.objects.get(user=user)
+        assert (sub.stripe_subscription_id, sub.plan, sub.status) == (
+            B, "pro", SubscriptionStatus.ACTIVE,
+        )
+        assert STATE.ops("cancel") == [A]
+        (fact,) = [e.payload for e in facts["subscription.duplicate_detected"]]
+        assert (fact["rule"], fact["kept_subscription_id"]) == ("paid_over_unpaid", B)
+
     def test_a_session_subscription_that_will_not_renew_does_not_displace_the_row(
         self, api_client, user, facts
     ):
@@ -684,12 +736,35 @@ class TestTheWinnerRule:
     """The rule alone, one branch per case, so a flipped comparison is red."""
 
     @staticmethod
-    def pick(current_plan, incoming_plan, current_created=None, incoming_created=None):
+    def pick(current_plan, incoming_plan, current_created=None, incoming_created=None,
+             current_status=None, incoming_status=None):
         kept, rule = services._choose_kept(
-            services._Candidate("A", current_plan, current_created),
-            services._Candidate("B", incoming_plan, incoming_created),
+            services._Candidate("A", current_plan, current_created, current_status),
+            services._Candidate("B", incoming_plan, incoming_created, incoming_status),
         )
         return kept.subscription_id, rule
+
+    @pytest.mark.parametrize("paid", [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIALING])
+    @pytest.mark.parametrize("unpaid", [
+        SubscriptionStatus.PAST_DUE, SubscriptionStatus.UNPAID,
+        SubscriptionStatus.INCOMPLETE, SubscriptionStatus.PAUSED,
+    ])
+    def test_a_paid_subscription_beats_an_unpaid_one_before_the_price(self, paid, unpaid):
+        older, newer = at(T), at(T + 1)
+        # The unpaid one is dearer and newer: every later rule would keep it.
+        assert self.pick("pro", "team", older, newer, paid, unpaid) == ("A", "paid_over_unpaid")
+        assert self.pick("team", "pro", newer, older, unpaid, paid) == ("B", "paid_over_unpaid")
+        # Unknown plan and other currency do not outrank it either.
+        assert self.pick("legacy", "team", older, newer, paid, unpaid) == ("A", "paid_over_unpaid")
+        assert self.pick("pro_eur", "pro", older, newer, paid, unpaid) == ("A", "paid_over_unpaid")
+
+    def test_two_paid_or_two_unpaid_go_on_to_the_price(self):
+        assert self.pick("team", "pro", None, None, SubscriptionStatus.ACTIVE,
+                         SubscriptionStatus.TRIALING) == ("A", "higher_price")
+        assert self.pick("team", "pro", None, None, SubscriptionStatus.PAST_DUE,
+                         SubscriptionStatus.UNPAID) == ("A", "higher_price")
+        assert self.pick("pro", "team", None, None, None,
+                         SubscriptionStatus.PAST_DUE) == ("B", "higher_price")
 
     def test_the_higher_price_stays_whichever_side_it_is_on(self):
         assert self.pick("pro", "team") == ("B", "higher_price")
@@ -780,6 +855,176 @@ class TestTheCancelIsRetried:
             assert settle_plan_checkouts() == {}
 
 
+# ─── A loser the customer resumes is cancelled again ────────
+
+
+@pytest.mark.django_db
+class TestAResumedLoser:
+    """A's cancel was confirmed; the customer un-cancels A in the provider's portal."""
+
+    @staticmethod
+    def resumed(api_client, user, capture, *, seed):
+        two_renewing(user, row_plan="pro")
+        with capture(execute=True):
+            post(api_client, checkout(user, seed=seed, plan="team"))
+        assert reviews(DUP_CANCELLED) == [A] and STATE.ops("cancel") == [A]
+        STATE.subscriptions[A]["cancel_at_period_end"] = False
+
+    def test_a_resumed_loser_is_cancelled_again_at_its_renewal(
+        self, api_client, user, caplog, django_capture_on_commit_callbacks
+    ):
+        self.resumed(api_client, user, django_capture_on_commit_callbacks, seed="resume")
+
+        with caplog.at_level("ERROR", logger="stapel_billing.services"):
+            with django_capture_on_commit_callbacks(execute=True):
+                post(api_client, renewal("resumed-1", sub_id=A))
+
+        assert STATE.ops("cancel") == [A, A], STATE.calls
+        assert STATE.subscriptions[A]["cancel_at_period_end"] is True
+        assert reviews(DUP_CANCELLED) == [A]
+        assert any(A in r.getMessage() and r.levelname == "ERROR" for r in caplog.records)
+        row = Transaction.objects.get(metadata__stripe_invoice_id=sid("in", "resumed-1"))
+        assert row.credits_delta == 0
+
+    def test_a_resumed_losers_review_is_reopened(
+        self, api_client, user, django_capture_on_commit_callbacks
+    ):
+        self.resumed(api_client, user, django_capture_on_commit_callbacks, seed="reopen")
+        services.resolve_duplicate_subscription(A, actor=user, note="overlap refunded")
+        assert reviews(DUP_RESOLVED) == [A]
+
+        with django_capture_on_commit_callbacks(execute=True):
+            post(api_client, renewal("reopen-1", sub_id=A))
+
+        assert reviews(DUP_RESOLVED) == []
+
+    def test_a_resumed_loser_is_cancelled_again_by_its_own_update(
+        self, api_client, user, django_capture_on_commit_callbacks
+    ):
+        self.resumed(api_client, user, django_capture_on_commit_callbacks, seed="resume-upd")
+
+        with django_capture_on_commit_callbacks(execute=True):
+            post(api_client, subscription_event(
+                "resume-upd-a", "customer.subscription.updated", sub_id=A,
+                customer=CUS_A, status="active", created=T + DAY, user=user, end=A_END,
+            ))
+
+        assert STATE.ops("cancel") == [A, A]
+        assert reviews(DUP_CANCELLED) == [A]
+
+    def test_a_failed_second_cancel_is_left_to_the_job(
+        self, api_client, user, django_capture_on_commit_callbacks
+    ):
+        self.resumed(api_client, user, django_capture_on_commit_callbacks, seed="resume-fail")
+        STATE.cancel_failures = 1
+
+        with django_capture_on_commit_callbacks(execute=True):
+            post(api_client, renewal("resume-fail-1", sub_id=A))
+        assert STATE.ops("cancel") == [A, A]
+        assert reviews(DUP_CANCELLED) == []
+
+        assert settle_plan_checkouts() == {services.SETTLE_CANCELLED: 1}
+        assert STATE.ops("cancel") == [A, A, A]
+        assert reviews(DUP_CANCELLED) == [A]
+
+    def test_an_event_of_a_loser_that_still_ends_sends_no_second_cancel(
+        self, api_client, user, django_capture_on_commit_callbacks
+    ):
+        two_renewing(user, row_plan="pro")
+        with django_capture_on_commit_callbacks(execute=True):
+            post(api_client, checkout(user, seed="still-ends", plan="team"))
+        fetched = len(STATE.ops("fetch"))
+
+        with django_capture_on_commit_callbacks(execute=True):
+            post(api_client, subscription_event(
+                "still-ends-a", "customer.subscription.updated", sub_id=A,
+                customer=CUS_A, status="active", created=T + DAY, user=user, end=A_END,
+            ))
+
+        assert len(STATE.ops("fetch")) == fetched + 1
+        assert STATE.ops("cancel") == [A]
+        assert reviews(DUP_CANCELLED) == [A]
+
+
+# ─── A provider that cannot re-read subscriptions ───────────
+
+
+@pytest.mark.django_db
+class TestAProviderThatCannotReadSubscriptions:
+    @pytest.fixture(autouse=True)
+    def _no_fetch(self, settings):
+        settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "PAYMENT_PROVIDER": NO_FETCH_PATH}
+        billing_settings.reload()
+
+    def test_a_purchase_over_a_cancelled_row_is_granted_without_a_review(
+        self, api_client, user, facts, django_capture_on_commit_callbacks
+    ):
+        provider_subscription(A, customer=CUS_A, status="canceled", end=T - 10 * DAY)
+        provider_subscription(B, customer=CUS_B, created=T, start=T, end=B_END)
+        local_row(user, status=SubscriptionStatus.CANCELLED, end=T - 10 * DAY)
+        event = checkout(user, seed="nofetch-again", plan="pro")
+
+        with django_capture_on_commit_callbacks(execute=True):
+            post(api_client, event)
+
+        log = StripeWebhookEvent.objects.get(stripe_event_id=event["id"])
+        assert log.processed_at is not None and log.error == ""
+        sub = Subscription.objects.get(user=user)
+        assert (sub.stripe_subscription_id, sub.status) == (B, SubscriptionStatus.ACTIVE)
+        assert Transaction.objects.get(wallet__user=user).credits_delta == 300
+        assert reviews() == [] and STATE.ops("cancel") == []
+        assert facts["subscription.duplicate_detected"] == []
+
+    def test_a_live_row_is_replaced_and_its_subscription_recorded_unmeasured(
+        self, api_client, user, facts, notifier, django_capture_on_commit_callbacks
+    ):
+        two_renewing(user, row_plan="team")
+        event = checkout(user, seed="nofetch-live", plan="pro")
+
+        with django_capture_on_commit_callbacks(execute=True):
+            post(api_client, event)
+
+        assert StripeWebhookEvent.objects.get(stripe_event_id=event["id"]).processed_at
+        sub = Subscription.objects.get(user=user)
+        assert (sub.stripe_subscription_id, sub.plan, sub.status) == (
+            B, "pro", SubscriptionStatus.ACTIVE,
+        )
+        txn = Transaction.objects.get(wallet__user=user)
+        assert (txn.credits_delta, txn.metadata["duplicate_of"]) == (300, A)
+        assert reviews() == [A]
+        (fact,) = [e.payload for e in facts["subscription.duplicate_detected"]]
+        assert (fact["rule"], fact["kept_subscription_id"], fact["loser_subscription_id"]) == (
+            "unmeasured", B, A,
+        )
+        assert STATE.ops("cancel") == [A] and reviews(DUP_CANCELLED) == [A]
+        assert len(notifier.of("billing.duplicate_subscription")) == 1
+
+    def test_the_job_cancels_without_a_measurement(self, user):
+        provider_subscription(A, customer=CUS_A)
+        ProviderGrant.objects.create(provider=LOCAL, scope=DUP, external_id=A)
+
+        assert settle_plan_checkouts() == {services.SETTLE_CANCELLED: 1}
+        assert STATE.ops("cancel") == [A] and reviews(DUP_CANCELLED) == [A]
+        assert settle_plan_checkouts() == {}
+        assert STATE.ops("cancel") == [A]
+
+    def test_a_confirmed_losers_events_send_no_second_cancel(
+        self, api_client, user, django_capture_on_commit_callbacks
+    ):
+        provider_subscription(A, customer=CUS_A)
+        local_row(user, sub_id=B, customer=CUS_B, plan="team")
+        ProviderGrant.objects.create(provider=LOCAL, scope=DUP, external_id=A)
+        ProviderGrant.objects.create(provider=LOCAL, scope=DUP_CANCELLED, external_id=A)
+
+        with django_capture_on_commit_callbacks(execute=True):
+            post(api_client, subscription_event(
+                "nofetch-loser", "customer.subscription.updated", sub_id=A,
+                customer=CUS_A, status="active", created=T, user=user, end=A_END,
+            ))
+
+        assert STATE.ops("cancel") == []
+
+
 # ─── A known loser keeps charging until the cancel lands ────
 
 
@@ -836,7 +1081,30 @@ class TestRenewalsOfADuplicate:
             "unattached_renewal", B, "pro",
         )
         assert fact["invoice_id"] == sid("in", "orphan-1")
-        assert len(notifier.of("billing.duplicate_subscription")) == 1
+        # Booked without a grant: "everything you paid for was credited" would be untrue.
+        assert notifier.of("billing.duplicate_subscription") == []
+
+    def test_an_unattached_renewal_requests_no_letter_and_takes_no_claim(
+        self, api_client, user, facts, notifier, caplog, django_capture_on_commit_callbacks
+    ):
+        provider_subscription(A, customer=CUS_A)
+        local_row(user, sub_id=B, customer=CUS_B, plan="team", status=SubscriptionStatus.CANCELLED)
+        services.credit(user=user, credits=300, type=TransactionType.SUBSCRIPTION_BONUS,
+                        source=LotSource.SUBSCRIPTION, amount_cents=1500,
+                        metadata={"plan": "pro", "stripe_subscription_id": A})
+
+        with caplog.at_level("ERROR", logger="stapel_billing.services"):
+            with django_capture_on_commit_callbacks(execute=True):
+                post(api_client, renewal("orphan-no-kept", sub_id=A))
+
+        (fact,) = [e.payload for e in facts["subscription.duplicate_detected"]]
+        assert fact["rule"] == "unattached_renewal"
+        assert notifier.of("billing.duplicate_subscription") == []
+        assert not ProviderGrant.objects.filter(
+            provider="notify", scope="notify_duplicate_subscription"
+        ).exists()
+        assert reviews() == [A]
+        assert any(A in r.getMessage() for r in caplog.records if r.levelname == "ERROR")
 
     def test_an_orphan_found_by_its_metadata_is_booked_for_its_buyer(self, api_client, user):
         provider_subscription(A, customer=CUS_A)
@@ -846,6 +1114,51 @@ class TestRenewalsOfADuplicate:
 
         row = Transaction.objects.get(metadata__stripe_invoice_id=sid("in", "orphan-meta"))
         assert row.wallet.user_id == user.id and row.credits_delta == 0
+        assert reviews() == [A]
+
+    def test_a_late_payment_of_a_subscription_adopted_over_is_booked_not_recorded(
+        self, api_client, user, facts, notifier, django_capture_on_commit_callbacks
+    ):
+        provider_subscription(A, customer=CUS_A, status="canceled", end=T - 10 * DAY)
+        provider_subscription(B, customer=CUS_B, created=T, start=T, end=B_END)
+        local_row(user, status=SubscriptionStatus.CANCELLED, end=T - 10 * DAY)
+        services.credit(user=user, credits=300, type=TransactionType.SUBSCRIPTION_BONUS,
+                        source=LotSource.SUBSCRIPTION, amount_cents=1500,
+                        metadata={"plan": "pro", "stripe_subscription_id": A})
+        post(api_client, checkout(user, seed="late-inv", plan="pro"))
+        assert Subscription.objects.get(user=user).stripe_subscription_id == B
+        facts["payment.completed"].clear()
+
+        with django_capture_on_commit_callbacks(execute=True):
+            post(api_client, renewal("late-a", sub_id=A))
+
+        row = Transaction.objects.get(metadata__stripe_invoice_id=sid("in", "late-a"))
+        assert (row.credits_delta, row.amount_cents) == (0, 1500)
+        (paid,) = [e.payload for e in facts["payment.completed"]]
+        assert paid["transaction_id"] == str(row.id)
+        assert reviews() == [] and STATE.ops("cancel") == []
+        assert facts["subscription.duplicate_detected"] == []
+        assert notifier.of("billing.duplicate_subscription") == []
+
+    def test_an_orphan_renewal_that_cannot_be_measured_is_redelivered(
+        self, api_client, user
+    ):
+        provider_subscription(A, customer=CUS_A)
+        local_row(user, sub_id=B, customer=CUS_B, plan="team")
+        services.credit(user=user, credits=300, type=TransactionType.SUBSCRIPTION_BONUS,
+                        source=LotSource.SUBSCRIPTION, amount_cents=1500,
+                        metadata={"plan": "pro", "stripe_subscription_id": A})
+        STATE.unavailable = {A}
+        event = renewal("orphan-unavailable", sub_id=A)
+
+        post(api_client, event, status=500)
+
+        assert not Transaction.objects.filter(
+            metadata__stripe_invoice_id=sid("in", "orphan-unavailable")
+        ).exists()
+        assert reviews() == []
+        STATE.unavailable = set()
+        post(api_client, event)
         assert reviews() == [A]
 
     def test_a_renewal_nobody_can_place_keeps_todays_error(self, api_client, user, caplog):
@@ -872,6 +1185,26 @@ def _refund(seed, *, invoice, amount, refunded):
             "invoice": invoice,
             "payment_intent": sid("pi", seed),
         }},
+    }
+
+
+def _dispute(seed, *, invoice, closed=None):
+    obj = {
+        "id": sid("dp", seed),
+        "object": "dispute",
+        "amount": 1500,
+        "currency": "usd",
+        "charge": sid("ch", seed),
+        "invoice": invoice,
+    }
+    if closed:
+        obj["status"] = closed
+    kind = "closed" if closed else "created"
+    return {
+        "id": sid("evt", f"dispute-{kind}:{seed}"),
+        "type": f"charge.dispute.{kind}",
+        "created": T + 3 * DAY,
+        "data": {"object": obj},
     }
 
 
@@ -937,13 +1270,47 @@ class TestRefundsOfADuplicate:
         self._spend(user, 200)
 
         assert services.record_duplicate_subscription(
-            A, actor="ops@shop.example", note="found by the report"
+            A, actor=user, note="found by the report"
         )
-        assert services.record_duplicate_subscription(A, actor="ops@shop.example") is False
+        assert services.record_duplicate_subscription(A, actor=user) is False
         post(api_client, _refund("older", invoice=sid("in", "older"),
                                  amount=1500, refunded=1500))
 
         assert not CreditDebt.objects.exists()
+
+    def test_a_dispute_of_the_losers_payment_forgives_what_was_spent(
+        self, api_client, user
+    ):
+        two_renewing(user, row_plan="team")
+        post(api_client, checkout(user, seed="dispute-loser", plan="pro",
+                                  invoice=sid("in", "dispute-loser")))
+        assert reviews() == [B]
+        self._spend(user, 200)
+
+        post(api_client, _dispute("loser", invoice=sid("in", "dispute-loser")))
+
+        assert not CreditDebt.objects.exists()
+        clawback = Transaction.objects.get(type=TransactionType.REFUND)
+        assert clawback.credits_delta == -100
+        assert clawback.metadata["forgiven_spent"] == 200
+        assert clawback.metadata["forgiven_reason"] == "duplicate_subscription"
+        assert Wallet.objects.get(user=user).balance == 0
+
+        post(api_client, _dispute("loser", invoice=sid("in", "dispute-loser"),
+                                  closed="won"))
+        assert not CreditDebt.objects.exists()
+        assert Wallet.objects.get(user=user).balance == 100
+
+    def test_the_same_dispute_on_an_ordinary_subscription_opens_the_debt(
+        self, api_client, user
+    ):
+        post(api_client, checkout(user, seed="dispute-plain", plan="pro",
+                                  invoice=sid("in", "dispute-plain")))
+        self._spend(user, 200)
+
+        post(api_client, _dispute("plain", invoice=sid("in", "dispute-plain")))
+
+        assert CreditDebt.objects.get().credits_outstanding == 200
 
 
 @pytest.mark.django_db
@@ -962,6 +1329,18 @@ class TestThePersonsWord:
         assert services.resolve_duplicate_subscription(A, actor="ops", note="refunded")
         assert services.resolve_duplicate_subscription(A, actor="ops") is False
         assert reviews(DUP_RESOLVED) == [A]
+
+    def test_the_actor_is_logged_by_id_never_by_e_mail(self, user, caplog):
+        with caplog.at_level("INFO", logger="stapel_billing.services"):
+            services.record_duplicate_subscription(A, actor=user, note="found by the report")
+            services.resolve_duplicate_subscription(A, actor=user.pk, note="refunded")
+
+        lines = [r.getMessage() for r in caplog.records if A in r.getMessage()]
+        assert len(lines) == 2
+        assert all(str(user.pk) in line and user.email not in line for line in lines)
+        with pytest.raises(ValueError):
+            services.record_duplicate_subscription(B, actor=user.email)
+        assert reviews() == [A]
 
 
 # ─── Checks and the schedule ────────────────────────────────
@@ -1010,6 +1389,21 @@ class TestChecksAndSchedule:
                                    "BILLING_CREDIT_PURCHASES": True}
         billing_settings.reload()
         assert _plan_checkouts_scheduled() is False
+
+    def test_a_host_that_sells_no_plans_gets_no_entry_and_no_w113(self, settings):
+        from stapel_billing.checks import check_plan_checkouts_are_settled
+        from stapel_billing.tasks import (
+            SETTLE_PLAN_CHECKOUTS_BEAT_ENTRY,
+            _plan_checkouts_scheduled,
+            get_billing_beat_schedule,
+        )
+
+        settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "PLANS": []}
+        billing_settings.reload()
+        assert _plan_checkouts_scheduled() is False
+        assert SETTLE_PLAN_CHECKOUTS_BEAT_ENTRY not in get_billing_beat_schedule()
+        settings.CELERY_BEAT_SCHEDULE = {"other": {"task": "myapp.noop"}}
+        assert check_plan_checkouts_are_settled(None) == []
 
     def test_in_a_settings_module_the_entry_is_included(self, monkeypatch):
         from django.conf import LazySettings
