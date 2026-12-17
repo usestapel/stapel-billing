@@ -78,7 +78,7 @@ This is the answer to "does Stapel already have something for X?". `instead of` 
 - is_internal — stapel_billing.internal.is_internal
   Is this user one of the deployment's own, per INTERNAL_ACCOUNT_RESOLVER. A resolver that raises answers False: 'we could not tell' falls on the side that charges.
 - measure_subscription — stapel_billing.services.measure_subscription
-  Re-read one provider subscription for a decision (measured / missing / unavailable); never writes or raises. Decide on it, not on reconcile_subscriptions, which stamps the clock.
+  Re-read one provider subscription for a decision (measured / missing / unavailable / unsupported); never writes or raises. Decide on it, not on reconcile_subscriptions, which stamps the clock.
 - merge_idempotency_key — stapel_billing.services.merge_idempotency_key
   The deterministic ledger key merge_wallets writes for one pair of accounts. Recompute it to ask whether a merge has already been applied, or to find the row that explains a survivor's balance.
 - meter_only — stapel_billing.internal.meter_only
