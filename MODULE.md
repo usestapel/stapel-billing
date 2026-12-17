@@ -1297,12 +1297,21 @@ Where the code takes the subscription first:
 - `handle_checkout_completed`: when the plan branch can write the row (a
   known plan, a session that reconciles, no catalogue package), the row is
   created if missing and locked before the `checkout_session` claim. A row
-  created there is deleted again when the claim is lost.
+  created there is deleted again on every exit of the handler that did not
+  write it (a lost claim, a refusal).
 - `_stamp_subscription_period`: locks the user's existing wallet before it
-  updates lots; it never creates a wallet.
+  updates lots; it never creates a wallet. A detached row (`user` NULL,
+  after a merge) locks no wallet: it dates only lots in wallets without an
+  owner, as before.
 
-Explicit subscription locks use `select_for_update(no_key=True)`: a plain
-`FOR UPDATE` blocks foreign-key inserts into `CompPeriod`.
+Lock strength. The locks this module takes **first** on a subscription row
+(`_lock_subscriptions_of`) are `select_for_update(no_key=True)`, so they do
+not block foreign-key inserts into `CompPeriod`. Later writes in the same
+transaction can still raise the row to `FOR UPDATE` strength: the
+`update_or_create` of `handle_checkout_completed` reads with a plain
+`FOR UPDATE`, and moving `user` in `_merge_subscription` and in erasure
+updates a unique key. While those transactions run, a `CompPeriod` insert
+for that row waits.
 
 **Enforcement.** `tests/lock_order.py` is a runtime recorder installed by
 `conftest.py` on PostgreSQL: an `execute_wrapper` labels every locking
@@ -1310,10 +1319,20 @@ statement (`SELECT … FOR [NO KEY] UPDATE`, `UPDATE`, `INSERT`, `DELETE`,
 with the grant `scope`), the outermost atomic block opened by the code under
 test is one transaction, and a forbidden edge fails the test that took it.
 The session prints `checked N transactions` and fails when the recorder was
-armed and `N` is 0; on SQLite it prints `NOT ARMED`. It cannot see paths no
-test runs on PostgreSQL, fixtures, raw SQL outside Django cursors, shared
-(`KEY SHARE`) locks, which rows of one table were locked, or locks host code
-takes around billing calls.
+armed and `N` is 0; on SQLite it prints `NOT ARMED`. CI runs the whole
+suite on PostgreSQL. It cannot see:
+
+- paths no test runs on PostgreSQL, and fixtures (only a test's call phase
+  is recorded);
+- statements of code that opens no atomic block of its own: they run in
+  the test case's transaction (or, in production, a caller's) and are not
+  attributed to any recorded transaction;
+- anything but the first touch of each table: an edge is "table A first
+  touched before table B first touched", so a later lock of another row of
+  an already touched table adds no edge, and the order inside one
+  statement is not checked;
+- raw SQL outside Django cursors, shared (`KEY SHARE`) locks, and locks
+  host code takes around billing calls.
 
 ## Route axes (since 0.29.0)
 

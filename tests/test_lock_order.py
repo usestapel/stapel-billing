@@ -221,6 +221,31 @@ class TestCheckoutLocksTheSubscriptionFirst:
         assert not Subscription.objects.filter(user=user).exists()
         assert not Transaction.objects.exists()
 
+    def test_a_plan_branch_that_ends_without_writing_leaves_no_row(
+        self, user, json_provider, monkeypatch
+    ):
+        """Any exit of the plan branch before its write removes a row the
+        handler created to lock, not only a lost claim."""
+        real = services._reconcile_checkout_session
+        calls = []
+
+        def second_call_refuses(obj, **kwargs):
+            calls.append(kwargs["expected_mode"])
+            if len(calls) == 1:
+                return real(obj, **kwargs)
+            return "refused by the test"
+
+        monkeypatch.setattr(
+            services, "_reconcile_checkout_session", second_call_refuses
+        )
+        event = _checkout_event(user, event_id=sid("evt", "lo5"), plan="pro")
+
+        services.handle_checkout_completed(json.loads(json.dumps(event)))
+
+        assert calls == ["subscription", "subscription"]
+        assert not Subscription.objects.filter(user=user).exists()
+        assert not Transaction.objects.exists()
+
     def test_a_redelivery_keeps_the_existing_row(
         self, api_client, user, json_provider
     ):
@@ -263,3 +288,42 @@ class TestStampingLocksAnExistingWalletOnly:
 
         assert services._stamp_subscription_period(sub) == 1
         assert CreditLot.objects.get(wallet__user=user).expires_at == end
+
+    def test_a_detached_subscription_locks_no_wallet(self, user):
+        """A merge detaches a row (user NULL) and the provider keeps sending
+        its events. No wallet is locked, and the lots v0.29.0 dated for such
+        a row (undated, live, granted by this subscription, in a wallet with
+        no owner) are still dated."""
+        from django.contrib.auth import get_user_model
+        from django.test.utils import CaptureQueriesContext
+
+        other = get_user_model().objects.create_user(
+            username="other", email="other@example.com", password="x-1234567890"
+        )
+        end = timezone.now() + timedelta(days=30)
+        services.credit(
+            user=user, credits=300, type=TransactionType.SUBSCRIPTION_BONUS,
+            source=LotSource.SUBSCRIPTION, expires_at=None,
+            metadata={"stripe_subscription_id": sid("sub", "detached")},
+        )
+        services.credit(
+            user=other, credits=50, type=TransactionType.CREDIT_PURCHASE,
+            source=LotSource.PURCHASE,
+        )
+        Wallet.objects.filter(user__in=[user, other]).update(user=None)
+        sub = Subscription.objects.create(
+            user=None, plan="pro", stripe_subscription_id=sid("sub", "detached"),
+            current_period_end=end,
+        )
+
+        with CaptureQueriesContext(connection) as queries:
+            stamped = services._stamp_subscription_period(sub)
+
+        assert not [
+            q["sql"] for q in queries.captured_queries
+            if "billing_wallet" in q["sql"] and "FOR " in q["sql"]
+            and not q["sql"].lstrip().upper().startswith("UPDATE")
+        ]
+        assert stamped == 1
+        assert CreditLot.objects.get(source=LotSource.SUBSCRIPTION).expires_at == end
+        assert CreditLot.objects.get(source=LotSource.PURCHASE).expires_at is None

@@ -24,6 +24,11 @@ What it cannot see, by construction:
 
 * code paths no test runs while the recorder is armed (it only runs on
   PostgreSQL, and only during the call phase of a test, not in fixtures);
+* statements of code that opens no atomic block of its own: they run in the
+  test case's transaction (in production, a caller's) and belong to no
+  recorded transaction;
+* anything after the first touch of a table: an edge is "A first touched
+  before B first touched";
 * raw SQL that does not go through a Django cursor, and locks taken by
   triggers or by host code around billing calls;
 * shared locks: ``FOR KEY SHARE`` taken implicitly by foreign-key inserts,
@@ -373,9 +378,11 @@ class Recorder:
             mark = "  FORBIDDEN" if forbidden(after, label) else ""
             lines.append(f"  {after} -> {label}: {count}{mark}")
         lines.append(
-            "  blind to: paths no armed test runs, fixtures, raw SQL outside "
-            "Django cursors, shared (KEY SHARE) locks, row identity within a "
-            "table, locks taken by host code around billing calls"
+            "  blind to: paths no armed test runs, fixtures, code with no "
+            "atomic block of its own, anything after a table's first touch, "
+            "raw SQL outside Django cursors, shared (KEY SHARE) locks, row "
+            "identity within a table, locks taken by host code around "
+            "billing calls"
         )
         return lines
 

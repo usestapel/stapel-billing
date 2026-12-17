@@ -2235,26 +2235,30 @@ def _stamp_subscription_period(sub: Subscription) -> int:
     """
     if not sub.current_period_end or not sub.stripe_subscription_id:
         return 0
-    # Lots are written under their wallet's lock (MODULE.md, lock order).
-    # Only an existing wallet: no wallet means no lots to stamp, and
-    # _lock_wallet would create one.
-    wallets = list(
-        Wallet.objects.select_for_update()
-        .filter(user_id=sub.user_id)
-        .order_by("pk")
-        .values_list("pk", flat=True)
-    )
-    if not wallets:
-        return 0
-    return CreditLot.objects.filter(
-        wallet_id__in=wallets,
+    lots = CreditLot.objects.filter(
         source=LotSource.SUBSCRIPTION,
         expires_at__isnull=True,
         credits_remaining__gt=0,
         granting_transaction__metadata__stripe_subscription_id=(
             sub.stripe_subscription_id
         ),
-    ).update(expires_at=sub.current_period_end)
+    )
+    if sub.user_id is None:
+        # A detached row (merge). Its lots can only sit in wallets without
+        # an owner, which no spending path locks; locking every ownerless
+        # wallet here would serialise unrelated work for nothing.
+        return lots.filter(wallet__user_id__isnull=True).update(
+            expires_at=sub.current_period_end
+        )
+    # Lots are written under their wallet's lock (MODULE.md, lock order).
+    # Only an existing wallet: no wallet means no lots to stamp, and
+    # _lock_wallet would create one.
+    wallet = (
+        Wallet.objects.select_for_update().filter(user_id=sub.user_id).first()
+    )
+    if wallet is None:
+        return 0
+    return lots.filter(wallet=wallet).update(expires_at=sub.current_period_end)
 
 
 def _stripe_period(obj: dict) -> tuple[Optional[datetime], Optional[datetime]]:
@@ -2560,9 +2564,9 @@ def _lock_subscription_for_plan_checkout(
     branch claims the session first, so the plan branch never writes).
 
     A first purchase has no row; it is created here so that it can be
-    locked. Returns that new row, so the caller can delete it when the
-    claim is lost and the handler ends without writing it; ``None`` when
-    the row already existed or no lock was taken.
+    locked. Returns that new row, so that :func:`handle_checkout_completed`
+    can delete it whenever the handler ends without writing it; ``None``
+    when the row already existed or no lock was taken.
     """
     if package_slug and package_slug in CREDIT_PACKAGES_BY_SLUG:
         return None
@@ -2581,9 +2585,26 @@ def _lock_subscription_for_plan_checkout(
     return sub if created else None
 
 
+@dataclass
+class _PlanCheckoutRow:
+    """A subscription row the checkout handler created only to lock it."""
+
+    created: Optional[Subscription] = None
+    written: bool = False
+
+
 @transaction.atomic
 def handle_checkout_completed(event: dict) -> None:
     """Award credits for a one-off package purchase."""
+    plan_row = _PlanCheckoutRow()
+    _apply_checkout_completed(event, plan_row)
+    # Every return of the handler that did not write the row it created
+    # (a lost claim, a refusal) leaves nothing behind.
+    if plan_row.created is not None and not plan_row.written:
+        plan_row.created.delete()
+
+
+def _apply_checkout_completed(event: dict, plan_row: _PlanCheckoutRow) -> None:
     obj = event["data"]["object"]
     metadata = obj.get("metadata") or {}
     user_id = metadata.get("user_id")
@@ -2614,7 +2635,7 @@ def handle_checkout_completed(event: dict) -> None:
             user_id,
         )
         return
-    created_for_plan = _lock_subscription_for_plan_checkout(
+    plan_row.created = _lock_subscription_for_plan_checkout(
         user, obj, package_slug=package_slug, plan_slug=plan_slug
     )
     if package_slug and package_slug in CREDIT_PACKAGES_BY_SLUG:
@@ -2708,8 +2729,6 @@ def handle_checkout_completed(event: dict) -> None:
         if not claim_provider_object(
             scope=ProviderGrant.SCOPE_CHECKOUT_SESSION, external_id=session_id
         ):
-            if created_for_plan is not None:
-                created_for_plan.delete()
             return
         defaults = {
             "plan": plan_slug,
@@ -2740,6 +2759,7 @@ def handle_checkout_completed(event: dict) -> None:
             previous = existing.last_provider_event_at if existing else None
             defaults["last_provider_event_at"] = max(when, previous or when)
         sub, _ = Subscription.objects.update_or_create(user=user, defaults=defaults)
+        plan_row.written = True
         # Stripe does not promise event order: the subscription event that
         # carries the billing period can land BEFORE this checkout. When it
         # did, its period is parked under the subscription id — claim it
