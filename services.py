@@ -4821,6 +4821,22 @@ def resolve_duplicate_subscription(subscription_id, *, actor, note: str = "") ->
     )
 
 
+def _continues_beside(kept: Optional[Subscription], loser: str) -> bool:
+    """*kept* is a paid subscription that is live now and is not *loser*.
+
+    ``is_paid`` says only that the row names a paid plan and a provider id;
+    ``is_active`` (an entitling status and a period not yet over) says the
+    plan still continues, which is what the fact and the letter claim.
+    """
+    return (
+        kept is not None
+        and kept.is_paid
+        and kept.is_active
+        and bool(kept.stripe_subscription_id)
+        and kept.stripe_subscription_id != loser
+    )
+
+
 def _duplicate_letter_payload(loser: str, recorded_at) -> Optional[dict]:
     """The letter's variables for a duplicate found at a paid checkout, or None.
 
@@ -4850,12 +4866,7 @@ def _duplicate_letter_payload(loser: str, recorded_at) -> Optional[dict]:
     else:
         loser_plan = meta.get("plan")
     kept = Subscription.objects.filter(user=user).first()
-    keeps = (
-        kept is not None
-        and kept.is_paid
-        and bool(kept.stripe_subscription_id)
-        and kept.stripe_subscription_id != loser
-    )
+    keeps = _continues_beside(kept, loser)
     return {
         "user_id": str(user.pk),
         "loser_subscription_id": loser,
@@ -5027,11 +5038,12 @@ def _book_duplicate_renewal(obj: dict, owner, subscription_id: str) -> None:
     if rule is None:
         return
     kept = Subscription.objects.filter(user=owner).first()
+    keeps = _continues_beside(kept, subscription_id)
     _record_duplicate(
         user=owner,
         loser=subscription_id,
-        kept=(kept.stripe_subscription_id or None) if kept and kept.is_paid else None,
-        kept_plan=kept.plan if kept and kept.is_paid else None,
+        kept=kept.stripe_subscription_id if keeps else None,
+        kept_plan=kept.plan if keeps else None,
         loser_plan=plan,
         rule=rule,
         invoice_id=invoice_id,

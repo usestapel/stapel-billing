@@ -118,6 +118,11 @@ error from 0.30.0).
 - A refund, credit note or dispute of a recorded duplicate's payment takes
   back the unspent credits and opens no debt for the spent part
   (`claw_back_grant(..., suppress_debt=True)`).
+- The fact `subscription.duplicate_detected` of a duplicate found at a
+  renewal, and a duplicate letter requested later, name the user's
+  subscription as the one that continues only while it is paid and live
+  (`is_active`: an entitling status and a period not yet over); a row
+  cancelled or past its period names none.
 
 ### Added
 
