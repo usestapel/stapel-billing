@@ -17,6 +17,7 @@ ERR_403_FORBIDDEN_BILLING = "error.403.forbidden_billing"
 ERR_409_DUPLICATE_WEBHOOK = "error.409.duplicate_webhook_event"
 ERR_409_SUBSCRIPTION_NOT_PAID = "error.409.subscription_not_paid"
 ERR_409_NO_BILLING_ACCOUNT = "error.409.no_billing_account"
+ERR_409_PLAN_NOT_PURCHASABLE = "error.409.plan_not_purchasable"
 
 # Reference payments (payments.py, since 0.26.0)
 ERR_400_PAYMENT_ITEMS_INVALID = "error.400.payment_items_invalid"
@@ -73,6 +74,7 @@ BILLING_ERRORS = {
     ERR_403_PAYMENTS_FORBIDDEN: "You cannot view or manage these payments",
     ERR_404_PAYMENT_NOT_FOUND: "Payment not found",
     ERR_409_REFERENCE_NOT_PAYABLE: "One or more items cannot be paid right now",
+    ERR_409_PLAN_NOT_PURCHASABLE: "This plan cannot be bought right now",
     ERR_409_PAYMENTS_UNAVAILABLE: "Online payment is not available for this recipient",
     ERR_409_PAYMENT_AMOUNT_CHANGED: "The amount due has changed; confirm the new amount",
     ERR_409_IDEMPOTENCY_KEY_REUSED: "This idempotency key was already used for a different request",
@@ -152,6 +154,9 @@ BILLING_REMEDIATION = {
     ERR_409_DUPLICATE_WEBHOOK: "retry",
     ERR_409_SUBSCRIPTION_NOT_PAID: "verify",
     ERR_409_NO_BILLING_ACCOUNT: "verify",
+    # A plan checkout the caller's subscription state refuses: re-read
+    # GET /subscription; params.resolution names what to offer instead.
+    ERR_409_PLAN_NOT_PURCHASABLE: "verify",
     # Reference payments: a changed amount, an unpayable item and a reused key
     # mean the client's picture is stale (verify: re-read and re-confirm); a
     # provider that did not answer is retried with the SAME key (retry);

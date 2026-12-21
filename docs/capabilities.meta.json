@@ -350,7 +350,7 @@
     },
     "settle_plan_checkouts": {
       "kind": "gate_function",
-      "intent": "Hourly retry of a duplicate subscription's cancel the provider has not confirmed; wire via get_billing_beat_schedule."
+      "intent": "Hourly retry of a duplicate subscription's unconfirmed cancel, and drops abandoned plan-checkout rows; wire via get_billing_beat_schedule."
     },
     "reconcile_subscriptions": {
       "kind": "gate_function",

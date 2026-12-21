@@ -224,6 +224,88 @@ class TestRequestedBefore:
 
         assert len(notifier.of(LETTER)) == 1
 
+    def test_every_request_for_one_loser_carries_the_same_dedup_key(
+        self, api_client, user, remote_notifications, notifier,
+        django_capture_on_commit_callbacks,
+    ):
+        duplicate(api_client, user, django_capture_on_commit_callbacks, seed="dedup")
+        cutoff = timezone.now().isoformat()
+
+        call_command("billing_request_duplicate_notices", "--requested-before", cutoff)
+
+        first, again = notifier.of(LETTER)
+        assert first["dedup_key"] == again["dedup_key"] == f"{LETTER}:{A}"
+
+    def test_a_claim_taken_after_the_cutoff_by_a_second_run_is_not_deleted(
+        self, api_client, user, remote_notifications, notifier, monkeypatch,
+        django_capture_on_commit_callbacks,
+    ):
+        """The run's snapshot says stale; the row it would delete is a newer one."""
+        from stapel_billing.actions import _request_owed_duplicate_notices
+
+        duplicate(api_client, user, django_capture_on_commit_callbacks, seed="race")
+        old_claim = ProviderGrant.objects.get(provider=NOTIFY, scope=NOTIFY_DUP)
+        cutoff = timezone.now()
+        real_payload = services._duplicate_letter_payload
+
+        def a_second_run_requests_it_meanwhile(loser, recorded_at):
+            ProviderGrant.objects.filter(pk=old_claim.pk).delete()
+            ProviderGrant.objects.create(provider=NOTIFY, scope=NOTIFY_DUP, external_id=loser)
+            return real_payload(loser, recorded_at)
+
+        monkeypatch.setattr(services, "_duplicate_letter_payload",
+                            a_second_run_requests_it_meanwhile)
+
+        results = _request_owed_duplicate_notices(requested_before=cutoff)
+
+        assert [outcome for _, _, outcome in results] == ["already_requested"]
+        assert len(notifier.of(LETTER)) == 1
+        (claim,) = ProviderGrant.objects.filter(provider=NOTIFY, scope=NOTIFY_DUP)
+        assert claim.pk != old_claim.pk and claim.created_at >= cutoff
+
+    def test_a_claim_newer_than_the_cutoff_is_skipped_before_any_delete(
+        self, api_client, user, remote_notifications, notifier,
+        django_capture_on_commit_callbacks,
+    ):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from stapel_billing.actions import _request_owed_duplicate_notices
+
+        cutoff = timezone.now() - timedelta(minutes=1)
+        duplicate(api_client, user, django_capture_on_commit_callbacks, seed="newer")
+
+        with CaptureQueriesContext(connection) as queries:
+            results = _request_owed_duplicate_notices(requested_before=cutoff)
+
+        assert results == []
+        assert not [q for q in queries if q["sql"].lstrip().upper().startswith("DELETE")]
+        assert len(notifier.of(LETTER)) == 1 and letter_claims() == [A]
+
+    @pytest.mark.parametrize("ended", ["cancelled", "period_over"])
+    def test_a_later_letter_names_no_plan_that_no_longer_continues(
+        self, api_client, user, remote_notifications, notifier, ended,
+        django_capture_on_commit_callbacks,
+    ):
+        from stapel_billing.models import Subscription
+
+        duplicate(api_client, user, django_capture_on_commit_callbacks, seed=f"gone-{ended}")
+        assert notifier.of(LETTER)[0]["variables"]["kept_item_name"] == "Team"
+        kept = Subscription.objects.get(user=user)
+        assert (kept.plan, kept.stripe_subscription_id) == ("team", B)
+        if ended == "cancelled":
+            Subscription.objects.filter(pk=kept.pk).update(status="cancelled")
+        else:
+            Subscription.objects.filter(pk=kept.pk).update(
+                current_period_end=timezone.now() - timedelta(days=1))
+        cutoff = timezone.now().isoformat()
+
+        call_command("billing_request_duplicate_notices", "--requested-before", cutoff)
+
+        again = notifier.of(LETTER)[1]
+        assert "kept_item_name" not in again["variables"]
+        assert again["variables"]["loser_item_name"] == "Pro"
+
     def test_a_cutoff_in_the_future_is_refused(self, remote_notifications):
         later = (timezone.now() + timedelta(minutes=5)).isoformat()
         with pytest.raises(CommandError):
@@ -253,6 +335,30 @@ class TestNotOwed:
         call_command("billing_request_duplicate_notices")
 
         assert notifier.of(LETTER) == [] and letter_claims() == []
+
+    def test_a_renewal_found_duplicate_names_no_kept_subscription_that_ended(
+        self, api_client, user, registry, notifier, django_capture_on_commit_callbacks,
+    ):
+        from stapel_core.comm import action_registry
+
+        provider_subscription(A, customer=CUS_A)
+        local_row(user, sub_id=B, customer=CUS_B, plan="team", status="cancelled")
+        services.credit(user=user, credits=300, type=TransactionType.SUBSCRIPTION_BONUS,
+                        source=LotSource.SUBSCRIPTION, amount_cents=1500,
+                        metadata={"plan": "pro", "stripe_subscription_id": A})
+        detected = []
+        action_registry.subscribe("subscription.duplicate_detected", detected.append)
+        try:
+            with django_capture_on_commit_callbacks(execute=True):
+                post(api_client, renewal("ended-kept", sub_id=A))
+        finally:
+            handlers = action_registry._subscribers.get("subscription.duplicate_detected", [])
+            if detected.append in handlers:
+                handlers.remove(detected.append)
+
+        assert reviews() == [A]
+        (fact,) = [e.payload for e in detected]
+        assert (fact.get("kept_subscription_id"), fact.get("kept_plan")) == (None, None)
 
     def test_a_duplicate_found_at_a_renewal_is_not_owed_a_letter(
         self, api_client, user, registry, notifier, django_capture_on_commit_callbacks,

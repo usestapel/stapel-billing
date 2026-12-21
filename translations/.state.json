@@ -116,6 +116,10 @@
       "hash": "c50e735b69caa6a0",
       "origin": "llm"
     },
+    "error.409.plan_not_purchasable": {
+      "hash": "16a09e3f79b2d350",
+      "origin": "llm"
+    },
     "error.409.reference_not_payable": {
       "hash": "7dcbd2d2df1108b7",
       "origin": "llm"
@@ -256,6 +260,10 @@
     },
     "error.409.payments_unavailable": {
       "hash": "c50e735b69caa6a0",
+      "origin": "llm"
+    },
+    "error.409.plan_not_purchasable": {
+      "hash": "16a09e3f79b2d350",
       "origin": "llm"
     },
     "error.409.reference_not_payable": {

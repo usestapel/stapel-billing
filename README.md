@@ -30,7 +30,7 @@ pip install stapel-billing
 | Config axes | 6 |
 | Usage surface | 76 |
 | Extension points | 6 |
-| Error codes | 79 |
+| Error codes | 80 |
 | Fleet dependencies | [`stapel-auth`](https://github.com/usestapel/stapel-auth) (optional) · [`stapel-core`](https://github.com/usestapel/stapel-core) |
 
 ## Documentation

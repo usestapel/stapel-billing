@@ -848,10 +848,10 @@ class TestTheCancelIsRetried:
         STATE.unavailable = set()
         assert settle_plan_checkouts() == {services.SETTLE_CANCELLED: 1}
 
-    def test_nothing_to_settle_is_one_query(self, django_assert_num_queries, user):
+    def test_nothing_to_settle_is_two_queries(self, django_assert_num_queries, user):
         ProviderGrant.objects.create(provider=LOCAL, scope=DUP, external_id=A)
         ProviderGrant.objects.create(provider=LOCAL, scope=DUP_CANCELLED, external_id=A)
-        with django_assert_num_queries(1):
+        with django_assert_num_queries(2):
             assert settle_plan_checkouts() == {}
 
 

@@ -118,7 +118,11 @@ PYTHON ?= python3
 # use instead of reconcile_subscriptions), record_/resolve_duplicate_subscription
 # (the operator's half of the review) and the settle_plan_checkouts task.
 # Each intent was cut to one sentence first; measured 9237.
-LLMS_BUDGET ?= 9250
+# Raised again for the plan checkout refusal (0.29.1), by one error key,
+# error.409.plan_not_purchasable: a refusal a client must handle by name
+# (its params.resolution decides what to offer). No surface entry was
+# added; measured 9252.
+LLMS_BUDGET ?= 9260
 
 contract:
 	$(PYTHON) -m stapel_billing._codegen --out docs

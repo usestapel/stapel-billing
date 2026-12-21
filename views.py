@@ -81,6 +81,7 @@ from .errors import (
     ERR_404_SUBSCRIPTION_NOT_FOUND,
     ERR_404_WALLET_NOT_FOUND,
     ERR_409_NO_BILLING_ACCOUNT,
+    ERR_409_PLAN_NOT_PURCHASABLE,
     ERR_409_SUBSCRIPTION_NOT_PAID,
     ERR_501_CREDIT_PURCHASES_DISABLED,
 )
@@ -404,9 +405,41 @@ class CheckoutView(SerializerSeamMixin, GuestDeniedMixin, APIView):
     request_serializer_class = CheckoutRequestSerializer
     response_serializer_class = CheckoutResponseSerializer
 
+    @classmethod
+    def as_view(cls, **initkwargs):
+        """Opted out of ``ATOMIC_REQUESTS`` on every database alias.
+
+        A plan checkout commits its lease before it asks the provider and
+        records the session after; a request-wide transaction would hold
+        the lease and the row lock through the provider call.
+        """
+        from django.conf import settings as django_settings
+        from django.db import transaction as db_transaction
+
+        view = super().as_view(**initkwargs)
+        for alias in django_settings.DATABASES:
+            view = db_transaction.non_atomic_requests(using=alias)(view)
+        return view
+
     @extend_schema(
         request=CheckoutRequestSerializer,
-        responses={200: CheckoutResponseSerializer, 501: StapelErrorSerializer},
+        responses={
+            200: CheckoutResponseSerializer,
+            409: StapelErrorSerializer,
+            501: StapelErrorSerializer,
+        },
+        description=(
+            "Start a provider checkout for a credit package or a plan. A plan "
+            "is refused with 409 `error.409.plan_not_purchasable` before the "
+            "provider is asked, `params`: `reason` (`subscription_active`, "
+            "`payment_past_due`, `checkout_in_progress`), `plan`, `status`, "
+            "`current_period_end`, `resolution` (`none`: already subscribed; "
+            "`manage_payment`: open the portal to pay the open invoice; "
+            "`cancel_first`: cancel, then buy; `retry`: once, after the "
+            "`Retry-After` header). A subscription set to end at its period "
+            "end is not refused. A second plan checkout expires the caller's "
+            "previous open plan session."
+        ),
     )
     def post(self, request):  # noqa: R007
         if credit_purchases_disabled():
@@ -428,6 +461,13 @@ class CheckoutView(SerializerSeamMixin, GuestDeniedMixin, APIView):
             )
         except ProviderNotConfiguredError:
             return _provider_unavailable("checkout")
+        except services.PlanCheckoutRefused as refused:
+            response = StapelErrorResponse(
+                409, ERR_409_PLAN_NOT_PURCHASABLE, params=refused.params
+            )
+            if refused.retry_after:
+                response["Retry-After"] = str(refused.retry_after)
+            return response
         response_cls = self.get_response_serializer_class()
         return StapelResponse(
             response_cls(CheckoutResponse(checkout_url=url, session_id=session_id))
