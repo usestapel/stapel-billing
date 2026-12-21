@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.29.1] — 2026-12-22
+
 No migration. Consumer edits:
 
 - A host that sells plans and writes its beat schedule by hand adds the
