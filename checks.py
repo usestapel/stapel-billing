@@ -319,7 +319,7 @@ def check_reference_payments(app_configs, **kwargs):
       nobody registered or one that takes no reference payments, or one whose
       ``desk_ref`` is not a string of at most 64 characters.
 
-    The poll's schedule is checked with the route axis (E112/W109).
+    The poll's schedule is checked with the route axis (E112).
     """
     from collections.abc import Mapping
 
@@ -455,13 +455,13 @@ def check_route_axes(app_configs, **kwargs):
     E112  BILLING_REFERENCE_PAYMENTS on and a beat-driven host has no entry
           for poll_payments: a payment whose callback is lost is never
           measured again.
-    W109  the beat schedule polls payments while BILLING_REFERENCE_PAYMENTS
-          is off.
 
-    E112 and W109 look only at hosts that drive a ``CELERY_BEAT_SCHEDULE``
-    setting; a host without one runs the plain callables from its own
-    scheduler, or keeps its schedule in the database (django-celery-beat's
-    ``DatabaseScheduler``), which nothing here can see.
+    E112 looks only at hosts that drive a ``CELERY_BEAT_SCHEDULE`` setting; a
+    host without one runs the plain callables from its own scheduler, or
+    keeps its schedule in the database (django-celery-beat's
+    ``DatabaseScheduler``), which nothing here can see. A poll entry with the
+    axis off is not a finding: the schedule factory includes it by default
+    and the task does nothing then.
     """
     from django.conf import settings
 
@@ -492,21 +492,11 @@ def check_route_axes(app_configs, **kwargs):
                 f"STAPEL_BILLING['BILLING_REFERENCE_PAYMENTS'] is on but "
                 f"CELERY_BEAT_SCHEDULE has no entry for {POLL_PAYMENTS_TASK_NAME}: "
                 "a payment whose provider callback is lost stays pending forever.",
-                hint="CELERY_BEAT_SCHEDULE = {**get_billing_beat_schedule("
-                     "reference_payments=True), ...}, or run "
+                hint="CELERY_BEAT_SCHEDULE = {**get_billing_beat_schedule(), "
+                     "...} without reference_payments=False, or run "
                      "stapel_billing.tasks.poll_payments every minute from cron "
                      "and drop it from the beat schedule.",
                 id="stapel_billing.E112",
-            ))
-        elif scheduled and not reference:
-            found.append(checks.Warning(
-                f"CELERY_BEAT_SCHEDULE runs {POLL_PAYMENTS_TASK_NAME} but "
-                "STAPEL_BILLING['BILLING_REFERENCE_PAYMENTS'] is off: the poll "
-                "serves a surface this deployment does not mount.",
-                hint=f"Set {_TURN_ON_REFERENCE_PAYMENTS} if this deployment "
-                     "takes reference payments; otherwise build the schedule "
-                     "with get_billing_beat_schedule(reference_payments=False).",
-                id="stapel_billing.W109",
             ))
     return found
 

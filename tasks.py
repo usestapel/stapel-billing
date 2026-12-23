@@ -211,19 +211,11 @@ def get_billing_beat_schedule(
     Reads no settings: it is called from a settings module, where a value
     read early is cached and shadows the host's ``STAPEL_BILLING``.
 
-    ``billing-poll-payments`` is included only for
-    ``reference_payments=True``: pass the same bool you give
-    ``STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"]``::
-
-        REFERENCE_PAYMENTS = env.bool("REFERENCE_PAYMENTS", False)
-        STAPEL_BILLING = {"BILLING_REFERENCE_PAYMENTS": REFERENCE_PAYMENTS}
-        CELERY_BEAT_SCHEDULE = {
-            **get_billing_beat_schedule(reference_payments=REFERENCE_PAYMENTS),
-        }
-
-    A mismatch is a system check finding: E112 (axis on, no entry) or W109
-    (entry, axis off), seen by ``manage.py check`` (not when a worker
-    starts).
+    ``billing-poll-payments`` is included unless
+    ``reference_payments=False``; while ``BILLING_REFERENCE_PAYMENTS`` is off
+    the task does nothing. E112 (axis on, no entry), seen by
+    ``manage.py check`` (not when a worker starts), reports a host that left
+    it out.
 
     ``billing-settle-plan-checkouts`` (hourly) retries the cancel of a
     duplicate subscription the provider has not confirmed. It is included
@@ -265,9 +257,9 @@ def get_billing_beat_schedule(
             "schedule": crontab(hour=5, minute=10),  # daily at 05:10 UTC
         },
     }
-    if reference_payments:
-        # Every minute: only payments whose own backoff says "due" are read,
-        # so an idle deployment costs one indexed query per minute.
+    if reference_payments is None or reference_payments:
+        # Every minute: only payments whose own backoff says "due" are read.
+        # With the axis off the task returns before any query.
         schedule[POLL_PAYMENTS_BEAT_ENTRY] = {
             "task": POLL_PAYMENTS_TASK_NAME,
             "schedule": crontab(),
@@ -315,7 +307,14 @@ def poll_payments() -> dict:
     re-fetching the payment, and a create whose answer was lost is resumed
     with its idempotence key. Bounded per run (``PAYMENT_POLL_BATCH``,
     ``PAYMENT_POLL_BUDGET_SECONDS``); returns the run report.
+
+    With ``BILLING_REFERENCE_PAYMENTS`` off it does nothing and returns ``{}``:
+    no query, no provider call.
     """
+    from .conf import reference_payments_on
+
+    if not reference_payments_on():
+        return {}
     from .payments import poll_payments as _poll
 
     return _poll()

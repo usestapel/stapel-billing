@@ -4,15 +4,25 @@
 
 ### Fixed — the beat schedule factory reads no settings
 
-- `get_billing_beat_schedule()` no longer reads settings when it is called
-  from a settings module; a host's `PAYMENT_PROVIDER` could be shadowed by
-  the library default (0.29.1 only; `stapel_billing.E104` then failed
-  `migrate`). `BILLING_REFERENCE_PAYMENTS` could be shadowed the same way.
-- `billing-settle-plan-checkouts` is in the schedule unless
-  `plan_checkouts=False`, whatever the deployment sells.
-- `billing-poll-payments` is in the schedule only for
-  `reference_payments=True`; the axis is no longer read when the argument is
-  omitted. A host with the axis on passes it (`stapel_billing.E112` says so).
+- 0.29.1: when something read Django settings while the host's settings
+  module was still importing (for example an import-time settings access in
+  another app), `get_billing_beat_schedule()` read `PAYMENT_PROVIDER` before
+  `STAPEL_BILLING` was defined; the library default was cached and shadowed
+  the host's value, and `stapel_billing.E104` then failed `migrate`. The
+  factory now reads no settings, so `BILLING_REFERENCE_PAYMENTS` cannot be
+  shadowed that way either.
+
+What an existing host sees:
+
+- `billing-settle-plan-checkouts` and `billing-poll-payments` are in the
+  schedule unless `plan_checkouts=False` / `reference_payments=False`. A host
+  that sells no plans or takes no reference payments may have up to two more
+  beat entries, which do nothing.
+- `tasks.poll_payments` returns `{}` without a query or a provider call while
+  `BILLING_REFERENCE_PAYMENTS` is off. Rows left open when the axis was
+  turned off are kept unchanged, as W110 says.
+- `stapel_billing.W109` (a poll entry with the axis off) is gone: that entry
+  is now the factory's default.
 
 ## [0.29.1] — 2026-12-22
 

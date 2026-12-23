@@ -75,6 +75,8 @@ def test_the_hosts_billing_settings_are_not_shadowed(tmp_path, touch):
     assert booted["provider"] is None
     assert booted["reference_payments"] is True
     assert "stapel_billing.E104" not in booted["checks"]
+    # The axis is on and the factory got no argument.
+    assert "stapel_billing.E112" not in booted["checks"]
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -97,7 +99,7 @@ def test_the_factory_touches_no_settings(monkeypatch, kwargs):
         schedule = get_billing_beat_schedule(**kwargs)
 
     assert "billing-expire-holds" in schedule
-    assert ("billing-poll-payments" in schedule) is bool(kwargs.get("reference_payments"))
+    assert ("billing-poll-payments" in schedule) is kwargs.get("reference_payments", True)
     assert ("billing-settle-plan-checkouts" in schedule) is kwargs.get("plan_checkouts", True)
 
 

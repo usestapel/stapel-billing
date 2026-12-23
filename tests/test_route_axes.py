@@ -400,15 +400,31 @@ def test_the_beat_entry_follows_an_explicit_argument():
     }
 
 
-def test_the_beat_entry_does_not_read_the_axis(settings):
+def test_the_beat_entry_is_included_by_default_whatever_the_axis(settings):
     from stapel_billing.conf import billing_settings
 
-    settings.STAPEL_BILLING = {"BILLING_REFERENCE_PAYMENTS": True}
+    for axis in (True, False):
+        settings.STAPEL_BILLING = {"BILLING_REFERENCE_PAYMENTS": axis}
+        billing_settings.reload()
+        assert _beat()["billing-poll-payments"]["task"] == "stapel_billing.tasks.poll_payments"
+
+
+@pytest.mark.django_db
+def test_the_poll_task_does_nothing_with_the_axis_off(
+    settings, monkeypatch, django_assert_num_queries
+):
+    from stapel_billing import payments, services, tasks
+    from stapel_billing.conf import billing_settings
+
+    def touched(*args, **kwargs):
+        raise AssertionError("the poll ran")
+
+    settings.STAPEL_BILLING = {"BILLING_REFERENCE_PAYMENTS": False}
     billing_settings.reload()
-    assert "billing-poll-payments" not in _beat()
-    assert _beat(reference_payments=True)["billing-poll-payments"]["task"] == (
-        "stapel_billing.tasks.poll_payments"
-    )
+    monkeypatch.setattr(payments, "poll_payments", touched)
+    monkeypatch.setattr(services, "get_provider", touched)
+    with django_assert_num_queries(0):
+        assert tasks.poll_payments() == {}
 
 
 # ─── Boot checks ──────────────────────────────────────────────────────
@@ -505,11 +521,9 @@ def test_e112_axis_on_and_the_beat_schedule_does_not_poll(settings):
     assert _ids(settings, on, CELERY_BEAT_SCHEDULE={}) == []
 
 
-def test_w109_the_beat_schedule_polls_with_the_axis_off(settings):
-    assert _ids(settings, {}, CELERY_BEAT_SCHEDULE=_beat(reference_payments=True)) == [
-        "stapel_billing.W109"
-    ]
-    assert _ids(settings, {}, CELERY_BEAT_SCHEDULE=_beat(reference_payments=False)) == []
+def test_a_poll_entry_with_the_axis_off_is_not_a_finding(settings):
+    assert _ids(settings, {}, CELERY_BEAT_SCHEDULE=_beat()) == []
+    assert _ids(settings, {}, CELERY_BEAT_SCHEDULE=_beat(reference_payments=True)) == []
 
 
 @pytest.mark.django_db

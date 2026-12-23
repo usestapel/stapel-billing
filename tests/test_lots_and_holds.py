@@ -727,7 +727,7 @@ class TestBeatSchedule:
             get_billing_beat_schedule,
         )
 
-        tasks = {entry["task"] for entry in get_billing_beat_schedule(reference_payments=True).values()}
+        tasks = {entry["task"] for entry in get_billing_beat_schedule().values()}
         assert tasks == {
             EXPIRE_LOTS_TASK_NAME,
             EXPIRE_HOLDS_TASK_NAME,
