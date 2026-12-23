@@ -97,12 +97,11 @@ worker is safe to run daily and safe to run by hand. System check
 credits with no worker scheduled to hand them over.
 
 Since 0.26.0 it also carries `poll_payments` (every minute): the safety net
-under provider callbacks for reference payments. Since 0.29.0 the entry
-(`billing-poll-payments`) is there only while `BILLING_REFERENCE_PAYMENTS` is
-on; a settings module, where Django settings are not ready yet, passes the
-value itself: `get_billing_beat_schedule(reference_payments=True)`. System
-check `stapel_billing.E112` reports a beat-driven host with the axis on and no
-entry for `poll_payments`; `stapel_billing.W109` the entry with the axis off.
+under provider callbacks for reference payments. The entry
+(`billing-poll-payments`) is in the factory's schedule unless you pass
+`reference_payments=False`; the task does nothing while
+`BILLING_REFERENCE_PAYMENTS` is off. System check `stapel_billing.E112` reports
+a beat-driven host with the axis on and no entry for `poll_payments`.
 
 ### Host wiring for non-Stripe plans
 

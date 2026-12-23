@@ -723,6 +723,7 @@ class TestBeatSchedule:
             GRANT_PLAN_BUNDLES_TASK_NAME,
             POLL_PAYMENTS_TASK_NAME,
             RECONCILE_TASK_NAME,
+            SETTLE_PLAN_CHECKOUTS_TASK_NAME,
             get_billing_beat_schedule,
         )
 
@@ -733,6 +734,7 @@ class TestBeatSchedule:
             RECONCILE_TASK_NAME,
             GRANT_PLAN_BUNDLES_TASK_NAME,
             POLL_PAYMENTS_TASK_NAME,
+            SETTLE_PLAN_CHECKOUTS_TASK_NAME,
         }
 
     def test_w105_fires_when_the_schedule_omits_the_expiry(self, settings):

@@ -400,25 +400,31 @@ def test_the_beat_entry_follows_an_explicit_argument():
     }
 
 
-def test_the_beat_entry_follows_the_axis(settings):
+def test_the_beat_entry_is_included_by_default_whatever_the_axis(settings):
     from stapel_billing.conf import billing_settings
 
-    settings.STAPEL_BILLING = {"BILLING_REFERENCE_PAYMENTS": True}
+    for axis in (True, False):
+        settings.STAPEL_BILLING = {"BILLING_REFERENCE_PAYMENTS": axis}
+        billing_settings.reload()
+        assert _beat()["billing-poll-payments"]["task"] == "stapel_billing.tasks.poll_payments"
+
+
+@pytest.mark.django_db
+def test_the_poll_task_does_nothing_with_the_axis_off(
+    settings, monkeypatch, django_assert_num_queries
+):
+    from stapel_billing import payments, services, tasks
+    from stapel_billing.conf import billing_settings
+
+    def touched(*args, **kwargs):
+        raise AssertionError("the poll ran")
+
+    settings.STAPEL_BILLING = {"BILLING_REFERENCE_PAYMENTS": False}
     billing_settings.reload()
-    assert _beat()["billing-poll-payments"]["task"] == "stapel_billing.tasks.poll_payments"
-    settings.STAPEL_BILLING = {}
-    billing_settings.reload()
-    assert "billing-poll-payments" not in _beat()
-
-
-def test_in_a_settings_module_the_default_is_the_axis_default(monkeypatch):
-    """Inside settings.py Django is not configured yet: the axis default
-    (off) applies unless the host passes its value."""
-    from django.conf import LazySettings
-
-    monkeypatch.setattr(LazySettings, "configured", property(lambda self: False))
-    assert "billing-poll-payments" not in _beat()
-    assert "billing-poll-payments" in _beat(reference_payments=True)
+    monkeypatch.setattr(payments, "poll_payments", touched)
+    monkeypatch.setattr(services, "get_provider", touched)
+    with django_assert_num_queries(0):
+        assert tasks.poll_payments() == {}
 
 
 # ─── Boot checks ──────────────────────────────────────────────────────
@@ -515,11 +521,9 @@ def test_e112_axis_on_and_the_beat_schedule_does_not_poll(settings):
     assert _ids(settings, on, CELERY_BEAT_SCHEDULE={}) == []
 
 
-def test_w109_the_beat_schedule_polls_with_the_axis_off(settings):
-    assert _ids(settings, {}, CELERY_BEAT_SCHEDULE=_beat(reference_payments=True)) == [
-        "stapel_billing.W109"
-    ]
-    assert _ids(settings, {}, CELERY_BEAT_SCHEDULE=_beat(reference_payments=False)) == []
+def test_a_poll_entry_with_the_axis_off_is_not_a_finding(settings):
+    assert _ids(settings, {}, CELERY_BEAT_SCHEDULE=_beat()) == []
+    assert _ids(settings, {}, CELERY_BEAT_SCHEDULE=_beat(reference_payments=True)) == []
 
 
 @pytest.mark.django_db

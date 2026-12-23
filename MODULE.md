@@ -1173,11 +1173,11 @@ subscribers skip facts that carry `payment_id`.
 `E107`/`W107` a `MERCHANTS` entry on the mock outside / inside the prototype
 stage; `E109` a merchant naming an unregistered provider or a reference type
 without a quote; `E110` reference settings configured while
-`BILLING_REFERENCE_PAYMENTS` is off; `E112` / `W109` the axis and the beat
-schedule disagree about `poll_payments`; `W110` (database check) open payments
+`BILLING_REFERENCE_PAYMENTS` is off; `E112` the axis is on and the beat
+schedule has no `poll_payments`; `W110` (database check) open payments
 or pending refunds while the axis is off; `W111` (database check) pending
 refunds an older release stopped polling (`last_error = "poll_stopped"`). `tasks.poll_payments` runs every
-minute from `get_billing_beat_schedule()` while the axis is on; each payment
+minute from `get_billing_beat_schedule()` (nothing while the axis is off); each payment
 carries its own `next_check_at` (backoff), one run is bounded and logs
 `handling N, budget S` and its report (`tail_due` / `tail_checked` count
 the polling tail).
@@ -1429,10 +1429,9 @@ loser already ended, missing or set to end, writes scope
 `duplicate_subscription_cancelled`. A failure is logged. The hourly task
 `tasks.settle_plan_checkouts` (beat entry `billing-settle-plan-checkouts`)
 retries every review row without that confirmation; with nothing to do it
-is one indexed query. `get_billing_beat_schedule()` includes the entry when
-the catalogue has plans, credit purchases are on and the provider reports
-itself configured, and always when called before settings are ready (a
-settings module); pass `plan_checkouts=False` to leave it out. W113: a
+is one indexed query. `get_billing_beat_schedule()` includes the entry
+unless you pass `plan_checkouts=False`. Contract: schedule factories read no
+settings. W113: a
 beat-driven host that sells plans without the entry. A provider that
 cannot measure (`unsupported`) gets the cancel without a measurement.
 
@@ -1646,19 +1645,19 @@ tuples the URLconf is gated by:
 `mock_driver` is true while reference payments are on and the deployment is in
 the prototype posture stage (the mock routes answer there only).
 
-`BILLING_REFERENCE_PAYMENTS` also decides the `billing-poll-payments` entry of
-`get_billing_beat_schedule()`. In a settings module pass the same value:
-`get_billing_beat_schedule(reference_payments=REFERENCE_PAYMENTS)`.
-`E112` / `W109` read `settings.CELERY_BEAT_SCHEDULE` only: a schedule kept
+`get_billing_beat_schedule()` includes the `billing-poll-payments` entry
+unless you pass `reference_payments=False`; the task does nothing while
+`BILLING_REFERENCE_PAYMENTS` is off. The factory reads no settings.
+`E112` reads `settings.CELERY_BEAT_SCHEDULE` only: a schedule kept
 in the database (django-celery-beat's `DatabaseScheduler`) or in the host's
-own cron is invisible to them, so such a host checks there that
+own cron is invisible to it, so such a host checks there that
 `stapel_billing.tasks.poll_payments` runs every minute.
 
 System checks: `E110` (`MERCHANTS` / `MERCHANT_RESOLVER` / `REFERENCE_TYPES` /
 `REFERENCE_PROVIDERS` configured, axis off — the fix is
 `STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"] = True`), `E111` (purchases
 without the wallet), `E112` (axis on, a beat schedule without `poll_payments`),
-`W109` (the reverse), `W110` (database: open payments or pending refunds with
+`W110` (database: open payments or pending refunds with
 the axis off), `W111` (database: pending refunds stopped as `poll_stopped`
 by an older release, axis on or off). System checks run on `manage.py` commands (`check`, `migrate`
 unless `--skip-checks`, `runserver`), not when gunicorn, uvicorn or a celery
