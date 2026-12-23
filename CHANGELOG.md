@@ -2,6 +2,126 @@
 
 ## [Unreleased]
 
+No migration.
+
+### Fixed — open reference payments are settled while the axis is off
+
+- 0.29.2: with `BILLING_REFERENCE_PAYMENTS` off (turned off, or lost in a
+  deploy) `tasks.poll_payments` returned at once, so a payer who had paid and
+  whose provider callback was lost stayed `pending` until the axis came back.
+- Now, with the axis off, the task returns early only if there is nothing the
+  poll can still act on, now or later: no payment in its selection (open, or
+  expired as `provider_unconfirmed`, or with a desk mismatch on record, and not given
+  up on) and no pending refund it has not given up on. Otherwise it polls as
+  with the axis on: a paid payment settles and emits `payment.completed`, a
+  create whose answer was lost is re-sent with its idempotence key, and a
+  pending refund is measured or re-sent. The `payments/...` routes and the
+  provider callbacks stay unmounted.
+- With nothing to do the run costs one `EXISTS` query and asks no provider.
+  With open rows and no merchant configuration (`MERCHANTS` empty under the
+  default resolver, or a `MERCHANT_RESOLVER` that is `None` or does not
+  import) it logs one WARNING with the two counts and changes no row.
+- The texts of `E110`, `W110` and the `E112` hint say what happens now. The
+  `E112` check looks only for a `poll_payments` entry in the
+  `CELERY_BEAT_SCHEDULE` setting: a host that runs the task from cron beside
+  other beat entries lists `stapel_billing.E112` in `SILENCED_SYSTEM_CHECKS`.
+
+### Documented — what an unused beat entry costs
+
+- `get_billing_beat_schedule()` schedules `billing-poll-payments` and
+  `billing-settle-plan-checkouts` by default; CONFIG.MD states what a run of
+  each costs when its feature is unused. Do not pass
+  `reference_payments=False` on a host with reference payments left open:
+  they would not be settled.
+
+### Were you affected by 0.29.0 / 0.29.1?
+
+The schedule factory of these versions read settings when it was called, and
+a value read while the settings module was still being imported was cached:
+the process then used the library default instead of yours.
+
+**Who.** On 0.29.1, a host that calls `get_billing_beat_schedule()` in its
+settings (unless it passed both `reference_payments` and `plan_checkouts`),
+where something had accessed `django.conf.settings` before the settings module
+finished importing. On 0.29.0, the same for `BILLING_REFERENCE_PAYMENTS` only,
+with no `reference_payments` argument. With layered settings
+(`from .base import *`) this happens even when `STAPEL_BILLING` is defined
+above the call, so do not judge by reading the file: run the check.
+
+**Which keys** could be replaced by library defaults on 0.29.1:
+`PAYMENT_PROVIDER`, `PLANS`, `BILLING_REFERENCE_PAYMENTS`, and
+`BILLING_CREDIT_PURCHASES` when you had turned it off.
+
+**What to do.** Upgrade to 0.29.2 or later, restart every process (web,
+workers, beat), and run the self-check.
+
+**Self-check.** Run it in a fresh process started with the service's own
+settings module (for example `python manage.py shell < check.py`). It repairs
+the process it runs in, and no other. It reports on the version it runs on:
+on 0.29.1 it shows what your processes were using; after the upgrade it
+confirms that nothing is shadowed and says nothing about the past.
+
+**The values printed may include secrets. Use the names-only form unless you
+need the values.**
+
+```python
+from stapel_billing.conf import billing_settings as b
+effective = {k: getattr(b, k) for k in b.defaults}   # what this process uses now
+b.reload()                                           # drop the cache, read settings again
+for key, used in effective.items():
+    declared = getattr(b, key)
+    if used != declared:
+        print(f"SHADOWED {key}")
+        # With values (may print secrets): print(f"SHADOWED {key}: in use {used!r}, declared {declared!r}")
+print("checked", len(effective), "billing settings")
+```
+
+**What to look at in your data**, from the day you deployed the affected
+version. Fill in your own date and plans.
+
+```python
+from django.db.models import Q
+from stapel_billing.models import ProviderGrant, StripeWebhookEvent, Transaction
+
+since = "2026-12-17"                  # the day you deployed it
+prices = {"pro": 9900}                # plan slug -> your price_cents
+bundles = {"pro": 1234}               # plan slug -> your monthly_credits_included
+rows = Transaction.objects.filter(type="subscription_bonus", created_at__gte=since)
+
+# Charged an amount that is not your plan's price.
+for t in rows.filter(amount_cents__isnull=False):
+    if t.amount_cents != prices.get(t.metadata.get("plan")):
+        print("price", t.id, t.wallet_id, t.metadata.get("plan"), t.amount_cents)
+
+# Granted a credit amount that is not your plan's bundle (paid and plan-bundle grants).
+for t in rows.filter(Q(amount_cents__isnull=False) | Q(metadata__grant="plan_bundle")):
+    if t.credits_delta != bundles.get(t.metadata.get("plan")):
+        print("credits", t.id, t.wallet_id, t.metadata.get("plan"), t.credits_delta)
+
+# Paid checkout or invoice events with no grant.
+for e in StripeWebhookEvent.objects.filter(
+    received_at__gte=since,
+    event_type__in=["checkout.session.completed", "invoice.paid", "invoice.payment_succeeded"],
+):
+    obj = e.payload["data"]["object"]
+    if e.event_type == "checkout.session.completed":
+        scope, paid = "checkout_session", obj.get("payment_status") == "paid"
+    else:
+        # The first invoice of a subscription is granted by its checkout session.
+        scope = "invoice"
+        paid = obj.get("status") in (None, "paid") and obj.get("billing_reason") != "subscription_create"
+    if paid and not ProviderGrant.objects.filter(
+        provider="stripe", scope=scope, external_id=obj["id"]
+    ).exists():
+        print("no grant", e.stripe_event_id, e.event_type, obj["id"])
+```
+
+Review each hit: discounts, trials and proration also change the amount
+charged, and invoices that belong to no subscription have no grant. The
+plan-bundle worker grants once per wallet, plan and period, so it does not
+top up a period it has already granted. This library stores no record of a
+refused limit check.
+
 ## [0.29.2] — 2026-12-23
 
 No migration.

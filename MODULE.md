@@ -1177,7 +1177,8 @@ without a quote; `E110` reference settings configured while
 schedule has no `poll_payments`; `W110` (database check) open payments
 or pending refunds while the axis is off; `W111` (database check) pending
 refunds an older release stopped polling (`last_error = "poll_stopped"`). `tasks.poll_payments` runs every
-minute from `get_billing_beat_schedule()` (nothing while the axis is off); each payment
+minute from `get_billing_beat_schedule()` (while the axis is off, only rows
+left open: see "Route axes"); each payment
 carries its own `next_check_at` (backoff), one run is bounded and logs
 `handling N, budget S` and its report (`tail_due` / `tail_checked` count
 the polling tail).
@@ -1428,8 +1429,8 @@ commit, the cancel.
 loser already ended, missing or set to end, writes scope
 `duplicate_subscription_cancelled`. A failure is logged. The hourly task
 `tasks.settle_plan_checkouts` (beat entry `billing-settle-plan-checkouts`)
-retries every review row without that confirmation; with nothing to do it
-is one indexed query. `get_billing_beat_schedule()` includes the entry
+retries every review row without that confirmation; with nothing to do the
+run is two queries (a `SELECT` and a `DELETE`) and no provider call. `get_billing_beat_schedule()` includes the entry
 unless you pass `plan_checkouts=False`. Contract: schedule factories read no
 settings. W113: a
 beat-driven host that sells plans without the entry. A provider that
@@ -1646,8 +1647,11 @@ tuples the URLconf is gated by:
 the prototype posture stage (the mock routes answer there only).
 
 `get_billing_beat_schedule()` includes the `billing-poll-payments` entry
-unless you pass `reference_payments=False`; the task does nothing while
-`BILLING_REFERENCE_PAYMENTS` is off. The factory reads no settings.
+unless you pass `reference_payments=False`. The factory reads no settings.
+While `BILLING_REFERENCE_PAYMENTS` is off the task still settles what was left
+open (`payments.has_unsettled_rows`, one query): an open payment or a pending
+refund it has not given up on. With none it asks no provider; with such rows
+and no merchant configuration it logs a WARNING and changes nothing.
 `E112` reads `settings.CELERY_BEAT_SCHEDULE` only: a schedule kept
 in the database (django-celery-beat's `DatabaseScheduler`) or in the host's
 own cron is invisible to it, so such a host checks there that
@@ -1658,7 +1662,7 @@ System checks: `E110` (`MERCHANTS` / `MERCHANT_RESOLVER` / `REFERENCE_TYPES` /
 `STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"] = True`), `E111` (purchases
 without the wallet), `E112` (axis on, a beat schedule without `poll_payments`),
 `W110` (database: open payments or pending refunds with
-the axis off), `W111` (database: pending refunds stopped as `poll_stopped`
+the axis off; the scheduled poll still settles them), `W111` (database: pending refunds stopped as `poll_stopped`
 by an older release, axis on or off). System checks run on `manage.py` commands (`check`, `migrate`
 unless `--skip-checks`, `runserver`), not when gunicorn, uvicorn or a celery
 worker starts a process: `E110` is also logged at ERROR from

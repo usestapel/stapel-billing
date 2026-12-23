@@ -416,9 +416,9 @@ def reference_settings_without_axis() -> list[str]:
 def _e110_message(configured) -> str:
     return (", ".join(f"STAPEL_BILLING[{k!r}]" for k in configured)
             + " configured, but STAPEL_BILLING['BILLING_REFERENCE_PAYMENTS'] "
-            "is off: the payments/... routes, the provider callbacks and the "
-            "poll are not served, so no reference payment can be taken or "
-            "finished.")
+            "is off: the payments/... routes and the provider callbacks are not "
+            "served, so no reference payment can be taken; open ones are "
+            "settled only by the poll_payments task.")
 
 
 _E110_HINT = (f"Set {_TURN_ON_REFERENCE_PAYMENTS} (off by default since 0.29.0), "
@@ -449,7 +449,7 @@ def check_route_axes(app_configs, **kwargs):
     E110  MERCHANTS, MERCHANT_RESOLVER, REFERENCE_TYPES or REFERENCE_PROVIDERS
           is configured while BILLING_REFERENCE_PAYMENTS is off: the host
           means to take reference payments, and nothing serves them (no
-          route, no callback, no poll).
+          route, no callback).
     E111  BILLING_CREDIT_PURCHASES on, BILLING_CREDITS off: a purchase would
           credit a wallet nobody can see.
     E112  BILLING_REFERENCE_PAYMENTS on and a beat-driven host has no entry
@@ -460,8 +460,8 @@ def check_route_axes(app_configs, **kwargs):
     host without one runs the plain callables from its own scheduler, or
     keeps its schedule in the database (django-celery-beat's
     ``DatabaseScheduler``), which nothing here can see. A poll entry with the
-    axis off is not a finding: the schedule factory includes it by default
-    and the task does nothing then.
+    axis off is not a finding: the schedule factory includes it by default,
+    and the task then only settles rows left open.
     """
     from django.conf import settings
 
@@ -493,9 +493,11 @@ def check_route_axes(app_configs, **kwargs):
                 f"CELERY_BEAT_SCHEDULE has no entry for {POLL_PAYMENTS_TASK_NAME}: "
                 "a payment whose provider callback is lost stays pending forever.",
                 hint="CELERY_BEAT_SCHEDULE = {**get_billing_beat_schedule(), "
-                     "...} without reference_payments=False, or run "
-                     "stapel_billing.tasks.poll_payments every minute from cron "
-                     "and drop it from the beat schedule.",
+                     "...}. This check only looks for an entry of that task in "
+                     "the CELERY_BEAT_SCHEDULE setting; it cannot see cron or a "
+                     "database scheduler. A host that runs the task from one of "
+                     "those every minute lists stapel_billing.E112 in "
+                     "SILENCED_SYSTEM_CHECKS.",
                 id="stapel_billing.E112",
             ))
     return found
@@ -661,7 +663,8 @@ def check_dormant_reference_payments(app_configs, databases=None, **kwargs):
 
     Runs where Django runs database checks (``migrate``, ``check
     --database <alias>``). Nothing answers their callbacks while the routes
-    are not mounted, and a payer cannot follow them. An axis that is on costs
+    are not mounted, and a payer cannot follow them; the scheduled
+    ``poll_payments`` task still settles them. An axis that is on costs
     no query; an absent table (before the first migrate) is not a finding.
     """
     from django.db import DatabaseError, router
@@ -694,8 +697,10 @@ def check_dormant_reference_payments(app_configs, databases=None, **kwargs):
             found.append(checks.Warning(
                 "STAPEL_BILLING['BILLING_REFERENCE_PAYMENTS'] is off and "
                 f"database '{alias}' has {count} {what}: their provider "
-                "callbacks and the payer's routes are not served. The rows are "
-                "kept, not changed.",
+                "callbacks and the payer's routes are not served. The "
+                "poll_payments task, where scheduled, still measures the ones it "
+                "has not given up on, if MERCHANTS or MERCHANT_RESOLVER is "
+                "configured.",
                 hint=f"Set {_TURN_ON_REFERENCE_PAYMENTS} until they are settled.",
                 id="stapel_billing.W110",
             ))

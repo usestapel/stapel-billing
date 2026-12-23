@@ -2287,13 +2287,10 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
     # (unless the provider rejected its re-submit: a person decides).
     due_rows = Payment.objects.filter(
         Q(next_check_at__lte=now)
-        | Q(next_check_at__isnull=True, status="created", provider_ref="",
-            poll_gave_up_at__isnull=True, created_at__lt=now - _intent_bound())
+        | (_unscheduled_intents_q() & Q(created_at__lt=now - _intent_bound()))
     ).order_by("next_check_at")
     waiting = list(due_rows.filter(last_error=REVIEW_DESK_CHANGED)[: scan + 1])
-    measured = due_rows.exclude(last_error=REVIEW_DESK_CHANGED).filter(
-        Q(status__in=_OPEN) | Q(status="expired", status_reason=REASON_PROVIDER_UNCONFIRMED)
-        | Q(desk_changed_at__isnull=False))
+    measured = due_rows.exclude(last_error=REVIEW_DESK_CHANGED).filter(_measured_q())
     live = list(measured.filter(poll_tail_at__isnull=True)[: scan + 1])
     tail = list(measured.filter(poll_tail_at__isnull=False)[: tail_batch + 1])
     if len(tail) <= tail_batch:
@@ -2348,6 +2345,59 @@ def poll_payments(*, batch: Optional[int] = None, budget_seconds: Optional[float
     return report
 
 
+def _measured_q():
+    """Which scheduled payments a poll run asks about."""
+    from django.db.models import Q
+
+    return (Q(status__in=_OPEN) | Q(status="expired", status_reason=REASON_PROVIDER_UNCONFIRMED)
+            | Q(desk_changed_at__isnull=False))
+
+
+def _unscheduled_intents_q():
+    """Intents with no schedule: polled once they pass the intent bound."""
+    from django.db.models import Q
+
+    return Q(next_check_at__isnull=True, status="created", provider_ref="",
+             poll_gave_up_at__isnull=True)
+
+
+def _unfinished_refunds():
+    """Pending refunds the poll has not given up on."""
+    from .models import PaymentRefund, RefundStatus
+
+    return PaymentRefund.objects.filter(status=RefundStatus.PENDING,
+                                        poll_gave_up_at__isnull=True)
+
+
+def _unsettled() -> tuple[tuple, object]:
+    """Everything a poll run can still act on, due now or later:
+    ``(payment querysets, refund queryset)``. The payment querysets do not
+    overlap."""
+    from django.db.models import Q
+
+    from .models import Payment
+
+    scheduled = Payment.objects.filter(
+        Q(next_check_at__isnull=False),
+        _measured_q() | Q(last_error=REVIEW_DESK_CHANGED))
+    intents = Payment.objects.filter(_unscheduled_intents_q())
+    return (scheduled, intents, _stopped_without_record()), _unfinished_refunds()
+
+
+def has_unsettled_rows() -> bool:
+    """Whether a poll run has anything to act on. One query."""
+    payments, refunds = _unsettled()
+    first, *rest = [rows.order_by().values_list("pk", flat=True)
+                    for rows in (*payments, refunds)]
+    return first.union(*rest, all=True).exists()
+
+
+def count_unsettled_rows() -> tuple[int, int]:
+    """``(payments, refunds)`` behind :func:`has_unsettled_rows`."""
+    payments, refunds = _unsettled()
+    return sum(rows.count() for rows in payments), refunds.count()
+
+
 def _stopped_without_record():
     """Open payments with a provider object that nothing polls and nothing
     records as stopped: an older release cleared the schedule (at its
@@ -2372,11 +2422,8 @@ def _adopt_stopped_refunds(limit: int) -> None:
     not polled again; a person measures them (``close_stuck_refund``) or,
     without a provider object, records their outcome
     (``record_refund_outcome``)."""
-    from .models import PaymentRefund, RefundStatus
-
-    for refund in PaymentRefund.objects.filter(
-            status=RefundStatus.PENDING, last_error=REFUND_POLL_STOPPED,
-            poll_gave_up_at__isnull=True).order_by("created_at")[:limit]:
+    for refund in _unfinished_refunds().filter(
+            last_error=REFUND_POLL_STOPPED).order_by("created_at")[:limit]:
         _give_up_refund(refund, "an older release stopped polling it", SOURCE_POLL)
 
 
@@ -2886,12 +2933,10 @@ def _due_refunds(report: dict, *, batch: int, tail_batch: int) -> tuple[list, li
     from django.db.models import Q
 
     from .conf import billing_settings
-    from .models import PaymentRefund, RefundStatus
 
     now = timezone.now()
     give_up = int(billing_settings.PAYMENT_POLL_GIVE_UP_SECONDS or 0)
-    pending = (PaymentRefund.objects.select_related("payment")
-               .filter(status=RefundStatus.PENDING, poll_gave_up_at__isnull=True)
+    pending = (_unfinished_refunds().select_related("payment")
                .exclude(last_error=REFUND_POLL_STOPPED))
     young = Q(created_at__gte=now - timedelta(seconds=give_up)) if give_up else Q()
 

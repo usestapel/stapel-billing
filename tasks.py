@@ -213,7 +213,7 @@ def get_billing_beat_schedule(
 
     ``billing-poll-payments`` is included unless
     ``reference_payments=False``; while ``BILLING_REFERENCE_PAYMENTS`` is off
-    the task does nothing. E112 (axis on, no entry), seen by
+    the task only settles rows left open. E112 (axis on, no entry), seen by
     ``manage.py check`` (not when a worker starts), reports a host that left
     it out.
 
@@ -259,7 +259,7 @@ def get_billing_beat_schedule(
     }
     if reference_payments is None or reference_payments:
         # Every minute: only payments whose own backoff says "due" are read.
-        # With the axis off the task returns before any query.
+        # With the axis off and nothing left open it costs one query.
         schedule[POLL_PAYMENTS_BEAT_ENTRY] = {
             "task": POLL_PAYMENTS_TASK_NAME,
             "schedule": crontab(),
@@ -308,14 +308,29 @@ def poll_payments() -> dict:
     with its idempotence key. Bounded per run (``PAYMENT_POLL_BATCH``,
     ``PAYMENT_POLL_BUDGET_SECONDS``); returns the run report.
 
-    With ``BILLING_REFERENCE_PAYMENTS`` off it does nothing and returns ``{}``:
-    no query, no provider call.
+    With ``BILLING_REFERENCE_PAYMENTS`` off it still settles what was left
+    open (an open payment or a pending refund the poll has not given up on):
+    money already paid must not wait for the axis. With nothing of that kind
+    it returns ``{}`` after one query and asks no provider. With such rows
+    and no merchant configuration it logs a warning, changes nothing and
+    returns ``{}``.
     """
     from .conf import reference_payments_on
+    from .payments import poll_payments as _poll
 
     if not reference_payments_on():
-        return {}
-    from .payments import poll_payments as _poll
+        from .merchants import merchant_resolution_configured
+        from .payments import count_unsettled_rows, has_unsettled_rows
+
+        if not has_unsettled_rows():
+            return {}
+        if not merchant_resolution_configured():
+            payments, refunds = count_unsettled_rows()
+            logger.warning(
+                "billing.poll_payments: BILLING_REFERENCE_PAYMENTS is off and no merchant "
+                "is configured (MERCHANTS / MERCHANT_RESOLVER): %s open payment(s) and "
+                "%s pending refund(s) left unchanged.", payments, refunds)
+            return {}
 
     return _poll()
 
