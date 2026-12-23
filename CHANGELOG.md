@@ -26,6 +26,14 @@ No migration.
   `CELERY_BEAT_SCHEDULE` setting: a host that runs the task from cron beside
   other beat entries lists `stapel_billing.E112` in `SILENCED_SYSTEM_CHECKS`.
 
+### Documented — what an unused beat entry costs
+
+- `get_billing_beat_schedule()` schedules `billing-poll-payments` and
+  `billing-settle-plan-checkouts` by default; CONFIG.MD states what a run of
+  each costs when its feature is unused. Do not pass
+  `reference_payments=False` on a host with reference payments left open:
+  they would not be settled.
+
 ### Were you affected by 0.29.0 / 0.29.1?
 
 The schedule factory of these versions read settings when it was called, and

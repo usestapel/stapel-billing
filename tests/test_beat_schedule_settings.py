@@ -104,7 +104,9 @@ def test_the_factory_touches_no_settings(monkeypatch, kwargs):
 
 
 @pytest.mark.django_db
-def test_the_settle_task_does_nothing_without_a_provider(settings, monkeypatch):
+def test_the_settle_task_without_a_provider_touches_no_provider_and_raises_nothing(
+    settings, monkeypatch, django_assert_num_queries
+):
     from stapel_billing import services
     from stapel_billing.tasks import settle_plan_checkouts
 
@@ -114,7 +116,11 @@ def test_the_settle_task_does_nothing_without_a_provider(settings, monkeypatch):
         raise AssertionError("the provider was asked")
 
     monkeypatch.setattr(services, "get_provider", asked)
-    assert settle_plan_checkouts() == {}
+    with django_assert_num_queries(2) as captured:
+        assert settle_plan_checkouts() == {}
+
+    # Unconfirmed duplicates are selected, abandoned checkout rows deleted.
+    assert [q["sql"].split()[0] for q in captured.captured_queries] == ["SELECT", "DELETE"]
 
 
 # Every value here differs from the library default.

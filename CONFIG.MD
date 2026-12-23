@@ -104,6 +104,21 @@ only settles rows left open (an open payment or a pending refund it has not
 given up on); with none it costs one query. System check `stapel_billing.E112` reports
 a beat-driven host with the axis on and no entry for `poll_payments`.
 
+`get_billing_beat_schedule()` schedules `billing-poll-payments` and
+`billing-settle-plan-checkouts` (hourly) by default. An entry whose feature is
+unused does nothing and calls no provider:
+
+| entry | when unused | cost of a run |
+|---|---|---|
+| `billing-poll-payments` | the axis is off and nothing is left open | 1 query |
+| `billing-settle-plan-checkouts` | no duplicate subscription is recorded and no checkout row is abandoned (a host with `PAYMENT_PROVIDER = None`) | 2 queries: one `SELECT`, one `DELETE` |
+
+Pass `reference_payments=False` / `plan_checkouts=False` only to keep the
+schedule minimal; an explicit `False` is safe to keep for a feature the host
+does not use. A host that has taken reference payments keeps the poll entry:
+without it, rows left open are not settled. A host that sells plans keeps the
+settle entry (`W113`).
+
 ### Host wiring for non-Stripe plans
 
 The "who is entitled" question is the seam, because plan membership is the

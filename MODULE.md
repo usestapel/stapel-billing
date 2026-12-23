@@ -1429,8 +1429,8 @@ commit, the cancel.
 loser already ended, missing or set to end, writes scope
 `duplicate_subscription_cancelled`. A failure is logged. The hourly task
 `tasks.settle_plan_checkouts` (beat entry `billing-settle-plan-checkouts`)
-retries every review row without that confirmation; with nothing to do it
-is one indexed query. `get_billing_beat_schedule()` includes the entry
+retries every review row without that confirmation; with nothing to do the
+run is two queries (a `SELECT` and a `DELETE`) and no provider call. `get_billing_beat_schedule()` includes the entry
 unless you pass `plan_checkouts=False`. Contract: schedule factories read no
 settings. W113: a
 beat-driven host that sells plans without the entry. A provider that
