@@ -24,7 +24,7 @@ pip install stapel-billing
 
 | Fact | Value |
 |---|---|
-| Version | `0.29.1` |
+| Version | `0.29.2` |
 | Python | `>=3.11` (3.11, 3.12, 3.13, 3.14) |
 | HTTP operations | 21 |
 | Config axes | 6 |

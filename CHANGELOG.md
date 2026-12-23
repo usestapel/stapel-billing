@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.29.2] — 2026-12-23
+
+No migration.
+
 ### Fixed — the beat schedule factory reads no settings
 
 - 0.29.1: when something read Django settings while the host's settings
@@ -11,6 +15,11 @@
   the host's value, and `stapel_billing.E104` then failed `migrate`. The
   factory now reads no settings, so `BILLING_REFERENCE_PAYMENTS` cannot be
   shadowed that way either.
+- The same shadowing could pass every check in 0.29.1: with
+  `STRIPE_SECRET_KEY` in the environment the default Stripe provider reports
+  itself configured, so a host with its own `PAYMENT_PROVIDER` got no `E104`
+  and used Stripe. `PLANS` and `BILLING_REFERENCE_PAYMENTS` could be shadowed
+  too.
 
 What an existing host sees:
 
