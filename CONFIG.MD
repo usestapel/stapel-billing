@@ -77,7 +77,7 @@ wants an environment switch reads its own variable and passes a real bool into
 | BILLING_CREDIT_PURCHASES | settings | route axis: `checkout` (packages and plans) and `checkout/simulate`. Needs `BILLING_CREDITS` (`E111`). The portal, `subscription` and `subscription/cancel` stay mounted. Never read from the environment. | no | true |
 | BILLING_STRIPE_WEBHOOK | settings | route axis: `webhooks/stripe`. Never read from the environment. | no | true |
 | BILLING_INTERNAL_API | settings | route axis: `internal/debit`. The `billing.debit` / `billing.credit` comm Functions are not routes and stay. Never read from the environment. | no | true |
-| BILLING_REFERENCE_PAYMENTS | settings | route axis: every `payments/...` route (create, lists, options, quote, detail and refresh, refund, provider callbacks, the mock driver) and the `billing-poll-payments` entry of `get_billing_beat_schedule()`. Off while `MERCHANTS`, `MERCHANT_RESOLVER`, `REFERENCE_TYPES` or `REFERENCE_PROVIDERS` is configured fails the boot (`E110`). Off by default since 0.29.0. Never read from the environment. | no | false |
+| BILLING_REFERENCE_PAYMENTS | settings | route axis: every `payments/...` route (create, lists, options, quote, detail and refresh, refund, provider callbacks, the mock driver). The `billing-poll-payments` beat entry does not depend on it: while off, `poll_payments` still settles rows left open. Off while `MERCHANTS`, `MERCHANT_RESOLVER`, `REFERENCE_TYPES` or `REFERENCE_PROVIDERS` is configured fails the boot (`E110`). Off by default since 0.29.0. Never read from the environment. | no | false |
 
 ## Scheduling (not a settings key, but required configuration)
 
@@ -99,8 +99,9 @@ credits with no worker scheduled to hand them over.
 Since 0.26.0 it also carries `poll_payments` (every minute): the safety net
 under provider callbacks for reference payments. The entry
 (`billing-poll-payments`) is in the factory's schedule unless you pass
-`reference_payments=False`; the task does nothing while
-`BILLING_REFERENCE_PAYMENTS` is off. System check `stapel_billing.E112` reports
+`reference_payments=False`. While `BILLING_REFERENCE_PAYMENTS` is off the task
+only settles rows left open (an open payment or a pending refund it has not
+given up on); with none it costs one query. System check `stapel_billing.E112` reports
 a beat-driven host with the axis on and no entry for `poll_payments`.
 
 ### Host wiring for non-Stripe plans

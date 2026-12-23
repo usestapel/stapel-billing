@@ -137,6 +137,20 @@ def settings_merchant_resolver(scope_key: str) -> Optional[Merchant]:
     return merchant_from_mapping(raw)
 
 
+def merchant_resolution_configured() -> bool:
+    """Whether there is anything to resolve a merchant from: ``MERCHANTS``
+    for the default resolver, or a ``MERCHANT_RESOLVER`` that imports."""
+    from .conf import billing_settings
+
+    try:
+        resolver = billing_settings.MERCHANT_RESOLVER
+    except ImportError:
+        return False
+    if resolver is settings_merchant_resolver:
+        return bool(billing_settings.MERCHANTS)
+    return callable(resolver)
+
+
 def resolve_merchant(scope_key: str) -> Optional[Merchant]:
     """The merchant for *scope_key*, through ``MERCHANT_RESOLVER``.
 

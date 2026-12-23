@@ -240,8 +240,8 @@ DEFAULTS = {
     # internal/debit (service-to-service).
     "BILLING_INTERNAL_API": True,
     # Every payments/... route (create, list, options, quote, scope, detail
-    # with its refresh, refund, provider callbacks, the mock driver) and the
-    # billing-poll-payments beat entry. Off while MERCHANTS, MERCHANT_RESOLVER,
+    # with its refresh, refund, provider callbacks, the mock driver). The poll
+    # is not gated: it still settles rows left open. Off while MERCHANTS, MERCHANT_RESOLVER,
     # REFERENCE_TYPES or REFERENCE_PROVIDERS is configured is E110.
     "BILLING_REFERENCE_PAYMENTS": False,
 }

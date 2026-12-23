@@ -410,7 +410,7 @@ def test_the_beat_entry_is_included_by_default_whatever_the_axis(settings):
 
 
 @pytest.mark.django_db
-def test_the_poll_task_does_nothing_with_the_axis_off(
+def test_the_poll_task_with_the_axis_off_and_nothing_open(
     settings, monkeypatch, django_assert_num_queries
 ):
     from stapel_billing import payments, services, tasks
@@ -423,7 +423,7 @@ def test_the_poll_task_does_nothing_with_the_axis_off(
     billing_settings.reload()
     monkeypatch.setattr(payments, "poll_payments", touched)
     monkeypatch.setattr(services, "get_provider", touched)
-    with django_assert_num_queries(0):
+    with django_assert_num_queries(1):              # the EXISTS, nothing else
         assert tasks.poll_payments() == {}
 
 
