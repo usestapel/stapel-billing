@@ -1177,7 +1177,7 @@ without a quote; `E110` reference settings configured while
 schedule disagree about `poll_payments`; `W110` (database check) open payments
 or pending refunds while the axis is off; `W111` (database check) pending
 refunds an older release stopped polling (`last_error = "poll_stopped"`). `tasks.poll_payments` runs every
-minute from `get_billing_beat_schedule()` while the axis is on; each payment
+minute from `get_billing_beat_schedule(reference_payments=True)`; each payment
 carries its own `next_check_at` (backoff), one run is bounded and logs
 `handling N, budget S` and its report (`tail_due` / `tail_checked` count
 the polling tail).
@@ -1429,10 +1429,9 @@ loser already ended, missing or set to end, writes scope
 `duplicate_subscription_cancelled`. A failure is logged. The hourly task
 `tasks.settle_plan_checkouts` (beat entry `billing-settle-plan-checkouts`)
 retries every review row without that confirmation; with nothing to do it
-is one indexed query. `get_billing_beat_schedule()` includes the entry when
-the catalogue has plans, credit purchases are on and the provider reports
-itself configured, and always when called before settings are ready (a
-settings module); pass `plan_checkouts=False` to leave it out. W113: a
+is one indexed query. `get_billing_beat_schedule()` includes the entry
+unless you pass `plan_checkouts=False`. Contract: schedule factories read no
+settings. W113: a
 beat-driven host that sells plans without the entry. A provider that
 cannot measure (`unsupported`) gets the cancel without a measurement.
 
@@ -1647,7 +1646,8 @@ tuples the URLconf is gated by:
 the prototype posture stage (the mock routes answer there only).
 
 `BILLING_REFERENCE_PAYMENTS` also decides the `billing-poll-payments` entry of
-`get_billing_beat_schedule()`. In a settings module pass the same value:
+`get_billing_beat_schedule()`. The factory does not read the axis, so pass the
+same value:
 `get_billing_beat_schedule(reference_payments=REFERENCE_PAYMENTS)`.
 `E112` / `W109` read `settings.CELERY_BEAT_SCHEDULE` only: a schedule kept
 in the database (django-celery-beat's `DatabaseScheduler`) or in the host's

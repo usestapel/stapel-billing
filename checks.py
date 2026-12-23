@@ -523,10 +523,10 @@ def check_plan_checkouts_are_settled(app_configs, **kwargs):
     """
     from django.conf import settings
 
-    from .tasks import SETTLE_PLAN_CHECKOUTS_TASK_NAME, _plan_checkouts_scheduled
+    from .tasks import SETTLE_PLAN_CHECKOUTS_TASK_NAME, _plans_are_sold
 
     schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", None)
-    if not schedule or not _plan_checkouts_scheduled():
+    if not schedule or not _plans_are_sold():
         return []
     if SETTLE_PLAN_CHECKOUTS_TASK_NAME in {
         (entry or {}).get("task") for entry in schedule.values()

@@ -400,25 +400,15 @@ def test_the_beat_entry_follows_an_explicit_argument():
     }
 
 
-def test_the_beat_entry_follows_the_axis(settings):
+def test_the_beat_entry_does_not_read_the_axis(settings):
     from stapel_billing.conf import billing_settings
 
     settings.STAPEL_BILLING = {"BILLING_REFERENCE_PAYMENTS": True}
     billing_settings.reload()
-    assert _beat()["billing-poll-payments"]["task"] == "stapel_billing.tasks.poll_payments"
-    settings.STAPEL_BILLING = {}
-    billing_settings.reload()
     assert "billing-poll-payments" not in _beat()
-
-
-def test_in_a_settings_module_the_default_is_the_axis_default(monkeypatch):
-    """Inside settings.py Django is not configured yet: the axis default
-    (off) applies unless the host passes its value."""
-    from django.conf import LazySettings
-
-    monkeypatch.setattr(LazySettings, "configured", property(lambda self: False))
-    assert "billing-poll-payments" not in _beat()
-    assert "billing-poll-payments" in _beat(reference_payments=True)
+    assert _beat(reference_payments=True)["billing-poll-payments"]["task"] == (
+        "stapel_billing.tasks.poll_payments"
+    )
 
 
 # ─── Boot checks ──────────────────────────────────────────────────────

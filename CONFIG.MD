@@ -99,8 +99,8 @@ credits with no worker scheduled to hand them over.
 Since 0.26.0 it also carries `poll_payments` (every minute): the safety net
 under provider callbacks for reference payments. Since 0.29.0 the entry
 (`billing-poll-payments`) is there only while `BILLING_REFERENCE_PAYMENTS` is
-on; a settings module, where Django settings are not ready yet, passes the
-value itself: `get_billing_beat_schedule(reference_payments=True)`. System
+on; the factory reads no settings, so the host passes the value itself:
+`get_billing_beat_schedule(reference_payments=True)`. System
 check `stapel_billing.E112` reports a beat-driven host with the axis on and no
 entry for `poll_payments`; `stapel_billing.W109` the entry with the axis off.
 

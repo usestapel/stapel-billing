@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed — the beat schedule factory reads no settings
+
+- `get_billing_beat_schedule()` no longer reads settings when it is called
+  from a settings module; a host's `PAYMENT_PROVIDER` could be shadowed by
+  the library default (0.29.1 only; `stapel_billing.E104` then failed
+  `migrate`). `BILLING_REFERENCE_PAYMENTS` could be shadowed the same way.
+- `billing-settle-plan-checkouts` is in the schedule unless
+  `plan_checkouts=False`, whatever the deployment sells.
+- `billing-poll-payments` is in the schedule only for
+  `reference_payments=True`; the axis is no longer read when the argument is
+  omitted. A host with the axis on passes it (`stapel_billing.E112` says so).
+
 ## [0.29.1] — 2026-12-22
 
 No migration. Consumer edits:

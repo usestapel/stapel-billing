@@ -177,42 +177,12 @@ def grant_plan_bundles(period_key: str | None = None) -> int:
     return granted
 
 
-def _reference_payments_scheduled(reference_payments: bool | None) -> bool:
-    """Whether the schedule carries ``billing-poll-payments``.
+def _plans_are_sold() -> bool:
+    """Whether this deployment sells plans (W113): the catalogue has plans,
+    credit purchases are on and the provider reports itself configured.
 
-    An explicit argument wins. Otherwise the ``BILLING_REFERENCE_PAYMENTS``
-    axis is read when Django settings are ready; inside a settings module
-    they are not, so the axis default (off) applies and the host passes the
-    value it puts into ``STAPEL_BILLING``.
+    Reads settings: for run time only, never for the schedule factory.
     """
-    if reference_payments is not None:
-        return bool(reference_payments)
-    from django.conf import settings
-
-    if not settings.configured:
-        from .conf import DEFAULTS
-
-        return bool(DEFAULTS["BILLING_REFERENCE_PAYMENTS"])
-    from .conf import reference_payments_on
-
-    return reference_payments_on()
-
-
-def _plan_checkouts_scheduled(plan_checkouts: bool | None = None) -> bool:
-    """Whether the schedule carries ``billing-settle-plan-checkouts``.
-
-    An explicit argument wins. With Django settings ready: the catalogue
-    has plans, credit purchases are on and the payment provider reports
-    itself configured. Inside a settings module they are not ready, and the
-    entry is included: it is one indexed query an hour where there is
-    nothing to settle.
-    """
-    if plan_checkouts is not None:
-        return bool(plan_checkouts)
-    from django.conf import settings
-
-    if not settings.configured:
-        return True
     from .catalog import get_plans
     from .conf import axis_on, credit_purchases_disabled
 
@@ -238,8 +208,11 @@ def get_billing_beat_schedule(
     stay spendable for up to a day past it. The reconciliation is daily —
     it is an audit, not a mechanism.
 
-    ``billing-poll-payments`` is included only while reference payments are
-    on. Called from a settings module, pass the same bool you give
+    Reads no settings: it is called from a settings module, where a value
+    read early is cached and shadows the host's ``STAPEL_BILLING``.
+
+    ``billing-poll-payments`` is included only for
+    ``reference_payments=True``: pass the same bool you give
     ``STAPEL_BILLING["BILLING_REFERENCE_PAYMENTS"]``::
 
         REFERENCE_PAYMENTS = env.bool("REFERENCE_PAYMENTS", False)
@@ -253,9 +226,10 @@ def get_billing_beat_schedule(
     starts).
 
     ``billing-settle-plan-checkouts`` (hourly) retries the cancel of a
-    duplicate subscription the provider has not confirmed; see
-    :func:`_plan_checkouts_scheduled` for when it is included. A host that
-    sells plans and builds its schedule without it gets W113.
+    duplicate subscription the provider has not confirmed. It is included
+    unless ``plan_checkouts=False``; with nothing to settle the task asks
+    the provider nothing. A host that sells plans and builds its schedule
+    without it gets W113.
     """
     try:
         from celery.schedules import crontab
@@ -291,14 +265,14 @@ def get_billing_beat_schedule(
             "schedule": crontab(hour=5, minute=10),  # daily at 05:10 UTC
         },
     }
-    if _reference_payments_scheduled(reference_payments):
+    if reference_payments:
         # Every minute: only payments whose own backoff says "due" are read,
         # so an idle deployment costs one indexed query per minute.
         schedule[POLL_PAYMENTS_BEAT_ENTRY] = {
             "task": POLL_PAYMENTS_TASK_NAME,
             "schedule": crontab(),
         }
-    if _plan_checkouts_scheduled(plan_checkouts):
+    if plan_checkouts is None or plan_checkouts:
         schedule[SETTLE_PLAN_CHECKOUTS_BEAT_ENTRY] = {
             "task": SETTLE_PLAN_CHECKOUTS_TASK_NAME,
             "schedule": crontab(minute=45),         # every hour at :45

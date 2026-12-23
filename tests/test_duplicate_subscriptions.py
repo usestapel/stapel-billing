@@ -1378,39 +1378,31 @@ class TestChecksAndSchedule:
             plan_checkouts=False
         )
 
-    def test_the_entry_needs_a_configured_provider_and_credit_purchases(self, settings):
-        from stapel_billing.tasks import _plan_checkouts_scheduled
+    def test_w113_needs_a_configured_provider_and_credit_purchases(self, settings):
+        from stapel_billing.tasks import _plans_are_sold
 
-        assert _plan_checkouts_scheduled() is True  # this module's provider
+        assert _plans_are_sold() is True  # this module's provider
         settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "BILLING_CREDIT_PURCHASES": False}
         billing_settings.reload()
-        assert _plan_checkouts_scheduled() is False
+        assert _plans_are_sold() is False
         settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "PAYMENT_PROVIDER": None,
                                    "BILLING_CREDIT_PURCHASES": True}
         billing_settings.reload()
-        assert _plan_checkouts_scheduled() is False
+        assert _plans_are_sold() is False
 
-    def test_a_host_that_sells_no_plans_gets_no_entry_and_no_w113(self, settings):
+    def test_a_host_that_sells_no_plans_gets_no_w113(self, settings):
         from stapel_billing.checks import check_plan_checkouts_are_settled
-        from stapel_billing.tasks import (
-            SETTLE_PLAN_CHECKOUTS_BEAT_ENTRY,
-            _plan_checkouts_scheduled,
-            get_billing_beat_schedule,
-        )
+        from stapel_billing.tasks import _plans_are_sold
 
         settings.STAPEL_BILLING = {**settings.STAPEL_BILLING, "PLANS": []}
         billing_settings.reload()
-        assert _plan_checkouts_scheduled() is False
-        assert SETTLE_PLAN_CHECKOUTS_BEAT_ENTRY not in get_billing_beat_schedule()
+        assert _plans_are_sold() is False
         settings.CELERY_BEAT_SCHEDULE = {"other": {"task": "myapp.noop"}}
         assert check_plan_checkouts_are_settled(None) == []
 
-    def test_in_a_settings_module_the_entry_is_included(self, monkeypatch):
-        from django.conf import LazySettings
-
+    def test_the_entry_is_included_by_default(self):
         from stapel_billing.tasks import SETTLE_PLAN_CHECKOUTS_BEAT_ENTRY, get_billing_beat_schedule
 
-        monkeypatch.setattr(LazySettings, "configured", property(lambda self: False))
         assert SETTLE_PLAN_CHECKOUTS_BEAT_ENTRY in get_billing_beat_schedule()
 
     def test_w113_fires_for_a_beat_host_selling_plans_without_the_entry(self, settings):
