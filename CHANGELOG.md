@@ -49,10 +49,11 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   `customer_exists(customer_id)`, without which a subscription the provider
   does not know always waits for that command,
   `cancel_subscription_now(subscription_id)` and, to undo a cancelled
-  closure, `resume_subscription(subscription_id)`. Without the first, the
-  erasure of a subscribed account waits (or set
-  `ERASURE_SUBSCRIPTION_CANCEL = "period_end"`); without the second, the
-  subscription ends at its period end and an ERROR line says so.
+  closure, `resume_subscription(subscription_id)`. Without
+  `cancel_subscription_now`, the erasure of a subscribed account waits (or set
+  `ERASURE_SUBSCRIPTION_CANCEL = "period_end"`); without
+  `resume_subscription`, the subscription ends at its period end and an ERROR
+  line says so.
 
 ### Fixed — an erased account's subscription is cancelled at the provider
 
@@ -62,8 +63,8 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   `account_closure.SubscriptionCancelPending`: nothing is erased, no receipt
   is sent, and the event is delivered again.
 - Every attempt reads the subscription before it acts, so a retry after a
-  lost answer sends no second cancel. A subscription that has already ended,
-  or that the provider does not know, counts as cancelled. A row without a
+  lost answer sends no second cancel. A subscription that has already ended
+  counts as cancelled. A row without a
   provider subscription id costs no provider call.
 - The erased row records the outcome (`status = "cancelled"`, or
   `cancel_at_period_end` with `"period_end"`). A provider id that was never
@@ -71,9 +72,9 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
 - "The provider does not know it" is only Stripe's 404 with the code
   `resource_missing`, and only when the same key can read the customer (a
   deleted one too). A key that knows neither holds the erasure, the closure
-  and the resume until an operator releases it. A rejected key, a key without access, any other 404 and
-  a key of the wrong mode hold the erasure, the closure and the resume. This
-  is also what `fetch_subscription` returns None for.
+  and the resume until an operator releases it. A rejected key, a key without
+  access, any other 404 and a key of the wrong mode hold them too, and cannot
+  be released. `fetch_subscription` returns None for the coded 404 only.
 - An event that arrives after the erasure no longer brings the person's data
   back. The erasure keeps digests of the ids it knew, keyed by a random salt
   stored in the database (not by `SECRET_KEY`), and the webhook
