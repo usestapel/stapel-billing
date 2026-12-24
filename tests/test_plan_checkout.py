@@ -595,7 +595,7 @@ class TestOpenSessions:
                         content_type="application/json", HTTP_STRIPE_SIGNATURE="good")
         assert rows(SESSION) == [session_row(user, old)]
 
-    def test_rows_older_than_the_session_lifetime_are_dropped_without_a_call(
+    def test_rows_older_than_the_session_lifetime_are_left_to_the_sweep(
         self, authed_client, user
     ):
         old = buy(authed_client).json()["session_id"]
@@ -607,8 +607,8 @@ class TestOpenSessions:
             created_at=timezone.now() - timedelta(seconds=24 * 3600 + GRACE + 1))
         new = buy(authed_client).json()["session_id"]
         assert [s for s, _ in STATE.expires] == [old]
-        assert rows(SESSION) == [session_row(user, new)]
-        assert inside != new
+        assert sorted(rows(SESSION)) == sorted(
+            [session_row(user, inside), session_row(user, new)])
 
     def test_the_lifetime_follows_the_setting(self, authed_client, user, settings):
         settings.STAPEL_BILLING = {
@@ -794,9 +794,13 @@ def test_without_a_provider_the_answer_is_still_501_first(authed_client, user, s
 
 @pytest.mark.django_db
 class TestHousekeeping:
-    def test_abandoned_rows_and_stale_leases_are_dropped_in_one_query(
-        self, user, django_assert_num_queries
-    ):
+    @pytest.fixture
+    def expired_sessions(self, monkeypatch):
+        """The provider reads every session as expired."""
+        monkeypatch.setattr(
+            PaymentProvider, "checkout_session_state", lambda self, session_id: "expired")
+
+    def test_abandoned_rows_and_stale_leases_are_dropped(self, user, expired_sessions):
         now = timezone.now()
         old_session = ProviderGrant.objects.create(
             provider=LOCAL, scope=SESSION, external_id=f"{user.pk}:{sid('cs', 'old')}")
@@ -811,14 +815,15 @@ class TestHousekeeping:
         ProviderGrant.objects.filter(pk=stale_lease.pk).update(
             created_at=now - timedelta(seconds=LEASE_SECONDS + 1))
 
-        with django_assert_num_queries(1):
-            assert services._drop_abandoned_plan_checkout_rows() == 2
+        assert services._drop_abandoned_plan_checkout_rows() == 2
 
         left = set(ProviderGrant.objects.values_list("pk", flat=True))
         assert left == {young_session.pk, fresh_lease.pk}
         assert services._drop_abandoned_plan_checkout_rows() == 0
 
-    def test_the_hourly_task_drops_abandoned_rows_and_keeps_live_ones(self, user, caplog):
+    def test_the_hourly_task_drops_abandoned_rows_and_keeps_live_ones(
+        self, user, caplog, expired_sessions
+    ):
         from stapel_billing.tasks import settle_plan_checkouts
 
         now = timezone.now()
@@ -843,7 +848,7 @@ class TestHousekeeping:
         assert [r.getMessage() for r in caplog.records if r.name == "stapel_billing.tasks"] == [
             "settle_plan_checkouts: dropped 2 abandoned plan checkout row(s)"]
 
-    def test_a_host_that_sells_no_plans_runs_the_task_with_one_delete(
+    def test_a_host_that_sells_no_plans_runs_the_task_with_three_queries(
         self, settings, django_assert_num_queries
     ):
         from stapel_billing.tasks import settle_plan_checkouts
@@ -851,9 +856,8 @@ class TestHousekeeping:
         settings.STAPEL_BILLING = {
             **settings.STAPEL_BILLING, "PLANS": [], "PAYMENT_PROVIDER": None}
         billing_settings.reload()
-        with django_assert_num_queries(2) as queries:
+        with django_assert_num_queries(3):
             assert settle_plan_checkouts() == {}
-        assert queries.captured_queries[-1]["sql"].startswith("DELETE")
 
     def test_erasure_deletes_the_users_lease_and_session_rows_only(self, user,
                                                                      django_user_model):

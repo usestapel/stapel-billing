@@ -280,9 +280,9 @@ def settle_plan_checkouts() -> dict:
     and call). Each one is measured first, so one that already ended is
     confirmed without a second cancel.
 
-    Then the plan checkout's abandoned rows are dropped in one DELETE:
-    open-session rows past the session lifetime and leases past
-    ``CHECKOUT_LEASE_SECONDS``, left by users who never checked out again.
+    Then the plan checkout's abandoned rows are dropped: leases past
+    ``CHECKOUT_LEASE_SECONDS``, and session rows past the session lifetime
+    once the provider says how the session ended.
 
     Returns a count per outcome, and ``plan_checkout_rows_dropped`` when
     any row was dropped.

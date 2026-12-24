@@ -256,9 +256,8 @@ class StripeProvider(PaymentProvider):
         except Exception as exc:  # stripe.error.* — classified by status
             if not _refused(exc):
                 raise ProviderUnavailable(
-                    f"expiring checkout session {session_id}: {type(exc).__name__}: {exc}"
+                    f"expiring a checkout session: {type(exc).__name__}"
                 ) from exc
-            refusal = exc
         try:
             session = self._session_call(stripe, "retrieve", session_id)
         except Exception as exc:
@@ -266,20 +265,20 @@ class StripeProvider(PaymentProvider):
                 return CHECKOUT_MISSING
             if getattr(exc, "http_status", None) == 404:
                 raise ProviderUnavailable(
-                    f"checkout session {session_id}: a 404 that does not say it is missing"
+                    "a checkout session: a 404 that does not say it is missing"
                 ) from exc
             # The refusal is the provider's answer; without the session's
             # status it is read the cautious way.
             logger.warning(
-                "checkout session %s was not expired (%s) and could not be read "
-                "(%s: %s): treated as paid", session_id, refusal, type(exc).__name__, exc,
+                "a checkout session was not expired and could not be read (%s): "
+                "treated as paid", type(exc).__name__,
             )
             return CHECKOUT_PAID
         if (session or {}).get("status") == "expired":
             return CHECKOUT_ALREADY_EXPIRED
         logger.warning(
-            "checkout session %s was not expired (%s); its status is %r: "
-            "treated as paid", session_id, refusal, (session or {}).get("status"),
+            "a checkout session was not expired; its status is %r: treated as paid",
+            (session or {}).get("status"),
         )
         return CHECKOUT_PAID
 

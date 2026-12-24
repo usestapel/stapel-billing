@@ -838,6 +838,14 @@ class ProviderGrant(models.Model):
     #: (``erased_subjects``). ``billing_release_erasure`` acts on no other.
     SCOPE_ERASURE_WAITING = "erasure_waiting"
     SCOPE_CLOSURE_OPEN = "closure_open"
+    #: A renewal found turned off when a closure was handled, with nothing to
+    #: say by whom: ``external_id`` = the subscription.
+    SCOPE_CLOSURE_RENEWAL_UNKNOWN = "closure_renewal_unknown"
+    #: What belongs to an account whose id no longer finds it: see
+    #: ``account_links``.
+    SCOPE_ACCOUNT_ROW = "account_row"
+    SCOPE_ACCOUNT_MERGED = "account_merged"
+    SCOPE_ACCOUNT_SUBSCRIPTION = "account_subscription"
     #: Digests an erasure leaves (``erased_subjects``): ``external_id`` = a
     #: keyed digest (:class:`ErasureSalt`) of the user id / of a provider id of
     #: theirs. An event that holds one is not stored.

@@ -399,7 +399,7 @@ class TestErasure:
         """A checkout can land between the cancel and the blanking."""
         from stapel_billing import account_closure
 
-        real = account_closure.stop_subscriptions_for_erasure
+        real = account_closure.stop_charges_for_erasure
 
         def then_checkout(key):
             settled = real(key)
@@ -407,7 +407,7 @@ class TestErasure:
             return settled
 
         with patch.object(
-            account_closure, "stop_subscriptions_for_erasure", then_checkout
+            account_closure, "stop_charges_for_erasure", then_checkout
         ), pytest.raises(_pending()):
             _request_erasure(user)
         assert _request_erasure.receipts == []
@@ -592,6 +592,7 @@ class TestWebhookAfterTheErasure:
         self, client, user, subscription, django_capture_on_commit_callbacks
     ):
         from stapel_billing import erased_subjects
+        from stapel_billing.tests.lock_order import recorder
 
         remember = erased_subjects.remember_erased
 
@@ -599,7 +600,8 @@ class TestWebhookAfterTheErasure:
             assert _webhook(client, *_late("sub_deleted", user)).json() == {"status": "ok"}
             remember(*args)
 
-        with django_capture_on_commit_callbacks(execute=True):
+        # The delivery shares the erasure's transaction here, not in production.
+        with django_capture_on_commit_callbacks(execute=True), recorder.expecting():
             with patch.object(erased_subjects, "remember_erased", deliver_first):
                 erase_subject("account", str(user.id))
             assert _rows_naming(SUB)
@@ -708,15 +710,7 @@ class TestOpenCheckoutsOfAnErasedAccount:
         }).json() == {"status": "ok"}
         assert len(_request_erasure(user)) == 1
         assert STATE.subscriptions["sub_late"]["status"] == "canceled"
-        assert _rows_naming("cs_paid", "sub_late", "cus_late", str(user.id)) == [
-            ("ProviderGrant", "cs_paid")]  # the claim that stops a second grant
-
-    def test_a_session_past_its_lifetime_is_not_asked_about(self, user, configure):
-        row = _open_session(user)
-        ProviderGrant.objects.filter(pk=row.pk).update(
-            created_at=row.created_at - timedelta(days=2))
-        assert len(_request_erasure(user)) == 1
-        assert STATE.ops("expire") == []
+        assert _rows_naming("cs_paid", "sub_late", "cus_late", str(user.id)) == []
 
     def test_a_session_opened_meanwhile_holds_the_erasure(self, user, subscription):
         from stapel_billing import erased_subjects
@@ -766,6 +760,7 @@ class TestOpenCheckoutsOfAnErasedAccount:
         old, new = _open_session(user, "cs_old", "package"), _open_session(user, "cs_new", "package")
         ProviderGrant.objects.filter(pk=old.pk).update(
             created_at=old.created_at - timedelta(days=2))
+        STATE.sessions["cs_old"] = "expired"
         assert services._drop_abandoned_plan_checkout_rows() == 1
         assert ProviderGrant.objects.get(scope="package_checkout_session").pk == new.pk
 

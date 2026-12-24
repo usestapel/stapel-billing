@@ -1422,8 +1422,18 @@ def merge_wallets(*, from_user_id, into_user_id) -> dict[str, int]:
 
     # Lock order (MODULE.md): the subscription rows before any wallet. A
     # webhook for either user takes its subscription and then its wallet.
+    from . import account_links
+
+    account_links.lock_accounts((from_user_id, into_user_id), exclusive=False)
     _lock_subscriptions_of(from_user_id, into_user_id)
-    counts["subscriptions"] = _merge_subscription(from_user_id, into_user_id)
+    detached = _merge_subscription(from_user_id, into_user_id)
+    counts["subscriptions"] = 1 if detached else 0
+
+    # The survivor's erasure has to find what stays outside its own rows.
+    account_links.remember_merge(
+        from_user_id, into_user_id,
+        detached=detached if detached and detached.user_id is None else None,
+    )
 
     merged = Wallet.objects.filter(user_id=from_user_id).first()
     if merged is None:
@@ -1586,8 +1596,8 @@ def _lock_subscriptions_of(*user_ids) -> None:
     )
 
 
-def _merge_subscription(from_user_id, into_user_id) -> int:
-    """Move or detach the merged account's subscription. Returns rows touched.
+def _merge_subscription(from_user_id, into_user_id) -> Optional[Subscription]:
+    """Move or detach the merged account's subscription. Returns the row, if any.
 
     ``Subscription`` is one per user, so the survivor's plan wins whenever
     it has one: the merged row is detached rather than cancelled, because
@@ -1598,13 +1608,13 @@ def _merge_subscription(from_user_id, into_user_id) -> int:
     """
     merged = Subscription.objects.filter(user_id=from_user_id).first()
     if merged is None:
-        return 0
+        return None
     if Subscription.objects.filter(user_id=into_user_id).exists():
         merged.user = None
     else:
         merged.user_id = into_user_id
     merged.save(update_fields=["user", "updated_at"])
-    return 1
+    return merged
 
 
 # ─── Plan bundles granted without a payment provider ────────
@@ -2247,7 +2257,7 @@ def _plan_checkout_take_lease(user, plan):
     """Phase 1, one transaction: refuse, take the lease, read open sessions.
 
     Returns ``(lease_id, [(row_id, session_id), ...])``. Session rows older
-    than their lifetime are deleted here without asking the provider.
+    than their lifetime are left to :func:`_drop_abandoned_plan_checkout_rows`.
     """
     now = timezone.now()
     with transaction.atomic():
@@ -2256,8 +2266,9 @@ def _plan_checkout_take_lease(user, plan):
         if _plan_checkout_verdict(sub, now) == _REFUSE:
             raise _refuse_renewing(plan, sub)
         lease_id = _insert_plan_checkout_lease(user, plan, sub, now)
-        rows = _plan_checkout_session_rows(user.pk)
-        rows.filter(created_at__lte=now - _plan_checkout_row_lifetime()).delete()
+        rows = _plan_checkout_session_rows(user.pk).filter(
+            created_at__gt=now - _plan_checkout_row_lifetime()
+        )
         open_sessions = [
             (pk, external_id.split(":", 1)[1])
             for pk, external_id in rows.order_by("created_at").values_list("pk", "external_id")
@@ -2455,15 +2466,37 @@ def _forget_plan_checkout_session(event: dict) -> None:
     ).delete()
 
 
-def _drop_abandoned_plan_checkout_rows() -> int:
-    """Delete session rows past their lifetime and leases past the lease time.
+#: How long the row of a session is kept when the provider cannot say how it
+#: ended.
+UNREADABLE_SESSION_ROW_LIFETIME = timedelta(days=30)
+_SESSION_READS_PER_RUN = 200
 
-    One DELETE. Rows of a user who checks out again are already dropped by
-    that checkout; this is for users who never come back. Run hourly by
+
+def _checkout_is_applied(session_id: str) -> bool:
+    return ProviderGrant.objects.filter(
+        scope=ProviderGrant.SCOPE_CHECKOUT_SESSION, external_id=session_id
+    ).exists()
+
+
+def _drop_abandoned_plan_checkout_rows() -> int:
+    """Delete leases past the lease time and the rows of sessions that ended.
+
+    A session row past its lifetime goes once the provider says the session
+    has expired, or its payment is applied. One that is paid and not applied
+    stays: its event is still to come, and an erasure has to know of it. A
+    provider that cannot tell keeps the row for
+    :data:`UNREADABLE_SESSION_ROW_LIFETIME`. Run hourly by
     ``tasks.settle_plan_checkouts``. Returns the number of rows deleted.
     """
+    from .providers.base import CHECKOUT_COMPLETE, CHECKOUT_EXPIRED, CHECKOUT_MISSING
+
     now = timezone.now()
-    deleted, _ = ProviderGrant.objects.filter(
+    local = ProviderGrant.objects.filter(provider=ProviderGrant.PROVIDER_LOCAL)
+    dropped, _ = local.filter(
+        scope=ProviderGrant.SCOPE_PLAN_CHECKOUT,
+        created_at__lte=now - timedelta(seconds=_plan_checkout_lease_seconds()),
+    ).delete()
+    over = local.filter(
         Q(
             scope=ProviderGrant.SCOPE_PLAN_CHECKOUT_SESSION,
             created_at__lte=now - _plan_checkout_row_lifetime(),
@@ -2472,13 +2505,40 @@ def _drop_abandoned_plan_checkout_rows() -> int:
             scope=ProviderGrant.SCOPE_PACKAGE_CHECKOUT_SESSION,
             created_at__lte=now - _package_session_row_lifetime(),
         )
-        | Q(
-            scope=ProviderGrant.SCOPE_PLAN_CHECKOUT,
-            created_at__lte=now - timedelta(seconds=_plan_checkout_lease_seconds()),
-        ),
-        provider=ProviderGrant.PROVIDER_LOCAL,
-    ).delete()
-    return deleted
+    )
+    unread, unapplied, failed = [], 0, set()
+    # In random order: rows that stay must not keep the others from being read.
+    for row in over.order_by("?")[:_SESSION_READS_PER_RUN]:
+        session_id = row.external_id.split(":", 1)[1]
+        try:
+            provider = get_provider()
+            with provider.bounded_calls():
+                state = provider.checkout_session_state(session_id)
+        except NotImplementedError:
+            state = CHECKOUT_MISSING
+        except Exception as exc:  # noqa: BLE001 — asked again by the next run
+            failed.add(type(exc).__name__)
+            continue
+        if state == CHECKOUT_EXPIRED or (
+            state == CHECKOUT_COMPLETE and _checkout_is_applied(session_id)
+        ):
+            dropped += local.filter(pk=row.pk).delete()[0]
+        elif state == CHECKOUT_MISSING:
+            unread.append(row.pk)
+        elif state == CHECKOUT_COMPLETE:
+            unapplied += 1
+    if unread:
+        dropped += local.filter(
+            pk__in=unread, created_at__lte=now - UNREADABLE_SESSION_ROW_LIFETIME
+        ).delete()[0]
+    if unapplied:
+        logger.error(
+            "%d paid checkout session(s) past their lifetime have no applied event: "
+            "send their checkout.session.completed again from the provider", unapplied,
+        )
+    if failed:
+        logger.warning("checkout sessions could not be read (%s)", ", ".join(sorted(failed)))
+    return dropped
 
 
 def create_customer_portal(*, customer_id: str, return_url: str) -> str:
@@ -3824,6 +3884,8 @@ def apply_stored_event(log, event: Optional[dict] = None) -> str:
     if prepare is not None and log.processed_at is None:
         prepare(log.payload if event is None else event)
     with transaction.atomic():
+        # Before the event row: an erasure takes this lock first, too.
+        erased_subjects.hold_off_erasures(log.payload if event is None else event)
         locked = StripeWebhookEvent.objects.select_for_update().get(pk=log.pk)
         if locked.processed_at is not None:
             return EVENT_DUPLICATE
@@ -4689,6 +4751,9 @@ def _record_duplicate(
         provider=ProviderGrant.PROVIDER_LOCAL,
     ):
         return False
+    from .account_links import remember_subscription
+
+    remember_subscription(user.pk, loser)
     logger.warning(
         "duplicate subscription for user %s: %s stays (%s), %s is cancelled "
         "(rule %s)",

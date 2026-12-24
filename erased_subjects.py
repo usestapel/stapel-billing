@@ -50,6 +50,7 @@ _ID_FIELDS = (
 )
 _MAX_ID_LENGTH = 255
 _BATCH = 500
+_CLAIM_BATCH = 50
 
 
 def _object_of(event) -> dict:
@@ -89,6 +90,18 @@ class ErasureSaltMissing(RuntimeError):
     """
 
 
+#: Scopes whose ``external_id`` is or starts with a digest.
+_DIGEST_SCOPES = (
+    ProviderGrant.SCOPE_ERASED_USER,
+    ProviderGrant.SCOPE_ERASED_OBJECT,
+    ProviderGrant.SCOPE_ERASURE_WAITING,
+    ProviderGrant.SCOPE_CLOSURE_OPEN,
+    ProviderGrant.SCOPE_ACCOUNT_ROW,
+    ProviderGrant.SCOPE_ACCOUNT_MERGED,
+    ProviderGrant.SCOPE_ACCOUNT_SUBSCRIPTION,
+)
+
+
 def _salt(*, create: bool = False) -> Optional[str]:
     """The stored salt, or None when nothing was digested yet.
 
@@ -100,7 +113,7 @@ def _salt(*, create: bool = False) -> Optional[str]:
         ErasureRelease.objects.exists()
         or ProviderGrant.objects.filter(
             provider=ProviderGrant.PROVIDER_LOCAL,
-            scope__in=(ProviderGrant.SCOPE_ERASED_USER, ProviderGrant.SCOPE_ERASED_OBJECT),
+            scope__in=_DIGEST_SCOPES,
         ).exists()
     ):
         row = stored.first()  # another process may just have created both
@@ -145,10 +158,10 @@ def _digests(scope: str):
     return ProviderGrant.objects.filter(provider=ProviderGrant.PROVIDER_LOCAL, scope=scope)
 
 
-def remember_erased(user_id, provider_ids: Iterable[str]) -> None:
+def remember_erased(user_ids: Iterable, provider_ids: Iterable[str]) -> None:
     """Leave the digests of an erased account. Idempotent."""
     salt = _salt(create=True)
-    rows = [(ProviderGrant.SCOPE_ERASED_USER, _account(user_id))]
+    rows = [(ProviderGrant.SCOPE_ERASED_USER, _account(user_id)) for user_id in user_ids]
     rows += [(ProviderGrant.SCOPE_ERASED_OBJECT, ref) for ref in sorted(provider_ids)]
     ProviderGrant.objects.bulk_create(
         [
@@ -180,7 +193,29 @@ def ledger_provider_ids(wallet_ids) -> set:
     return found
 
 
-def scrub_deliveries(provider_ids: Iterable[str], user_id=None) -> tuple[int, set]:
+def forget_claims(provider_ids: Iterable[str], user_ids: Iterable) -> None:
+    """Delete the claims that hold an id of an erased account.
+
+    A claim stops a second event about one object; :func:`refusal` stops every
+    event about these.
+    """
+    ids, users = sorted(provider_ids), list(user_ids)
+    for start in range(0, len(ids), _CLAIM_BATCH):
+        part = ids[start:start + _CLAIM_BATCH]
+        matching = Q(external_id__in=[*part, *(f"dispute:{ref}" for ref in part)])
+        for ref in part:
+            matching |= Q(
+                scope=ProviderGrant.SCOPE_REFUND_FACT, external_id__startswith=f"{ref}:"
+            )
+        ProviderGrant.objects.filter(matching).delete()
+    for user_id in users:
+        ProviderGrant.objects.filter(
+            scope=ProviderGrant.SCOPE_NOTIFY_SUBSCRIPTION_ENDING,
+            external_id__startswith=f"{user_id}:",
+        ).delete()
+
+
+def scrub_deliveries(provider_ids: Iterable[str], user_ids: Iterable = ()) -> tuple[int, set]:
     """Erase stored events and parked periods of an account: ``(rows, ids seen)``.
 
     *ids seen* are the provider ids the erased payloads named: a later dispute
@@ -191,9 +226,10 @@ def scrub_deliveries(provider_ids: Iterable[str], user_id=None) -> tuple[int, se
     if ids:
         for field in _ID_FIELDS:
             matching |= Q(**{f"payload__data__object__{field}__in": ids})
-    if user_id:
-        matching |= Q(payload__data__object__metadata__user_id=str(user_id))
-        matching |= Q(payload__data__object__client_reference_id=str(user_id))
+    users = [str(user_id) for user_id in user_ids]
+    if users:
+        matching |= Q(payload__data__object__metadata__user_id__in=users)
+        matching |= Q(payload__data__object__client_reference_id__in=users)
     pks, seen = [], set()
     for pk, payload in StripeWebhookEvent.objects.filter(matching).values_list(
         "pk", "payload"
@@ -270,6 +306,52 @@ def _has_a_payer(event) -> bool:
     return any(row.wallet.user_id is not None for row in _payment_transactions(obj))
 
 
+def _accounts_of(event) -> set:
+    """The lock keys of the accounts a handler of *event* can write to."""
+    from .services import _payment_transactions
+
+    obj = _object_of(event)
+    strings, users, references = _read(obj)
+    ids = list(strings)
+    found = {_account(ref) for ref in users | references}
+    # A row without a user is locked by its own key.
+    found |= {
+        user_id or f"subscription:{pk}"
+        for pk, user_id in Subscription.objects.filter(
+            Q(stripe_subscription_id__in=ids) | Q(stripe_customer_id__in=ids)
+        ).values_list("pk", "user_id")
+    }
+    if not found and ids:
+        found = set(
+            Transaction.objects.filter(wallet__user__isnull=False).filter(
+                Q(metadata__stripe_subscription_id__in=ids)
+                | Q(metadata__stripe_invoice_id__in=ids)
+                | Q(metadata__duplicate_of__in=ids)
+            ).values_list("wallet__user_id", flat=True)
+        ) | {
+            row.wallet.user_id for row in _payment_transactions(obj)
+            if row.wallet.user_id is not None
+        }
+    return set(map(str, found))
+
+
+def hold_off_erasures(event) -> None:
+    """Keep the erasure of the accounts behind *event* out of this transaction.
+
+    One that is running is waited for; :func:`is_erased` then sees it. Called
+    before the first lock of the transaction.
+    """
+    from .account_links import lock_accounts
+
+    locked = set()
+    while True:
+        accounts = _accounts_of(event) - locked
+        if not accounts:
+            return
+        lock_accounts(accounts, exclusive=False)
+        locked |= accounts
+
+
 def is_erased(event) -> bool:
     ids, user = _erased_ids(event)
     return user or bool(ids)
@@ -285,7 +367,7 @@ def refusal(event) -> Optional[str]:
     return None
 
 
-def _means_a_charge(event) -> bool:
+def _means_a_charge(event, why: str) -> bool:
     obj, kind = _object_of(event), event.get("type")
     if obj.get("object") == "subscription" or str(kind).startswith("customer.subscription."):
         return (
@@ -294,7 +376,10 @@ def _means_a_charge(event) -> bool:
         )
     return kind in (
         "checkout.session.completed", "invoice.paid", "invoice.payment_succeeded",
-    )
+    ) or (why == ERASED and kind in (
+        "checkout.session.async_payment_succeeded", "charge.succeeded",
+        "payment_intent.succeeded",
+    ))
 
 
 #: A rate above zero under ``why="unknown"`` on a provider account that sells
@@ -312,7 +397,13 @@ def drop(event, why: str) -> None:
     from stapel_core.observability import metrics
 
     if why == ERASED:
+        from .services import _provider_id
+
         ids, _user = _erased_ids(event)
+        obj = _object_of(event)
+        # What a handler's prepare step may have parked before it was refused.
+        ids |= {ref for ref in (_provider_id(obj.get("subscription")),
+                                _provider_id(obj.get("customer"))) if ref}
         if ids:
             scrub_deliveries(ids)
         _recheck_duplicates(event)
@@ -325,7 +416,7 @@ def drop(event, why: str) -> None:
         "a webhook event about an %s account was dropped (%s): not stored, not "
         "applied", why, event.get("type"),
     )
-    if _means_a_charge(event):
+    if _means_a_charge(event, why):
         logger.error(
             "dropped event %s says that the provider still charges an %s account: "
             "look it up at the provider", event.get("id"), why,
@@ -351,6 +442,8 @@ __all__ = [
     "ErasureSaltMissing",
     "account_digest",
     "drop",
+    "forget_claims",
+    "hold_off_erasures",
     "is_erased",
     "ledger_provider_ids",
     "object_digest",

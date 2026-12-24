@@ -157,13 +157,18 @@ def note_erasure_requested(event):
     itself deletes the record; an erasure that waits is rolled back whole, so
     it cannot write one.
     """
+    from django.core.exceptions import ValidationError
+
     from .account_closure import note_waiting
     from .gdpr import SUBJECT_TYPES
 
     payload = event.payload or {}
     user_id = payload.get("user_id") or payload.get("subject_key")
     if user_id and payload.get("subject_type", "account") in SUBJECT_TYPES:
-        note_waiting(user_id)
+        try:
+            note_waiting(user_id)
+        except (TypeError, ValueError, ValidationError):
+            pass  # not a key of this service; core's handler logs it
 
 
 @on_action("user.deletion_cancelled")

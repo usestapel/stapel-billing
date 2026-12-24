@@ -6,6 +6,24 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
 
 ### Upgrade
 
+- **A payment adapter of your own that sells subscriptions** implements four
+  optional methods first; without them an account waits instead of being
+  closed or erased:
+  - `customer_exists(customer_id)`: without it a subscription the provider does
+    not know always waits for `billing_release_erasure`;
+  - `cancel_subscription_now(subscription_id)`: without it the erasure of a
+    subscribed account waits (or set `ERASURE_SUBSCRIPTION_CANCEL =
+    "period_end"`);
+  - `resume_subscription(subscription_id)`: without it a cancelled closure
+    waits, with an ERROR line, until the subscription is resumed at the
+    provider or released;
+  - `checkout_session_state(session_id)`: without it (and without
+    `expire_checkout_session`) an account that opened a checkout waits for
+    `billing_release_erasure`.
+- **Old and new workers during a rollout**: a worker of 0.29.2 or earlier
+  still erases without cancelling, and its webhooks do not wait for an erasure.
+  Stop the old workers that handle erasures before the new ones start, or hold
+  erasures back until the rollout is over; then run the audit below.
 - **If the provider account is shared with another product**: a webhook whose
   `metadata.user_id` names no user of this service is now answered with 200
   and `{"status": "dropped"}`. It is not stored, and no handler runs, your own
@@ -50,17 +68,11 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
 - The default of `PaymentProvider.expire_checkout_session` raises
   `NotImplementedError` instead of answering `"expired"`. With an adapter that
   does not implement it, a plan checkout still creates its new session and
-  logs a WARNING, and an erasure waits while a session is on record: at most
-  its 24-hour lifetime, or until `billing_release_erasure`.
-- Third-party payment adapters that sell subscriptions implement
-  `customer_exists(customer_id)`, without which a subscription the provider
-  does not know always waits for that command,
-  `cancel_subscription_now(subscription_id)` and, to undo a cancelled
-  closure, `resume_subscription(subscription_id)`. Without
-  `cancel_subscription_now`, the erasure of a subscribed account waits (or set
-  `ERASURE_SUBSCRIPTION_CANCEL = "period_end"`); without
-  `resume_subscription`, a cancelled closure waits, with an ERROR line, until
-  the subscription is resumed at the provider or released.
+  logs a WARNING.
+- The hourly `settle_plan_checkouts` now asks the provider about checkout
+  sessions past their lifetime (at most 200 per run) before it drops their
+  records. An ERROR line counts the paid ones whose event never arrived: send
+  their `checkout.session.completed` again from the provider.
 
 ### Fixed — an erased account's subscription is cancelled at the provider
 
@@ -87,8 +99,27 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   stored in the database (not by `SECRET_KEY`), and the webhook
   view stores nothing for an event that holds one: no event row, no parked
   billing period. Events that cross an erasure are removed too.
+- Every subscription known to be the account's is ended, not only the one on
+  its `Subscription` row: one that a stored event, a parked period or the
+  account's ledger names, a recorded duplicate, the row of an account merged
+  into it, and a row whose user was deleted before the erasure ran. All are
+  tried; one that is not confirmed holds the erasure.
+- The erasure and the webhooks of one account no longer run beside each other
+  (PostgreSQL: an advisory lock per account). A renewal that crossed an erasure
+  could leave ledger rows with provider ids and give the wallet back to the
+  erased user.
+- A closure whose process died between the provider's answer and the commit is
+  recognised on the retry by the time of the cancel, so a cancelled closure
+  still turns the renewal on again. If the time does not say whose cancel it
+  was, an ERROR line asks a person.
+- No provider id is written to the log by a closure or an erasure that waits,
+  nor by the Stripe adapter's checkout expiry.
+- `subject_key` may be spelled in upper case.
+- The erasure deletes the claims (`ProviderGrant`) that hold an id of the
+  account; its later events are recognised by their digests.
 - The erasure expires the account's open checkout sessions at the provider
   before it erases anything, under the same rule: not confirmed, not erased.
+  A session past its lifetime is asked about as well: it may have been paid.
   Package checkout sessions are now recorded for this, as plan sessions
   already were.
 - The erasure also erases stored events that name the account by
@@ -103,7 +134,7 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
 - Accounts erased by 0.29.2 and earlier have no digests; see Upgrade.
 - A package checkout opened before this release is not on record, so an
   erasure within its 24 hours cannot expire it. The same holds for the open
-  sessions of an account that was merged into another. If one is paid after
+  sessions of an account that an earlier release merged into another. If one is paid after
   the erasure, the event is dropped with an ERROR line that names it, and the
   payment (or the new subscription) has to be handled at the provider.
 - Core runs an erasure inside a database transaction, and its outbox relay
@@ -112,9 +143,16 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   to three per open checkout session.
 - That deadline does not cover name resolution (DNS), which the system
   resolver does without a timeout.
-- A paid checkout session holds the erasure until its event arrives. If the
-  event never does, its record is dropped after the session's lifetime and the
-  erasure goes on without knowing the subscription.
+- A paid checkout session holds the erasure until its event is applied. If the
+  event never comes, send it again from the provider.
+- The subscription row of an account that an earlier release merged into
+  another has no link to the survivor. It is found when a payment of it is on
+  the ledger; otherwise the survivor's erasure cannot know of it, and `manage.py
+  billing_audit_closed_accounts` lists it as `looks live`.
+- An adapter that can neither expire nor read a checkout session: its record is
+  dropped after 30 days, paid or not.
+- A duplicate subscription recorded by hand that names no user, neither here
+  nor at the provider, is only set to end at its period end by an erasure.
 - The salt lives in the database. A restored backup brings the salt and the
   digests of the same moment; erasures made after the backup are undone with
   the data and must be requested again. A salt lost on its own is not

@@ -309,13 +309,14 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     ``erase(subject_type, subject_key, workspace_id)``.
     """
     from django.db import transaction
+    from django.db.models import Q
 
-    from . import account_closure, erased_subjects
+    from . import account_closure, account_links, erased_subjects
     from .models import CreditDebt, CreditHold, Subscription, Transaction, Wallet
 
-    key = str(subject_key) if subject_key is not None else ''
-    if not key or subject_type not in SUBJECT_TYPES:
+    if subject_key in (None, '') or subject_type not in SUBJECT_TYPES:
         return None
+    key = erased_subjects._account(subject_key)  # one spelling, as on the rows
 
     counts = {
         'wallets': 0,
@@ -330,58 +331,77 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     # Raises until the provider confirmed: nothing below runs before that.
     stopped, sessions = account_closure.stop_charges_for_erasure(key)
 
-    # Pin the wallets by primary key before detaching them: everything
-    # below is reached through the wallet FK, and a queryset that filters
-    # on ``user_id`` would stop matching its own rows halfway through.
-    wallet_ids = list(Wallet.objects.filter(user_id=key).values_list('pk', flat=True))
-
-    # Before any subscription or wallet row: the lock order of MODULE.md takes
-    # a webhook event row first.
-    provider_ids = {
-        ref for s in stopped.values() for ref in (s.customer_id, s.subscription_id) if ref
-    } | set(sessions.values())
-    counts['webhook_events'], seen = erased_subjects.scrub_deliveries(provider_ids, key)
-    provider_ids |= seen | erased_subjects.ledger_provider_ids(wallet_ids)
-    erased_subjects.remember_erased(key, provider_ids)
-    # An event stored between the scrub above and the commit.
-    transaction.on_commit(
-        lambda: erased_subjects.scrub_deliveries(provider_ids, key), robust=True
-    )
     with transaction.atomic():
-        rows = Subscription.objects.select_for_update(no_key=True).filter(user_id=key)
+        # A webhook of this account either has committed, and is read below, or
+        # waits here and then finds the digests.
+        users = account_links.account_ids(key)
+        account_links.lock_accounts(
+            [*users, *(f'subscription:{pk}' for pk in stopped)], exclusive=True
+        )
+        account_closure.require_nothing_new(key, stopped)
+
+        # Pinned by primary key: a queryset that filters on ``user_id`` would
+        # stop matching its own rows halfway through.
+        wallet_ids = list(account_links.wallets(key).values_list('pk', flat=True))
+
+        # Before any subscription or wallet row: the lock order of MODULE.md
+        # takes a webhook event row first.
+        provider_ids = {
+            ref for s in stopped.values() for ref in (s.customer_id, s.subscription_id) if ref
+        } | set(sessions.values())
+        counts['webhook_events'], seen = erased_subjects.scrub_deliveries(provider_ids, users)
+        provider_ids |= seen | erased_subjects.ledger_provider_ids(wallet_ids)
+        erased_subjects.remember_erased(users, provider_ids)
+        # An event stored between the scrub above and the commit.
+        transaction.on_commit(
+            lambda: erased_subjects.scrub_deliveries(provider_ids, users), robust=True
+        )
+        rows = Subscription.objects.select_for_update(no_key=True).filter(
+            pk__in=list(stopped)
+        ).exclude(  # another delivery of the same request was faster
+            Q(user__isnull=True, user_pseudonym=pseudonymize(key))
+        ).order_by('pk')
         for sub in rows:
             account_closure.detach_erased_subscription(sub, stopped, pseudonymize(key))
             counts['subscriptions'] += 1
-        account_closure.forget_closure_cancellations(key)
+        for user_id in users:
+            account_closure.forget_closure_cancellations(user_id)
         account_closure.forget_waiting(key)
         account_closure.forget_checkouts(key, sessions)
 
-    # The plan checkout's lease names the user in its external_id. It is
-    # bookkeeping of a checkout, not a record: deleted.
-    from .models import ProviderGrant
+        # The plan checkout's lease names the user in its external_id. It is
+        # bookkeeping of a checkout, not a record: deleted.
+        from .models import ProviderGrant
 
-    ProviderGrant.objects.filter(
-        provider=ProviderGrant.PROVIDER_LOCAL, scope=ProviderGrant.SCOPE_PLAN_CHECKOUT,
-        external_id=key,
-    ).delete()
-
-    if wallet_ids:
-        counts['transactions'] = _scrub_free_text(Transaction, wallet_ids)
-        counts['credit_holds'] = _scrub_free_text(CreditHold, wallet_ids)
-        # Same free-text problem as a hold: a debt carries the debiting
-        # caller's description and its metadata verbatim.
-        counts['credit_debts'] = _scrub_free_text(CreditDebt, wallet_ids)
-        counts['wallets'] = Wallet.objects.filter(pk__in=wallet_ids).update(
-            user=None, user_pseudonym=pseudonymize(key)
+        ProviderGrant.objects.filter(
+            provider=ProviderGrant.PROVIDER_LOCAL, scope=ProviderGrant.SCOPE_PLAN_CHECKOUT,
+            external_id__in=users,
+        ).delete()
+        # A duplicate that only ends at its period end stays under review.
+        erased_subjects.forget_claims(
+            provider_ids - account_closure.still_ending(stopped), users
         )
+        account_links.forget(key)
 
-    # Reference payments: the payer is detached, the payment (amounts,
-    # references, provider ids, statuses) is the recipient's financial record.
-    from .models import Payment
+        if wallet_ids:
+            # The wallet before the rows under it, as everywhere.
+            list(Wallet.objects.select_for_update().filter(pk__in=wallet_ids).order_by('pk'))
+            counts['transactions'] = _scrub_free_text(Transaction, wallet_ids)
+            counts['credit_holds'] = _scrub_free_text(CreditHold, wallet_ids)
+            # Same free-text problem as a hold: a debt carries the debiting
+            # caller's description and its metadata verbatim.
+            counts['credit_debts'] = _scrub_free_text(CreditDebt, wallet_ids)
+            counts['wallets'] = Wallet.objects.filter(pk__in=wallet_ids).update(
+                user=None, user_pseudonym=pseudonymize(key)
+            )
 
-    counts['payments'] = Payment.objects.filter(payer_id=key).update(
-        payer_id=pseudonymize(key)
-    )
+        # Reference payments: the payer is detached, the payment (amounts,
+        # references, provider ids, statuses) is the recipient's financial record.
+        from .models import Payment
+
+        counts['payments'] = Payment.objects.filter(payer_id__in=users).update(
+            payer_id=pseudonymize(key)
+        )
     return counts
 
 

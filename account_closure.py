@@ -1,6 +1,8 @@
 """An account that closes or is erased stops being charged.
 
-Three moments, one row (``Subscription`` is one per user):
+Three moments. A closure is about the user's row (``Subscription`` is one per
+user), an erasure about every subscription known to be theirs
+(``account_links``):
 
 * ``user.deletion_initiated``: the provider subscription is stopped the way
   ``CLOSURE_SUBSCRIPTION_CANCEL`` says (default: at the period end).
@@ -55,6 +57,25 @@ def _pending(row_pk, what: str, why: str) -> SubscriptionCancelPending:
     return SubscriptionCancelPending(message)
 
 
+def _name(exc: BaseException) -> str:
+    """The kind of a failure. Its text and traceback may hold provider ids."""
+    status = getattr(exc, "http_status", None)
+    return type(exc).__name__ + (f", HTTP {status}" if isinstance(status, int) else "")
+
+
+@dataclass(frozen=True)
+class RowlessSubscription:
+    """A provider subscription of the account that no row names.
+
+    ``pk`` is that of the record that links it (``account_links``).
+    """
+
+    pk: object
+    stripe_subscription_id: str = field(repr=False)
+    stripe_customer_id: Optional[str] = field(repr=False)
+    cancel_at_period_end: bool = False
+
+
 # ─── "The provider does not know it" ───────────────────────
 
 
@@ -102,8 +123,7 @@ def _confirm_missing(row_pk, ref: str, customer_id: Optional[str], what: str) ->
     try:
         known = _known_customer(customer_id)
     except Exception as exc:  # noqa: BLE001 — any failure means "not confirmed"
-        logger.warning("could not read the provider customer", exc_info=True)
-        raise _pending(row_pk, what, f"the customer: {type(exc).__name__}") from None
+        raise _pending(row_pk, what, f"the customer: {_name(exc)}") from None
     if not known:
         _require_release(
             row_pk, ref, what,
@@ -124,8 +144,13 @@ def _measure(sub: Subscription, what: str):
     return measured
 
 
-def _stop(sub: Subscription, setting: str, *, before_period_end=None) -> tuple[str, bool]:
-    """Stop *sub* at the provider as *setting* says: ``(state, cancel sent)``."""
+def _stop(
+    sub, setting: str, *, before_period_end=None, at_period_end: Optional[bool] = None
+) -> tuple:
+    """Stop *sub* at the provider: ``(state, cancel sent, measurement)``.
+
+    *setting* names the timing; *at_period_end* overrides it.
+    """
     from .services import MEASURED, MISSING, get_provider
 
     what = "the provider cancel"
@@ -135,14 +160,15 @@ def _stop(sub: Subscription, setting: str, *, before_period_end=None) -> tuple[s
             "subscription row %s: the provider has no such subscription; "
             "nothing to cancel", sub.pk,
         )
-        return ENDED, False
+        return ENDED, False, measured
     if measured.outcome == MEASURED and not measured.is_live:
-        return ENDED, False
+        return ENDED, False, measured
 
-    at_period_end = subscription_cancel_timing(setting) == CANCEL_AT_PERIOD_END
+    if at_period_end is None:
+        at_period_end = subscription_cancel_timing(setting) == CANCEL_AT_PERIOD_END
     if at_period_end:
         if measured.outcome == MEASURED and not measured.is_renewing:
-            return ENDING, False
+            return ENDING, False, measured
         # Unread, the row's own word is no confirmation: the cancel is sent
         # again. It still tells whose decision the end of the renewal was.
         renewing = measured.outcome == MEASURED or not sub.cancel_at_period_end
@@ -163,16 +189,15 @@ def _stop(sub: Subscription, setting: str, *, before_period_end=None) -> tuple[s
                 f"at once: implement cancel_subscription_now or set {setting}="
                 f"'{CANCEL_AT_PERIOD_END}'",
             )
-            return ENDED, False
+            return ENDED, False, measured
         raise _pending(
             sub.pk, what,
             "the payment provider has no immediate cancel: implement "
             f"cancel_subscription_now or set {setting}='{CANCEL_AT_PERIOD_END}'",
         ) from None
     except Exception as exc:  # noqa: BLE001 — any failure means "not confirmed"
-        logger.warning("provider cancel failed", exc_info=True)
-        raise _pending(sub.pk, what, type(exc).__name__) from None
-    return (ENDING if at_period_end else ENDED), True
+        raise _pending(sub.pk, what, _name(exc)) from None
+    return (ENDING if at_period_end else ENDED), True, measured
 
 
 def _stopped_fields(sub: Subscription, state: str) -> dict:
@@ -197,9 +222,9 @@ def _provider_subscription_of(user_id) -> Optional[Subscription]:
 
 # ─── Records ───────────────────────────────────────────────
 #
-# Both are ProviderGrant rows under PROVIDER_LOCAL and both leave with the
-# erasure. "Renewal off" is written before the cancel is sent, so a cancel
-# whose answer is lost is still known to be ours.
+# ProviderGrant rows under PROVIDER_LOCAL; all leave with the erasure. They are
+# written in the caller's transaction (the outbox relay holds one), so a crash
+# after the provider's answer loses them: _whose_ending reads it back.
 
 
 def _records(scope: str):
@@ -208,6 +233,12 @@ def _records(scope: str):
 
 def _renewal_off(sub: Subscription):
     return _records(ProviderGrant.SCOPE_CLOSURE_RENEWAL_OFF).filter(
+        external_id=sub.stripe_subscription_id
+    )
+
+
+def _renewal_unknown(sub: Subscription):
+    return _records(ProviderGrant.SCOPE_CLOSURE_RENEWAL_UNKNOWN).filter(
         external_id=sub.stripe_subscription_id
     )
 
@@ -227,11 +258,17 @@ def _cancellations(user_id):
     )
 
 
+def _cancellation_moments(user_id) -> list:
+    return [
+        int(ref.rsplit(":", 1)[1])
+        for ref in _cancellations(user_id).values_list("external_id", flat=True)
+    ]
+
+
 def _cancelled_since(user_id, started_ms: Optional[int]) -> bool:
     """Was a closure started at *started_ms* already cancelled?"""
     return started_ms is not None and any(
-        int(ref.rsplit(":", 1)[1]) >= started_ms
-        for ref in _cancellations(user_id).values_list("external_id", flat=True)
+        ms >= started_ms for ms in _cancellation_moments(user_id)
     )
 
 
@@ -252,8 +289,19 @@ def _forget_notes(user_id, *scopes) -> None:
 
 
 def note_waiting(user_id) -> None:
-    """The erasure of this account was requested and is not done yet."""
+    """The erasure of this account was requested and is not done yet.
+
+    Links what belongs to it, too: its user may be deleted while it waits, and
+    ``billing_release_erasure`` needs a row for each subscription.
+    """
+    from . import account_links
+    from .erased_subjects import _account
+
+    user_id = _account(user_id)
     _note(ProviderGrant.SCOPE_ERASURE_WAITING, user_id)
+    account_links.remember_rows(user_id)
+    for ref in account_links.subscriptions(user_id)[1]:
+        account_links.remember_subscription(user_id, ref)
 
 
 def forget_waiting(user_id) -> None:
@@ -266,17 +314,64 @@ def forget_waiting(user_id) -> None:
 # ─── Closure ───────────────────────────────────────────────
 
 
+#: Who turned a renewal off.
+CLOSURE = "closure"
+CUSTOMER = "customer"
+UNKNOWN = "unknown"
+#: Our clock and the provider's may differ by this much.
+CLOCK_TOLERANCE_MS = 120_000
+
+
+def _whose_ending(
+    sub: Subscription, measured, started_ms: Optional[int], until_ms: Optional[int] = None
+) -> str:
+    """Who turned the renewal of *sub* off, for a closure without a record of it.
+
+    By the time of the request: the provider's ``canceled_at``, else the local
+    ``cancelled_at``. Nobody can turn it off through this service while the
+    account is closing, so from *started_ms* (to *until_ms*, when the closure
+    was cancelled) it was the closure.
+    """
+    from .services import MEASURED, _epoch_to_datetime
+
+    moment = None
+    if measured.outcome == MEASURED:
+        moment = _epoch_to_datetime((measured.subscription or {}).get("canceled_at"))
+    if moment is None and sub.cancel_at_period_end:
+        moment = sub.cancelled_at
+    if moment is None or started_ms is None:
+        return UNKNOWN
+    at = int(moment.timestamp() * 1000)
+    if until_ms is not None and at > until_ms:
+        return CUSTOMER
+    if at >= started_ms:
+        return CLOSURE
+    return CUSTOMER if at < started_ms - CLOCK_TOLERANCE_MS else UNKNOWN
+
+
+def _tell_unknown(sub: Subscription) -> None:
+    logger.error(
+        "subscription row %s: its account closure was cancelled and it still ends at "
+        "its period end; whether the closure or the customer turned the renewal off "
+        "is not known. Ask the customer, and resume it at the provider if they want it",
+        sub.pk,
+    )
+
+
 def closure_started(user_id, started_ms: Optional[int] = None) -> None:
     """Stop the user's subscription for a closure. Idempotent; raises to be retried.
 
     *started_ms* is the event's own time: a delivery retried after the
-    closure was cancelled does nothing.
+    closure was cancelled only undoes what an earlier one left.
     """
+    from .erased_subjects import _account
+
+    user_id = _account(user_id)
     sub = _provider_subscription_of(user_id)
     if sub is None:
         return
     if _cancelled_since(user_id, started_ms):
-        logger.info("subscription row %s: that closure is already cancelled", sub.pk)
+        _undo_unrecorded(sub, user_id, started_ms)
         return
     _note(ProviderGrant.SCOPE_CLOSURE_OPEN, user_id)
     ours = []
@@ -285,10 +380,16 @@ def closure_started(user_id, started_ms: Optional[int] = None) -> None:
         ours.append(True)
         _record(ProviderGrant.SCOPE_CLOSURE_RENEWAL_OFF, sub.stripe_subscription_id)
 
-    state, sent = _stop(
+    state, sent, measured = _stop(
         sub, "CLOSURE_SUBSCRIPTION_CANCEL", before_period_end=before_period_end
     )
-    if not sent:
+    if state == ENDING and not ours and not _renewal_off(sub).exists():
+        whose = _whose_ending(sub, measured, started_ms)
+        if whose == CLOSURE:
+            before_period_end()
+        elif whose == UNKNOWN:
+            _record(ProviderGrant.SCOPE_CLOSURE_RENEWAL_UNKNOWN, sub.stripe_subscription_id)
+    if not sent and not ours:
         return
     _write(sub, _stopped_fields(sub, state))
     logger.info("subscription row %s: %s after an account closure", sub.pk, state)
@@ -297,8 +398,36 @@ def closure_started(user_id, started_ms: Optional[int] = None) -> None:
         _resume(sub)
 
 
+def _undo_unrecorded(sub: Subscription, user_id, started_ms: Optional[int]) -> None:
+    """The closure is already cancelled: did a lost delivery turn the renewal off?"""
+    from .services import MEASURED, MISSING
+
+    if _renewal_off(sub).exists():
+        _resume(sub)
+        return
+    measured = _measure(sub, "the provider resume")
+    if measured.outcome == MISSING or (
+        measured.outcome == MEASURED and (not measured.is_live or measured.is_renewing)
+    ):
+        logger.info("subscription row %s: that closure is already cancelled", sub.pk)
+        return
+    until_ms = min(
+        ms for ms in _cancellation_moments(user_id) if ms >= started_ms
+    )
+    whose = _whose_ending(sub, measured, started_ms, until_ms)
+    if whose == CLOSURE:
+        _record(ProviderGrant.SCOPE_CLOSURE_RENEWAL_OFF, sub.stripe_subscription_id)
+        _resume(sub)
+    elif whose == UNKNOWN:
+        _tell_unknown(sub)
+
+
 def closure_cancelled(user_id, cancelled_at: datetime) -> None:
     """Undo what :func:`closure_started` did. Idempotent; raises to be retried."""
+    from .erased_subjects import _account
+    from .services import MEASURED, MISSING
+
+    user_id = _account(user_id)
     _forget_notes(user_id, ProviderGrant.SCOPE_CLOSURE_OPEN)
     sub = _provider_subscription_of(user_id)
     if sub is None:
@@ -307,6 +436,13 @@ def closure_cancelled(user_id, cancelled_at: datetime) -> None:
     _record(ProviderGrant.SCOPE_CLOSURE_CANCELLED, moment)
     if _renewal_off(sub).exists():
         _resume(sub)
+    elif _renewal_unknown(sub).exists():
+        measured = _measure(sub, "the provider resume")
+        if measured.outcome != MISSING and not (
+            measured.outcome == MEASURED and (not measured.is_live or measured.is_renewing)
+        ):
+            _tell_unknown(sub)
+    _renewal_unknown(sub).delete()
 
 
 def _resume(sub: Subscription) -> None:
@@ -340,8 +476,7 @@ def _resume(sub: Subscription) -> None:
             _renewal_off(sub).delete()
             return
         except Exception as exc:  # noqa: BLE001 — any failure means "not confirmed"
-            logger.warning("provider resume failed", exc_info=True)
-            raise _pending(sub.pk, what, type(exc).__name__) from None
+            raise _pending(sub.pk, what, _name(exc)) from None
     _write(sub, {"cancel_at_period_end": False, "cancelled_at": None})
     _renewal_off(sub).delete()
     logger.info("subscription row %s renews again: the closure was cancelled", sub.pk)
@@ -363,56 +498,129 @@ class Stopped:
 
 
 def stop_charges_for_erasure(user_id) -> tuple[dict, dict]:
-    """End the subscription and expire the open checkouts of an account.
+    """End every subscription and expire the open checkouts of an account.
 
-    Returns ``({subscription row pk: Stopped}, {session row pk: session id})``.
-    Both are attempted before the first failure is raised: a checkout that
-    cannot be expired must not keep the subscription charging.
+    Returns ``({row pk: Stopped}, {session row pk: session id})``. A row is a
+    ``Subscription``, or the record of one that has none. All are attempted
+    before the first failure is raised: one that cannot be stopped must not
+    keep another charging.
     """
-    failure, stopped, sessions = None, {}, {}
-    try:
-        stopped = stop_subscriptions_for_erasure(user_id)
-    except SubscriptionCancelPending as exc:
-        failure = exc
-    try:
-        sessions = _expire_checkouts(user_id)
-    except SubscriptionCancelPending as exc:
-        failure = failure or exc
-    if failure is not None:
-        raise failure
+    failures, stopped, sessions = [], {}, {}
+    rows, others = _subscriptions_of(user_id)
+    for sub in [*rows, *others]:
+        # A row without a provider subscription id costs no provider call. The
+        # provider is asked whatever the local status says.
+        state = None
+        try:
+            if sub.stripe_subscription_id:
+                state = _stop(sub, "ERASURE_SUBSCRIPTION_CANCEL")[0]
+        except SubscriptionCancelPending as exc:
+            failures.append(exc)
+            continue
+        stopped[sub.pk] = Stopped(sub.stripe_subscription_id, sub.stripe_customer_id, state)
+    known = {sub.stripe_customer_id for sub in [*rows, *others] if sub.stripe_customer_id}
+    customer = next(iter(sorted(known)), None)
+    for row, session_id in _sessions_of(user_id):
+        try:
+            _expire_checkout(row.pk, session_id, customer)
+        except SubscriptionCancelPending as exc:
+            failures.append(exc)
+            continue
+        sessions[row.pk] = session_id
+    failures += _stop_unowned_duplicates(user_id, known)
+    if failures:
+        raise failures[0]
     return stopped, sessions
 
 
-def _expire_checkouts(user_id) -> dict:
-    """Make every recorded open session unpayable: ``{row pk: session id}``.
+def _subscriptions_of(user_id) -> tuple[list, list]:
+    from .account_links import subscriptions
 
-    One that is paid or being paid holds the erasure: its own event is still to
-    come, records the subscription and removes the row, and the retry ends it.
+    rows, others = subscriptions(user_id)
+    return rows, [RowlessSubscription(pk, ref, cus) for ref, (pk, cus) in others.items()]
+
+
+def _sessions_of(user_id) -> list:
+    """``[(row, session id)]``. One past its lifetime too: it may have been paid."""
+    from .account_links import session_rows
+
+    return [
+        (row, row.external_id.split(":", 1)[1])
+        for row in session_rows(user_id).order_by("created_at", "pk")
+    ]
+
+
+def _stop_unowned_duplicates(user_id, customers: set) -> list:
+    """Settle the recorded duplicates that no local row attributes to anybody.
+
+    The provider's object says whose one is. The account's own is ended like
+    its other subscriptions; one that names nobody known here gets the cancel at
+    its period end it is on record for; another account's is left alone. Returns
+    the failures.
     """
-    from .services import _checkout_session_rows
-
-    customer = Subscription.objects.filter(user_id=user_id).values_list(
-        "stripe_customer_id", flat=True
-    ).first()
-    done = {}
-    for row in _checkout_session_rows(user_id).order_by("created_at", "pk"):
-        session_id = row.external_id.split(":", 1)[1]
-        if not _session_is_over(row):
-            _expire_checkout(row.pk, session_id, customer)
-        done[row.pk] = session_id
-    return done
-
-
-def _session_is_over(row: ProviderGrant) -> bool:
-    """Past its lifetime: the provider has expired it."""
-    from .services import _package_session_row_lifetime, _plan_checkout_row_lifetime
-
-    lifetime = (
-        _package_session_row_lifetime()
-        if row.scope == ProviderGrant.SCOPE_PACKAGE_CHECKOUT_SESSION
-        else _plan_checkout_row_lifetime()
+    from . import account_links
+    from .erased_subjects import _user_exists, object_digest
+    from .services import (
+        MEASURED,
+        MISSING,
+        UNAVAILABLE,
+        _confirm_loser_cancelled,
+        _duplicate_owner,
+        _provider_id,
+        _read_provider_subscription,
+        _unsettled_duplicate_subscriptions,
     )
-    return row.created_at <= timezone.now() - lifetime
+
+    mine = set(account_links.subscriptions(user_id)[1])
+    users, failures = set(account_links.account_ids(user_id)), []
+    for loser in list(_unsettled_duplicate_subscriptions()):
+        if loser in mine or account_links.is_linked(loser) or _duplicate_owner(loser, {}):
+            continue
+        pk = _records(ProviderGrant.SCOPE_DUPLICATE_SUBSCRIPTION).get(external_id=loser).pk
+        measured = _read_provider_subscription(loser, bounded=True)
+        if measured.outcome == UNAVAILABLE:
+            failures.append(_pending(
+                pk, "the owner of a duplicate subscription", "the provider could not be read"
+            ))
+            continue
+        if measured.outcome == MISSING:
+            continue
+        obj = (measured.subscription or {}) if measured.outcome == MEASURED else {}
+        named = str((obj.get("metadata") or {}).get("user_id") or "")
+        customer = _provider_id(obj.get("customer"))
+        own = named in users or (customer and customer in customers)
+        if not own and (
+            named and _user_exists(named)
+            or customer and Subscription.objects.filter(
+                stripe_customer_id=customer, user__isnull=False
+            ).exists()
+        ):
+            continue
+        try:
+            _stop(
+                RowlessSubscription(pk, loser, customer), "ERASURE_SUBSCRIPTION_CANCEL",
+                at_period_end=None if own else True,
+            )
+        except SubscriptionCancelPending as exc:
+            failures.append(exc)
+            continue
+        if own:
+            _record(ProviderGrant.SCOPE_ERASED_OBJECT, object_digest(loser))
+        _confirm_loser_cancelled(loser)
+    return failures
+
+
+def require_nothing_new(user_id, stopped: dict) -> None:
+    """Raise when a subscription appeared since *stopped* was measured."""
+    rows, others = _subscriptions_of(user_id)
+    for sub in [*rows, *others]:
+        if sub.pk not in stopped:
+            raise _pending(sub.pk, "the provider cancel", "it was recorded meanwhile")
+
+
+def still_ending(stopped: dict) -> set:
+    """The provider ids of subscriptions that end only at their period end."""
+    return {s.subscription_id for s in stopped.values() if s.state == ENDING}
 
 
 def _ask_to_expire(session_id: str) -> str:
@@ -439,6 +647,8 @@ def _expire_checkout(row_pk, session_id: str, customer_id: Optional[str]) -> Non
         CHECKOUT_OPEN,
     )
 
+    from .services import _checkout_is_applied
+
     what = "the checkout expiry"
     try:
         try:
@@ -452,21 +662,26 @@ def _expire_checkout(row_pk, session_id: str, customer_id: Optional[str]) -> Non
         )
         return
     except Exception as exc:  # noqa: BLE001 — any failure means "not confirmed"
-        logger.warning("provider checkout expiry failed", exc_info=True)
-        raise _pending(row_pk, what, type(exc).__name__) from None
+        raise _pending(row_pk, what, _name(exc)) from None
     if answer == CHECKOUT_MISSING:
         _confirm_missing(row_pk, session_id, customer_id, what)
     elif answer == CHECKOUT_OPEN:
         raise _pending(row_pk, what, "it is open and the payment provider cannot expire it")
     elif answer not in (CHECKOUT_EXPIRED, CHECKOUT_ALREADY_EXPIRED):
-        raise _pending(row_pk, what, "the session is paid or being paid")
+        if _checkout_is_applied(session_id):
+            return
+        raise _pending(
+            row_pk, what,
+            "the session is paid or being paid and its event is not applied yet; if it "
+            "does not come, send it again from the provider",
+        )
 
 
 def forget_checkouts(user_id, sessions: dict) -> None:
     """Delete the records of expired sessions; a newer one holds the erasure."""
-    from .services import _checkout_session_rows
+    from .account_links import session_rows
 
-    rows = _checkout_session_rows(user_id)
+    rows = ProviderGrant.objects.filter(pk__in=session_rows(user_id).values("pk"))
     newer = rows.exclude(pk__in=list(sessions)).values_list("pk", flat=True).first()
     if newer is not None:
         raise _pending(newer, "the checkout expiry", "it was opened meanwhile")
@@ -490,6 +705,7 @@ class HeldRow:
     owner: str
     waits: bool
     provider: str = "not asked"
+    unread: bool = False
     action: Optional[str] = None
     refusal: str = ""
 
@@ -500,6 +716,11 @@ class HeldRow:
             ErasureRelease.ACTION_EXPIRE:
                 "expire this checkout session at the provider and record it",
         }.get(self.action, f"do nothing: {self.refusal}")
+        if self.unread and self.action == ErasureRelease.ACTION_RELEASE:
+            about += (
+                ". The library cannot see whether it still charges: end it at the "
+                "provider first"
+            )
         return [
             f"row: {self.row_id} ({self.kind})",
             f"owner: {self.owner}",
@@ -508,22 +729,52 @@ class HeldRow:
         ]
 
 
+def _linked_owner(row_pk) -> Optional[str]:
+    """The digest of the account a detached ``Subscription`` row belongs to."""
+    link = _records(ProviderGrant.SCOPE_ACCOUNT_ROW).filter(
+        external_id__endswith=f":subscription:{row_pk}"
+    ).first()
+    return link.external_id.split(":", 1)[0] if link is not None else None
+
+
+def _survivor_of(user_id) -> Optional[str]:
+    link = _records(ProviderGrant.SCOPE_ACCOUNT_MERGED).filter(
+        external_id__endswith=f":{user_id}"
+    ).first()
+    return link.external_id.split(":", 1)[0] if link is not None else None
+
+
 def _held_row(row_pk) -> HeldRow:
+    from .erased_subjects import account_digest
     from .services import _checkout_session_rows
 
+    kind, ref, digest = "subscription", "", None
     sub = Subscription.objects.filter(pk=row_pk).first()
-    if sub is not None and sub.stripe_subscription_id and sub.user_id:
-        kind, ref, user_id = "subscription", sub.stripe_subscription_id, sub.user_id
+    if sub is not None and sub.stripe_subscription_id:
+        ref = sub.stripe_subscription_id
+        if sub.user_id:
+            digest = account_digest(sub.user_id)
+        else:
+            digest = _linked_owner(sub.pk)
     else:
         row = ProviderGrant.objects.filter(
             pk=row_pk, provider=ProviderGrant.PROVIDER_LOCAL
         ).first()
-        user_id, _, ref = row.external_id.partition(":") if row is not None else ("", "", "")
-        if not ref or not _checkout_session_rows(user_id).filter(pk=row_pk).exists():
+        owner, _, ref = row.external_id.partition(":") if row is not None else ("", "", "")
+        if row is not None and row.scope == ProviderGrant.SCOPE_ACCOUNT_SUBSCRIPTION:
+            digest = owner
+            sub = Subscription.objects.filter(pk__in=[
+                link.rsplit(":", 1)[1] for link in _records(ProviderGrant.SCOPE_ACCOUNT_ROW)
+                .filter(external_id__startswith=f"{digest}:subscription:")
+                .values_list("external_id", flat=True)
+            ]).first()
+        elif ref and _checkout_session_rows(owner).filter(pk=row_pk).exists():
+            kind = "checkout session"
+            digest = _survivor_of(owner) or account_digest(owner)
+            sub = Subscription.objects.filter(user_id=owner).first()
+        else:
             raise ValueError(f"row {row_pk} is no subscription or checkout session on record")
-        kind = "checkout session"
-        sub = Subscription.objects.filter(user_id=user_id).first()
-    state = _waiting_state(user_id, sub)
+    state = _waiting_state(digest, sub)
     own_row = f"subscription row {sub.pk} ({sub.status})" if sub is not None else (
         "no subscription row"
     )
@@ -535,16 +786,12 @@ def _held_row(row_pk) -> HeldRow:
     )
 
 
-def _waiting_state(user_id, sub: Optional[Subscription]) -> Optional[str]:
-    from .erased_subjects import account_digest
-
-    notes = ProviderGrant.objects.filter(provider=ProviderGrant.PROVIDER_LOCAL)
+def _waiting_state(digest: Optional[str], sub: Optional[Subscription]) -> Optional[str]:
     for scope, state in (
         (ProviderGrant.SCOPE_ERASURE_WAITING, "an erasure is waiting"),
         (ProviderGrant.SCOPE_CLOSURE_OPEN, "its closure has started"),
     ):
-        found = notes.filter(scope=scope)
-        if found.exists() and found.filter(external_id=account_digest(user_id)).exists():
+        if digest and _records(scope).filter(external_id=digest).exists():
             return state
     if sub is not None and sub.stripe_subscription_id and _renewal_off(sub).exists():
         return "its closure was cancelled and the renewal is still off"
@@ -557,7 +804,7 @@ def _denied(held: HeldRow) -> None:
         known = _known_customer(held.customer_id)
     except Exception as exc:  # noqa: BLE001 — not an answer
         held.provider = "has no such object; the customer could not be read"
-        held.refusal = f"the customer read failed ({type(exc).__name__}); try again"
+        held.refusal = f"the customer read failed ({_name(exc)}); try again"
         return
     if known:
         held.provider = "has no such object and knows the customer"
@@ -579,7 +826,7 @@ def _examine_subscription(held: HeldRow) -> None:
         held.provider = "could not be read"
         held.refusal = "the provider did not answer; try again"
     elif measured.outcome == UNSUPPORTED:
-        held.provider = "cannot read a subscription"
+        held.provider, held.unread = "cannot read a subscription", True
         provider = type(get_provider())
         if all(
             getattr(provider, name) is not getattr(PaymentProvider, name)
@@ -604,11 +851,11 @@ def _examine_session(held: HeldRow, expire: bool) -> None:
     try:
         state = _ask_state(held.ref)
     except NotImplementedError:
-        held.provider = "cannot read a checkout session"
+        held.provider, held.unread = "cannot read a checkout session", True
         held.action = ErasureRelease.ACTION_RELEASE
     except Exception as exc:  # noqa: BLE001 — not an answer
         held.provider = "could not be read"
-        held.refusal = f"the provider did not answer ({type(exc).__name__}); try again"
+        held.refusal = f"the provider did not answer ({_name(exc)}); try again"
     else:
         if state == CHECKOUT_MISSING:
             _denied(held)
@@ -667,7 +914,7 @@ def release_held_erasure(
         try:
             answer = _ask_to_expire(held.ref)
         except Exception as exc:  # noqa: BLE001 — not confirmed
-            raise ValueError(f"the expiry is not confirmed ({type(exc).__name__})") from None
+            raise ValueError(f"the expiry is not confirmed ({_name(exc)})") from None
         if answer not in (CHECKOUT_EXPIRED, CHECKOUT_ALREADY_EXPIRED):
             raise ValueError("the session is paid or gone; run the command again")
     release, created = ErasureRelease.objects.get_or_create(
@@ -678,23 +925,6 @@ def release_held_erasure(
         "row %s: %s by actor %s (%s)", held.row_id, held.action, actor_id, release.pk
     )
     return release, created
-
-
-def stop_subscriptions_for_erasure(user_id) -> dict:
-    """End the user's provider subscription: ``{row pk: Stopped}``.
-
-    A row without a provider subscription id costs no provider call. The
-    provider is asked whatever the local status says.
-    """
-    stopped = {}
-    for sub in Subscription.objects.filter(user_id=user_id):
-        state = None
-        if sub.stripe_subscription_id:
-            state, _sent = _stop(sub, "ERASURE_SUBSCRIPTION_CANCEL")
-        stopped[sub.pk] = Stopped(
-            sub.stripe_subscription_id, sub.stripe_customer_id, state
-        )
-    return stopped
 
 
 def detach_erased_subscription(sub: Subscription, stopped: dict, pseudonym: str) -> None:
@@ -712,6 +942,7 @@ def detach_erased_subscription(sub: Subscription, stopped: dict, pseudonym: str)
     if sub.stripe_subscription_id:
         fields.update(_stopped_fields(sub, seen.state))
         _renewal_off(sub).delete()
+        _renewal_unknown(sub).delete()
         fields["stripe_subscription_id"] = ""
     if sub.stripe_customer_id:
         fields["stripe_customer_id"] = ""
@@ -780,6 +1011,7 @@ __all__ = [
     "forget_waiting",
     "note_waiting",
     "release_held_erasure",
+    "require_nothing_new",
+    "still_ending",
     "stop_charges_for_erasure",
-    "stop_subscriptions_for_erasure",
 ]

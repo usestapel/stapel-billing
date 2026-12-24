@@ -1283,6 +1283,7 @@ written:
 | a `Wallet` row | a `Subscription` row | the merge-versus-webhook cycle |
 | a `CreditLot` or `CreditDebt` row | a `Wallet` row | the wallet lock is what serialises lots |
 | a `ProviderGrant` of scope `invoice`, `checkout_session` or `plan_checkout` | a `Subscription` row | these claims are taken under the subscription lock |
+| any of these rows | the account's advisory lock (`account_links.lock_accounts`) | an erasure takes it exclusively, a webhook and a merge shared, before the first row |
 | anything else of this lane | the `StripeWebhookEvent` row of the event being handled | it is taken first (`apply_stored_event`) |
 
 Everything not listed is allowed, in particular wallet → grant for the
@@ -1551,14 +1552,17 @@ request then finds its lease gone in phase 3, expires the session it
 created and answers `checkout_in_progress` without its URL.
 
 `checkout.session.completed` of a plan deletes that session's row (the
-grant never depends on it). A user's next plan checkout deletes their
-session rows past the lifetime and their stale lease; `erase_subject`
-deletes the user's rows of both scopes. Rows of a user who never checks
-out again (at most a lease and a few session rows each):
-`services._drop_abandoned_plan_checkout_rows()` deletes them in one
-DELETE, run hourly by `tasks.settle_plan_checkouts` (beat entry
-`billing-settle-plan-checkouts`) after its duplicate retries: two queries
-when there is nothing to do, on a host that sells no plans too.
+grant never depends on it). A user's next plan checkout deletes their stale
+lease and leaves session rows past the lifetime alone; `erase_subject`
+deletes the user's rows of both scopes. The rest is done by
+`services._drop_abandoned_plan_checkout_rows()`, run hourly by
+`tasks.settle_plan_checkouts` (beat entry `billing-settle-plan-checkouts`)
+after its duplicate retries. It deletes stale leases, and asks the provider
+(`checkout_session_state`, at most 200 per run) about sessions past the
+lifetime: an expired or applied one goes; a paid one without an applied event
+stays and is counted in an ERROR line, because an erasure has to know of it;
+one the provider does not know, or cannot read, goes after 30 days. Three
+queries when there is nothing to do, on a host that sells no plans too.
 
 **Transactions.** `CheckoutView` opts out of `ATOMIC_REQUESTS` (its own
 `as_view`, like `StripeWebhookView`). Called inside a caller's transaction
@@ -1599,7 +1603,7 @@ a 4xx refusal (other than 401, 403, 409, 429) is measured with
   user id): not expired by the next checkout;
 - a session completed while its row stays (its webhook not yet delivered,
   or handled by an older release): the user's next plan checkouts answer
-  `checkout_in_progress` until the webhook deletes the row, at most the
+  `checkout_in_progress` until the webhook deletes the row, at most for the
   session lifetime plus 10 minutes;
 - a request slower than `CHECKOUT_LEASE_SECONDS`, or one whose provider
   answer was lost, leaves a provider session whose URL nobody received;
@@ -1938,7 +1942,28 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
   `package_checkout_session`). No answer, or a session that is paid or being
   paid, holds the erasure; the session's own event then records the
   subscription, and the retry ends it. A failed step does not keep the other
-  from being tried. A session past its lifetime is not asked about.
+  from being tried. A session past its lifetime is asked about too: it may have
+  been paid and its event lost. One whose payment is applied (a
+  `checkout_session` claim) does not hold.
+- **Every subscription known to be the account's is ended**
+  (`account_links.py`): its row; the subscriptions its stored events, parked
+  periods and ledger rows name; recorded duplicates; the row of an account
+  merged into it, and a row whose user was deleted first. What the user id no
+  longer finds is linked by `ProviderGrant` rows of scopes `account_row`,
+  `account_merged` and `account_subscription` under a digest of the user id,
+  written at the merge, before the user is deleted (`pre_delete`), with a
+  duplicate, and when the erasure is requested. One that another user's row
+  names, or that a stored event says has ended, is not asked about. A duplicate
+  that nothing here attributes is read at the provider; another account's is
+  left alone, one that names nobody gets its cancel at the period end.
+- **A closure that crashed.** The record that the closure turned the renewal
+  off can be rolled back after the provider answered. The retry then goes by
+  the time of the cancel (`canceled_at`, else the local `cancelled_at`): since
+  the closure started it was the closure's; more than two minutes before, the
+  customer's; otherwise a cancelled closure logs an ERROR line for a person.
+- **Logs.** A step that waits logs the row, the kind of failure and the HTTP
+  status; the provider's message and the traceback may hold ids and are left
+  out.
 - **The calls are short.** Core runs an erasure inside a database
   transaction, and its outbox relay runs handlers while it holds the rows of
   the batch. This module locks no row of its own before the provider has
@@ -1975,8 +2000,11 @@ decides before it stores anything:
 - It applies to every event type, handled or not.
 - A new customer's `customer.subscription.created` may still precede the
   checkout: it names an existing user, or nobody, and its period is parked.
-- The view asks again after its last write, and the erasure sweeps once more
-  after its commit, so an event that crosses an erasure is removed as well.
+- An erasure and the webhooks of the same account exclude each other
+  (`account_links.lock_accounts`, an advisory lock per account on PostgreSQL;
+  SQLite has one writer): the handler either has committed and is erased, or
+  waits and then finds the digests before it writes. An event row stored
+  meanwhile is removed by the view's second look or the erasure's sweep.
   A row that was already stored keeps its event id with an erased payload.
 - The digests are HMAC-SHA256 under a random salt stored in the database
   (`ErasureSalt`, one row), so rotating `SECRET_KEY` loses none. The first
