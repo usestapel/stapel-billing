@@ -136,8 +136,8 @@ BILLING_ERRORS = {
 #     re-delivered Stripe event is a benign idempotency signal the service
 #     already no-ops; fix_input would falsely flag a field. retry marks it as
 #     transient/safe (the actual handler returns 200 for duplicates).
-#   * 409 subscription_not_paid → verify, NOT the heuristic's fix_input. There
-#     is no input: the cancel endpoint takes no body. The client asked to
+#   * 409 subscription_not_paid → verify, NOT the heuristic's fix_input. No
+#     field of the request is at fault. The client asked to
 #     cancel something that is not there, which means its copy of the
 #     subscription disagrees with the server's — re-read GET /subscription and
 #     render from `is_paid`. `verify` is the "your state is stale, go look

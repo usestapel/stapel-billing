@@ -188,6 +188,28 @@ def test_required_without_a_reason_is_refused(authed_client, sub, provider, sett
 
 
 @pytest.mark.django_db
+def test_an_optional_survey_refuses_a_comment_without_a_reason(
+    authed_client, sub, provider, settings
+):
+    survey_on(settings)
+    assert error_of(post(authed_client, {"comment": "why not"})) == (
+        REQUIRED_KEY, {"reasons": DEFAULT_REASONS})
+    assert_nothing_happened(sub, provider)
+
+
+@pytest.mark.django_db
+def test_the_answer_is_trimmed_whatever_the_serializer_does(user, provider, settings):
+    """A host may swap the request serializer for one that keeps whitespace."""
+    from stapel_billing.cancellation import accept_answer, survey_config
+    from stapel_billing.dto import SubscriptionCancelRequest
+
+    survey_on(settings)
+    answer = accept_answer(user, SubscriptionCancelRequest(
+        reason=" quality ", comment="\n slow \t", idempotency_key=" k "), survey_config())
+    assert (answer.reason, answer.comment, answer.idempotency_key) == ("quality", "slow", "k")
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("required", [True, False])
 def test_an_unknown_reason_is_refused(authed_client, sub, provider, settings, required):
     survey_on(settings, required=required, CANCEL_SURVEY_REASONS=["b_code", "a_code"])
