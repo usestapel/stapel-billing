@@ -1733,7 +1733,7 @@ class AcmeProvider(PaymentProvider):
 STAPEL_BILLING = {"PAYMENT_PROVIDER": "myproject.billing.AcmeProvider"}
 ```
 
-ABC contract (all abstract, all must be implemented):
+ABC contract (the first four are abstract and must be implemented):
 
 | Method | Signature | Contract |
 |---|---|---|
@@ -1741,6 +1741,8 @@ ABC contract (all abstract, all must be implemented):
 | `create_portal_session` | `(*, customer_id, return_url) -> str` | Self-service billing portal URL. |
 | `cancel_subscription` | `(subscription_id) -> None` | Cancel at period end. No-op when unconfigured; **must raise** on failed remote call (callers refuse to mark cancelled locally otherwise). |
 | `verify_webhook` | `(payload: bytes, signature: str) -> dict` | Parse + verify an incoming webhook; raises `ValueError` on bad signature / unconfigured provider. |
+| `cancel_subscription_now` | `(subscription_id) -> None` | Optional; default `NotImplementedError`. End it immediately. Returning means the provider confirmed it is ended, was already ended or does not exist; safe to repeat. Without it an erasure of a subscribed account waits (see Erasure). |
+| `resume_subscription` | `(subscription_id) -> None` | Optional; default `NotImplementedError`. Undo `cancel_subscription` before the period ends; safe to repeat. |
 
 Providers must read credentials lazily (at call time, via `billing_settings`), never at
 import — see `StripeProvider.api_key` / `.webhook_secret` properties for the pattern.
@@ -1808,9 +1810,8 @@ exactly rather than for the whole app (`gdpr.W012`):
 | `gdpr.owner.probe` | core, via `register_gdpr_owner` | Answer `gdpr.owner.alive` — from the same module as the erasure, which is what makes it evidence |
 | `user.deleted` | core, via `register_gdpr_owner` | DEPRECATED account signal, routed through the same `erase_subject("account", …)` |
 | `user.merged` | `handle_user_merged` | The other half of an account's life cycle (stapel-auth 0.30.0), routed through `services.merge_wallets`. **Merge policy: the credits MOVE and the ledger says so** — the merged wallet's lots move (never a summed integer: a lot carries its own expiry, and adding two balances would turn an expiring bundle into non-expiring cash), transactions/holds/debts follow, ONE explicit `ADJUSTMENT` row on the survivor explains the balance change, and the merged wallet is closed at zero with a `merged_into` stamp. **Exactly once**: the row carries a deterministic key derived from the pair of ids (`services.merge_idempotency_key`), so a redelivery credits nothing. Answering only `user.deleted` is `stapel_core.lifecycle.E001` |
-
-(`schemas/consumes/user.deletion_initiated.json` is declared, but `actions.py` does not
-subscribe to it.)
+| `user.deletion_initiated` | `handle_deletion_initiated` | The closing account's provider subscription is stopped as `CLOSURE_SUBSCRIPTION_CANCEL` says (default: it does not renew). Raises until the provider confirmed, so the event is delivered again |
+| `user.deletion_cancelled` | `handle_deletion_cancelled` | A renewal the closure turned off is turned on again; one the customer had turned off stays off |
 
 **Functions provided** (`entitlements.py`, registered in `apps.ready()`; payload
 contracts in `schemas/functions/`):
@@ -1875,6 +1876,39 @@ polish: the 0.8.x provider ran `update(user_id=None)` against a NOT NULL column 
 bare `except Exception: pass`, so it raised on every wallet and reported success; and a
 `CASCADE` from the auth user row hit `Transaction.wallet`'s `PROTECT` and raised
 `ProtectedError`, failing the account deletion on the very rows it was meant to preserve.
+
+### The subscription of a closing or erased account (`account_closure.py`)
+
+| When | What happens at the provider |
+|---|---|
+| `user.deletion_initiated` | `CLOSURE_SUBSCRIPTION_CANCEL`: `period_end` (default) or `immediate` |
+| `user.deletion_cancelled` | the renewal is turned on again, if the closure turned it off and the subscription has not ended |
+| erasure (`erase_subject`) | `ERASURE_SUBSCRIPTION_CANCEL`: `immediate` (default) or `period_end`, **before** the provider ids are blanked |
+
+- **An erasure waits for the provider.** Until the cancel is confirmed,
+  `erase_subject` raises `account_closure.SubscriptionCancelPending` before it
+  writes anything: no receipt leaves, the event is delivered again, and
+  stapel-gdpr shows the `billing` part as open (`manage.py
+  gdpr_stuck_erasures`, `gdpr.erasure.timeout`). An ERROR line names the
+  subscription row. A refusal, a timeout, an unreadable provider and an
+  adapter without `cancel_subscription_now` all wait.
+- **A repeat has no second effect.** Each attempt reads the subscription
+  first. One that has ended, or that the provider does not know, needs no
+  cancel; so does a retry after a cancel whose answer was lost.
+- **No provider subscription id, no provider call.** Such a row is detached
+  as before, and a NULL id stays NULL.
+- An erased row whose cancel was confirmed reads `status = "cancelled"` (with
+  `period_end`: `cancel_at_period_end = True`).
+- The records behind it are `ProviderGrant` rows of scopes `closure_renewal_off`
+  (the subscription id) and `closure_cancelled` (`"<user id>:<unix ms>"`);
+  the erasure deletes them.
+
+`manage.py billing_audit_closed_accounts` reads local rows only and writes
+nothing. For subscriptions without an owner or with an inactive one it counts:
+`looks live` (a provider id, and nothing says it stopped), `cannot be judged`
+(the id is blank: check at the provider), `renewal off`, `ended` and `no
+provider subscription recorded`. It lists the row keys of the first two. An
+inactive owner may be a suspended account rather than a closed one.
 
 ### Django signals
 

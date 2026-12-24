@@ -140,6 +140,7 @@ is still a query. Off by default; who counts as internal is
 ### Consumes
 | `user.deleted` | [schema](schemas/consumes/user.deleted.json) |
 | `user.deletion_initiated` | [schema](schemas/consumes/user.deletion_initiated.json) |
+| `user.deletion_cancelled` | [schema](schemas/consumes/user.deletion_cancelled.json) |
 
 This module also subscribes to **its own** `payment.completed`, `payment.failed`
 and `subscription.changed` — see `stapel_billing/notifications.py`. That is not

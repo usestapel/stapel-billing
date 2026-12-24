@@ -4277,6 +4277,15 @@ def measure_subscription(subscription_ref) -> SubscriptionMeasurement:
         return SubscriptionMeasurement(
             ref, UNAVAILABLE, error="not measured inside a database transaction"
         )
+    return _read_provider_subscription(ref)
+
+
+def _read_provider_subscription(ref: str) -> SubscriptionMeasurement:
+    """:func:`measure_subscription` for a caller that runs in a transaction.
+
+    An erasure does: core wraps it in one (``account_closure``). It calls
+    this before it locks or writes a row.
+    """
     try:
         obj = get_provider().fetch_subscription(ref)
     except NotImplementedError as exc:

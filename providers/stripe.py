@@ -297,6 +297,36 @@ class StripeProvider(PaymentProvider):
             return
         stripe.Subscription.modify(subscription_id, cancel_at_period_end=True)
 
+    def cancel_subscription_now(self, subscription_id: str) -> None:
+        """``DELETE /v1/subscriptions/{id}``: no proration, no final invoice.
+
+        Stripe ignores idempotency keys on a DELETE. A repeat is safe
+        without one: a canceled subscription answers 404, as an unknown one.
+        """
+        stripe = self._configured_stripe()
+        if not stripe:
+            self._refuse_unless_dev_placeholders_allowed("a subscription cancel")
+            return
+        if not subscription_id:
+            return
+        try:
+            answer = stripe.Subscription.cancel(subscription_id)
+        except Exception as exc:  # stripe.error.* — classified by status
+            if getattr(exc, "http_status", None) == 404:
+                return
+            raise
+        if answer["status"] != "canceled":
+            raise ProviderUnavailable(
+                f"the cancelled subscription is still {answer['status']!r}"
+            )
+
+    def resume_subscription(self, subscription_id: str) -> None:
+        stripe = self._configured_stripe()
+        if not stripe:
+            self._refuse_unless_dev_placeholders_allowed("a subscription resume")
+            return
+        stripe.Subscription.modify(subscription_id, cancel_at_period_end=False)
+
     def fetch_subscription(self, subscription_id: str) -> Optional[dict]:
         """Re-read a Stripe subscription. ``None`` when it no longer exists.
 

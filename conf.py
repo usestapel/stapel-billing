@@ -47,6 +47,13 @@ DEFAULTS = {
     "CHECKOUT_SUCCESS_URL": "",
     "CHECKOUT_CANCEL_URL": "",
     "PORTAL_RETURN_URL": "",
+    # How a closing account's subscription is stopped at the provider:
+    # "period_end" (no renewal; undone when the closure is cancelled) or
+    # "immediate". CLOSURE_ applies when the closure starts
+    # (user.deletion_initiated), ERASURE_ before an erasure blanks the
+    # provider ids. An unknown value is E116 and reads as the default.
+    "CLOSURE_SUBSCRIPTION_CANCEL": "period_end",
+    "ERASURE_SUBSCRIPTION_CANCEL": "immediate",
     # A plan checkout holds a per-user lease while it asks the provider for
     # a session; a lease older than this is taken for a crashed request's
     # and collected. One provider call can take up to ~242 s at
@@ -382,6 +389,17 @@ def hold_default_ttl_seconds() -> int:
     return max(seconds, 0)
 
 
+CANCEL_AT_PERIOD_END = "period_end"
+CANCEL_IMMEDIATELY = "immediate"
+CANCEL_TIMINGS = (CANCEL_AT_PERIOD_END, CANCEL_IMMEDIATELY)
+
+
+def subscription_cancel_timing(key: str) -> str:
+    """``CLOSURE_`` / ``ERASURE_SUBSCRIPTION_CANCEL``: one of :data:`CANCEL_TIMINGS`."""
+    value = str(getattr(billing_settings, key) or "").strip().lower()
+    return value if value in CANCEL_TIMINGS else DEFAULTS[key]
+
+
 def strict_checkout_reconciliation() -> bool:
     """``STRICT_CHECKOUT_RECONCILIATION`` as a bool (see :data:`_FALSY`)."""
     return _closed_unless_denied("STRICT_CHECKOUT_RECONCILIATION")
@@ -420,6 +438,7 @@ __all__ = [
     "allow_unknown_plan_slugs",
     "allow_unvalidated_redirect_urls",
     "strict_checkout_reconciliation",
+    "subscription_cancel_timing",
 ]
 
 

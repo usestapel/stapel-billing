@@ -56,7 +56,7 @@ class TestGDPRExport:
 
 @pytest.mark.django_db
 class TestGDPRDelete:
-    def test_delete_clears_stripe_ids(self, user):
+    def test_delete_clears_stripe_ids(self, user, provider_without_subscriptions):
         sub = Subscription.objects.create(
             user=user,
             plan="pro",

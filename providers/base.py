@@ -238,6 +238,31 @@ class PaymentProvider(ABC):
         no longer being billed.
         """
 
+    def cancel_subscription_now(self, subscription_id: str) -> None:
+        """End the provider-side subscription immediately, without a new charge.
+
+        Returning means the provider confirmed that the subscription is
+        ended, was already ended or does not exist. Anything else raises.
+        Must be safe to repeat: a caller that got no answer asks again
+        (with the provider's idempotency key if a repeat had an effect).
+
+        Not abstract: the default raises :class:`NotImplementedError`, and
+        an erasure then waits (``ERASURE_SUBSCRIPTION_CANCEL``).
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot end a subscription immediately."
+        )
+
+    def resume_subscription(self, subscription_id: str) -> None:
+        """Undo :meth:`cancel_subscription` before the period ends.
+
+        Must raise on a failed remote call and be safe to repeat. Not
+        abstract: a provider that cannot raises :class:`NotImplementedError`.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot resume a subscription."
+        )
+
     def fetch_subscription(self, subscription_id: str) -> Optional[dict]:
         """Re-read one provider subscription, as a plain dict.
 

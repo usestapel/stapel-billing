@@ -536,6 +536,23 @@ def check_plan_checkouts_are_settled(app_configs, **kwargs):
 
 
 @checks.register(checks.Tags.compatibility)
+def check_closure_cancel_settings(app_configs, **kwargs):
+    """E116: an unknown timing for the cancel of a closing account's subscription."""
+    from .conf import CANCEL_TIMINGS, DEFAULTS, billing_settings
+
+    return [
+        checks.Error(
+            f"STAPEL_BILLING['{key}'] is {getattr(billing_settings, key)!r}: "
+            f"expected one of {', '.join(map(repr, CANCEL_TIMINGS))}. "
+            f"{DEFAULTS[key]!r} is used.",
+            id="stapel_billing.E116",
+        )
+        for key in ("CLOSURE_SUBSCRIPTION_CANCEL", "ERASURE_SUBSCRIPTION_CANCEL")
+        if str(getattr(billing_settings, key) or "").strip().lower() not in CANCEL_TIMINGS
+    ]
+
+
+@checks.register(checks.Tags.compatibility)
 def check_requested_notification_types(app_configs, **kwargs):
     """W114: stapel-notifications here does not register a type billing requests.
 

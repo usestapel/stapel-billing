@@ -30,6 +30,9 @@ consumes is indistinguishable from an owner that emits nothing:
   answer for the other (``stapel_core.lifecycle.E001``). Routed through
   ``services.merge_wallets``, so the wallet's invariants have one
   implementation here too.
+* ``user.deletion_initiated`` / ``user.deletion_cancelled``: a closing
+  account's subscription stops renewing, and renews again when the closure
+  is cancelled (:mod:`stapel_billing.account_closure`).
 * ``payment.completed`` / ``payment.failed`` / ``subscription.changed`` /
   ``subscription.duplicate_detected`` — the receipt, the declined-card
   notice, the "your plan will not renew" notice and the "you had two
@@ -124,6 +127,43 @@ def handle_user_merged(event):
         counts["credits"], from_user_id, into_user_id, counts["credit_lots"],
         counts["transactions"], counts["credit_holds"], counts["credit_debts"],
     )
+
+
+@on_action("user.deletion_initiated")
+def handle_deletion_initiated(event):
+    """Stop the subscription of an account whose closure started.
+
+    Raises until the provider confirmed, so the bus delivers it again. See
+    :mod:`stapel_billing.account_closure`.
+    """
+    from .account_closure import closure_started
+
+    user_id = (event.payload or {}).get("user_id")
+    if not user_id:
+        logger.error(
+            "user.deletion_initiated without user_id: %s",
+            getattr(event, "event_id", "?"),
+        )
+        return
+    closure_started(user_id, getattr(event, "timestamp", None))
+
+
+@on_action("user.deletion_cancelled")
+def handle_deletion_cancelled(event):
+    """Turn the renewal back on when the closure that turned it off is cancelled."""
+    from .account_closure import closure_cancelled
+    from .notifications import _parse_moment
+
+    payload = event.payload or {}
+    user_id = payload.get("user_id")
+    cancelled_at = _parse_moment(payload.get("cancelled_at"))
+    if not user_id or cancelled_at is None:
+        logger.error(
+            "user.deletion_cancelled without user_id/cancelled_at: %s",
+            getattr(event, "event_id", "?"),
+        )
+        return
+    closure_cancelled(user_id, cancelled_at)
 
 
 # ─── Telling the payer ─────────────────────────────────────
@@ -587,6 +627,8 @@ def _request_owed_duplicate_notices(*, requested_before=None, dry_run: bool = Fa
 
 __all__ = [
     "handle_user_merged",
+    "handle_deletion_initiated",
+    "handle_deletion_cancelled",
     "handle_payment_completed_notification",
     "handle_payment_failed_notification",
     "handle_subscription_ending_notification",

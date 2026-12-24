@@ -105,7 +105,7 @@ def _totals(wallet_id):
 class TestEraseSubject:
     """Remove the person, keep the bill."""
 
-    def test_the_owner_ids_become_pseudonyms_and_the_rows_stay(self, user):
+    def test_the_owner_ids_become_pseudonyms_and_the_rows_stay(self, user, provider_without_subscriptions):
         wallet = _stocked(user)
         before = _totals(wallet.id)
         Subscription.objects.create(user=user, plan="pro",
@@ -183,7 +183,7 @@ class TestEraseSubject:
         assert "meeting_title" not in debt.metadata
         assert debt.credits_outstanding == 25  # the bill stays
 
-    def test_stripe_webhook_payloads_are_erased(self, user):
+    def test_stripe_webhook_payloads_are_erased(self, user, provider_without_subscriptions):
         """By volume the largest store of a person's PII here: a Stripe
         payload carries their email, address and card details."""
         Subscription.objects.create(user=user, plan="pro",

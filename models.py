@@ -822,6 +822,14 @@ class ProviderGrant(models.Model):
     #: completed or expired: ``external_id`` = ``"<user id>:<session id>"``.
     SCOPE_PLAN_CHECKOUT_SESSION = "plan_checkout_session"
 
+    #: A renewal turned off because the account is closing, not by the
+    #: customer (``account_closure``): ``external_id`` = the subscription.
+    #: Only such a renewal is turned on again when the closure is cancelled.
+    SCOPE_CLOSURE_RENEWAL_OFF = "closure_renewal_off"
+    #: A cancelled closure: ``external_id`` = ``"<user id>:<unix ms>"``. A
+    #: closure event older than it is not acted on.
+    SCOPE_CLOSURE_CANCELLED = "closure_cancelled"
+
     #: Rows written by this library about its own decisions, not about an
     #: object a provider issued (also used by SCOPE_PLAN_BUNDLE).
     PROVIDER_LOCAL = "local"

@@ -2,6 +2,63 @@
 
 ## [Unreleased]
 
+No migration.
+
+### Upgrade
+
+- Nothing to subscribe: the library itself now handles
+  `user.deletion_initiated` and `user.deletion_cancelled`. A service that
+  receives events through a bus consumer must consume both topics.
+- New settings, with these defaults:
+  - `CLOSURE_SUBSCRIPTION_CANCEL = "period_end"`: when an account closure
+    starts, the subscription stops renewing. `"immediate"` ends it at once,
+    which a cancelled closure cannot undo.
+  - `ERASURE_SUBSCRIPTION_CANCEL = "immediate"`: before an erasure blanks the
+    provider ids, the subscription is ended. `"period_end"` only turns the
+    renewal off.
+  Any other value fails `manage.py check` with `stapel_billing.E116`.
+- An erasure of a subscribed account now waits until the provider confirmed
+  the cancel, so the process that handles erasures needs a working payment
+  provider. With `PAYMENT_PROVIDER = None` or no provider key, an erasure
+  whose row still names a provider subscription waits.
+- Run `manage.py billing_audit_closed_accounts` once. Rows erased by 0.29.2
+  and earlier have no provider id left. Unless the row says the subscription
+  had stopped, the command counts it as `cannot be judged`, and it has to be
+  checked at the provider.
+- Third-party payment adapters that sell subscriptions implement
+  `cancel_subscription_now(subscription_id)` and, to undo a cancelled
+  closure, `resume_subscription(subscription_id)`. Without the first, the
+  erasure of a subscribed account waits (or set
+  `ERASURE_SUBSCRIPTION_CANCEL = "period_end"`); without the second, the
+  subscription ends at its period end and an ERROR line says so.
+
+### Fixed — an erased account's subscription is cancelled at the provider
+
+- `erase_subject` blanked the provider's customer and subscription ids and
+  left the subscription renewing. It now ends the subscription first. If the
+  provider refuses, times out or cannot be read, the erasure raises
+  `account_closure.SubscriptionCancelPending`: nothing is erased, no receipt
+  is sent, and the event is delivered again.
+- Every attempt reads the subscription before it acts, so a retry after a
+  lost answer sends no second cancel. A subscription that has already ended,
+  or that the provider does not know, counts as cancelled. A row without a
+  provider subscription id costs no provider call.
+- The erased row records the outcome (`status = "cancelled"`, or
+  `cancel_at_period_end` with `"period_end"`). A provider id that was never
+  recorded stays NULL instead of becoming `""`.
+- The erasure scrubs the webhook event rows before it locks the subscription
+  and wallet rows, as the lock order in `MODULE.md` requires.
+
+### Added
+
+- `user.deletion_initiated` stops the renewal; `user.deletion_cancelled`
+  turns it on again. A renewal the customer had turned off before the closure
+  stays off.
+- `manage.py billing_audit_closed_accounts`: a read-only report on the
+  subscriptions of closed and erased accounts, from local rows.
+- `PaymentProvider.cancel_subscription_now` and `resume_subscription`, both
+  optional and implemented by the Stripe provider.
+
 ## [0.29.2] — 2026-12-23
 
 No migration.

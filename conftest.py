@@ -191,6 +191,19 @@ def stripe_disabled(settings, monkeypatch):
 
 
 @pytest.fixture
+def provider_without_subscriptions(monkeypatch):
+    """A payment provider that knows none of the subscriptions it is asked about."""
+    from types import SimpleNamespace
+
+    from stapel_billing import services
+
+    monkeypatch.setattr(
+        services, "get_provider",
+        lambda: SimpleNamespace(fetch_subscription=lambda subscription_id: None),
+    )
+
+
+@pytest.fixture
 def stripe_placeholders_allowed(stripe_disabled, settings):
     """Unconfigured Stripe *plus* the explicit opt-in to dev placeholders.
 

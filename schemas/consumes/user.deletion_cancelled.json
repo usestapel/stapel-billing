@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "user.deletion_cancelled",
+  "description": "Account closure cancelled during the grace period. A subscription renewal this module turned off on user.deletion_initiated is turned on again.",
+  "type": "object",
+  "required": [
+    "user_id",
+    "cancelled_at"
+  ],
+  "properties": {
+    "user_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "cancelled_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "trigger": {
+      "type": "string",
+      "enum": [
+        "manual",
+        "inactivity",
+        "platform"
+      ]
+    }
+  },
+  "additionalProperties": false
+}

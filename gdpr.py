@@ -326,6 +326,11 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     so the wallet's pseudonymization is their erasure, and reporting a
     number for them would inflate a receipt with work that was not done.
 
+    A provider subscription is ended first (``ERASURE_SUBSCRIPTION_CANCEL``).
+    Until the provider confirms, this raises
+    :class:`~stapel_billing.account_closure.SubscriptionCancelPending` and
+    erases nothing: no receipt leaves, and the redelivery asks again.
+
     Idempotent: the wallet's ``user`` is NULL after the first run, so a
     redelivery matches nothing and receipts zeroes. ``workspace_id`` is
     accepted and ignored — an account request may carry it as a partition
@@ -334,6 +339,9 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     ``register_gdpr_owner`` drives this callable as
     ``erase(subject_type, subject_key, workspace_id)``.
     """
+    from django.db import transaction
+
+    from . import account_closure
     from .models import CreditDebt, CreditHold, Subscription, Transaction, Wallet
 
     key = str(subject_key) if subject_key is not None else ''
@@ -350,21 +358,21 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
         'payments': 0,
     }
 
-    customer_ids: list[str] = []
-    subscription_ids: list[str] = []
-    for sub in Subscription.objects.filter(user_id=key):
-        if sub.stripe_customer_id:
-            customer_ids.append(sub.stripe_customer_id)
-        if sub.stripe_subscription_id:
-            subscription_ids.append(sub.stripe_subscription_id)
-        sub.user = None
-        sub.user_pseudonym = pseudonymize(key)
-        sub.stripe_subscription_id = ''
-        sub.stripe_customer_id = ''
-        sub.save(update_fields=[
-            'user', 'user_pseudonym', 'stripe_subscription_id', 'stripe_customer_id',
-        ])
-        counts['subscriptions'] += 1
+    # Raises until the provider confirmed: nothing below runs before that.
+    stopped = account_closure.stop_subscriptions_for_erasure(key)
+
+    # Before any subscription or wallet row: the lock order of MODULE.md takes
+    # a webhook event row first.
+    counts['webhook_events'] = _scrub_webhook_payloads(
+        [s.customer_id for s in stopped.values() if s.customer_id],
+        [s.subscription_id for s in stopped.values() if s.subscription_id],
+    )
+    with transaction.atomic():
+        rows = Subscription.objects.select_for_update(no_key=True).filter(user_id=key)
+        for sub in rows:
+            account_closure.detach_erased_subscription(sub, stopped, pseudonymize(key))
+            counts['subscriptions'] += 1
+        account_closure.forget_closure_cancellations(key)
 
     # The plan checkout's lease and open-session rows name the user in their
     # external_id. They are bookkeeping of a checkout, not a record: deleted.
@@ -394,7 +402,6 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
             user=None, user_pseudonym=pseudonymize(key)
         )
 
-    counts['webhook_events'] = _scrub_webhook_payloads(customer_ids, subscription_ids)
     # Reference payments: the payer is detached, the payment (amounts,
     # references, provider ids, statuses) is the recipient's financial record.
     from .models import Payment
