@@ -27,8 +27,15 @@ New required member: `BillingCapabilities.cancel_survey` (`GET capabilities`).
   to be unavoidable disables cancellation in the portal configuration at the
   provider.
 - Behaviour change with the survey off too: a repeated
-  `POST subscription/cancel` of a subscription already set to end answers 200
-  without calling the provider again and keeps `cancelled_at`.
+  `POST subscription/cancel` of a subscription already set to end reads the
+  subscription at the provider (`fetch_subscription`) instead of sending the
+  cancel again. Set to end, ended or unknown there: 200, and `cancelled_at`
+  stays. Renewing there (a resume whose webhook was lost): it is cancelled
+  again and `cancelled_at` moves. Not readable: 502, nothing changes. A
+  provider class without `fetch_subscription`, and an unconfigured provider
+  under `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER`, therefore answer 502 to every
+  repeat; the first cancel is unaffected.
+- `POST subscription/cancel` is opted out of `ATOMIC_REQUESTS`.
 - A service that wants the answers consumes
   `subscription.cancellation_surveyed` and reads the comment with
   `billing.get_cancellation_survey`.
@@ -40,8 +47,8 @@ New required member: `BillingCapabilities.cancel_survey` (`GET capabilities`).
   `cancellation_reason_invalid`, `cancellation_comment_too_short`,
   `cancellation_comment_too_long`.
 - `CancellationSurvey` is written in the transaction that marks the
-  subscription, and only after the provider confirmed. The first answer wins.
-  Read-only in the admin.
+  subscription, and only after the provider confirmed. The first answer wins;
+  a repeat stores and announces nothing. Read-only in the admin.
 - Event `subscription.cancellation_surveyed`: `survey_id`, `user_id`, `plan`,
   `reason`, `has_comment`, `cancelled_at`; never the comment text.
 - comm Function `billing.get_cancellation_survey`.

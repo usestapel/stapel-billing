@@ -539,6 +539,21 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
     request_serializer_class = SubscriptionCancelRequestSerializer
     response_serializer_class = SubscriptionResponseSerializer
 
+    @classmethod
+    def as_view(cls, **initkwargs):
+        """Opted out of ``ATOMIC_REQUESTS`` on every database alias.
+
+        A repeated cancel measures the subscription, and the provider is
+        never asked inside a transaction.
+        """
+        from django.conf import settings as django_settings
+        from django.db import transaction as db_transaction
+
+        view = super().as_view(**initkwargs)
+        for alias in django_settings.DATABASES:
+            view = db_transaction.non_atomic_requests(using=alias)(view)
+        return view
+
     @extend_schema(
         description=(
             "Cancel the authenticated user's subscription at the provider. "
@@ -548,8 +563,10 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
             "runs to. Refused with `error.409.subscription_not_paid` when "
             "there is no paid subscription (`is_paid: false`) — the free "
             "plan is not a subscription and has nothing to cancel. "
-            "Repeating it is safe: a subscription already set to end "
-            "answers 200 again and changes nothing. The body is the "
+            "Repeating it is safe: a subscription already set to end is "
+            "re-read at the provider and answers 200 unchanged, is "
+            "cancelled again if it renews there, and answers 502 if it "
+            "cannot be read; the body is not read. The body is the "
             "cancellation survey that capabilities `cancel_survey` "
             "describes; it is ignored while the survey is off. An answer "
             "the survey does not accept is refused with 400 "
@@ -582,7 +599,7 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
             # plan was a cancellable thing.
             return StapelErrorResponse(409, ERR_409_SUBSCRIPTION_NOT_PAID)
         if sub.cancel_at_period_end:
-            return self._answer(sub)
+            return self._repeat(sub)
         survey = cancellation.survey_config()
         answer, known = None, set()
         if survey.enabled:
@@ -593,12 +610,36 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
                     request.user, ser.validated_data, survey
                 )
             except cancellation.CancelAlreadyDone:
-                return self._answer(sub)
+                return self._repeat(sub)
             except cancellation.CancelRefused as refused:
                 return StapelErrorResponse(
                     refused.status, refused.key, params=refused.params
                 )
             known = cancellation.answered_surveys(request.user)
+        return self._cancel(sub, answer, known)
+
+    def _repeat(self, sub):
+        """Answer a cancel that already succeeded once, as the provider has it.
+
+        The row alone is not evidence: after a resume at the provider whose
+        webhook was lost it still says "set to end" while the customer is
+        charged. The body is not judged and no survey is stored: the first
+        answer stays.
+        """
+        measured = services.measure_subscription(sub.stripe_subscription_id)
+        if measured.outcome not in (services.MEASURED, services.MISSING):
+            logger.error(
+                "repeated cancel: subscription %s not measured (%s)",
+                measured.subscription_id, measured.outcome,
+            )
+            return self._provider_failed()
+        if measured.is_renewing:
+            return self._cancel(sub, None, set())
+        if measured.outcome == services.MEASURED and not sub.cancel_at_period_end:
+            sub = cancellation.record_cancel(sub, None, set())
+        return self._answer(sub)
+
+    def _cancel(self, sub, answer, known):
         # `is_paid` guarantees a provider id, so this call is unconditional
         # now: there is no "cancel locally only" branch left to take.
         try:
@@ -609,10 +650,7 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
             # An unconfigured provider raises here too (it used to return
             # quietly, which produced exactly that lie).
             logger.exception("Provider subscription cancel failed")
-            return StapelResponse(  # noqa: R006
-                {"status": "error"},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
+            return self._provider_failed()
         # The provider cancels AT PERIOD END, so the local row must say the
         # same: the status stays whatever it was (the customer is still
         # entitled to the period they paid for) and the flag is what has
@@ -622,6 +660,12 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
         # confirms the same two fields a moment later; this write is so the
         # RESPONSE to the click already tells the truth.
         return self._answer(cancellation.record_cancel(sub, answer, known))
+
+    def _provider_failed(self):
+        return StapelResponse(  # noqa: R006
+            {"status": "error"},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
 
     def _answer(self, sub):
         response_cls = self.get_response_serializer_class()

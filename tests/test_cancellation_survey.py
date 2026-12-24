@@ -34,11 +34,20 @@ DEFAULT_REASONS = [
 ]
 
 
+RENEWING = {"id": "sub_1", "status": "active", "cancel_at_period_end": False}
+SET_TO_END = {**RENEWING, "cancel_at_period_end": True}
+ENDED = {**RENEWING, "status": "canceled"}
+
+
 class RecordingProvider(PaymentProvider):
-    """Records every cancel; can fail, or run a hook while it is answering."""
+    """Records every cancel and every read; can fail, or run a hook while it
+    is answering a cancel. ``state`` is its one subscription: None when it
+    knows none, an exception when the read fails."""
 
     name = "recording"
     cancelled: list = []
+    reads: list = []
+    state = None
     fail = False
     during = None
 
@@ -56,6 +65,14 @@ class RecordingProvider(PaymentProvider):
             hook()
         if cls.fail:
             raise RuntimeError("provider is down")
+        cls.state = SET_TO_END
+
+    def fetch_subscription(self, subscription_id):
+        cls = type(self)
+        cls.reads.append(subscription_id)
+        if isinstance(cls.state, Exception):
+            raise cls.state
+        return cls.state
 
     def verify_webhook(self, payload, signature):
         raise NotImplementedError
@@ -64,6 +81,8 @@ class RecordingProvider(PaymentProvider):
 @pytest.fixture
 def provider(settings):
     RecordingProvider.cancelled = []
+    RecordingProvider.reads = []
+    RecordingProvider.state = RENEWING
     RecordingProvider.fail = False
     RecordingProvider.during = None
     configure(settings)
@@ -379,6 +398,7 @@ def test_a_repeated_cancel_does_nothing_twice(authed_client, sub, provider):
     second = authed_client.post(URL)
     assert (second.status_code, second.content) == (200, first.content)
     assert provider.cancelled == ["sub_1"]
+    assert provider.reads == ["sub_1"]
 
 
 @pytest.mark.django_db
@@ -407,10 +427,131 @@ def test_a_cancel_set_elsewhere_stores_no_survey(authed_client, sub, provider, s
     stamp = timezone.now() - timedelta(days=1)
     Subscription.objects.filter(pk=sub.pk).update(
         cancel_at_period_end=True, cancelled_at=stamp)
+    provider.state = SET_TO_END
     assert post(authed_client, {"reason": "quality"}).status_code == 200
     sub.refresh_from_db()
     assert sub.cancelled_at == stamp
     assert provider.cancelled == [] and surveys().count() == 0
+
+
+def _cancelled_yesterday(user, sub, *, survey=True):
+    """The row says "set to end" since yesterday, with the answer given then."""
+    stamp = timezone.now() - timedelta(days=1)
+    Subscription.objects.filter(pk=sub.pk).update(
+        cancel_at_period_end=True, cancelled_at=stamp)
+    if survey:
+        _row(user, reason="quality", idempotency_key="k-1", cancelled_at=stamp)
+    return stamp
+
+
+#: The survey off, or on with the first request replayed or another answer given.
+REPEATS = [
+    pytest.param(False, None, id="survey-off"),
+    pytest.param(True, {"reason": "quality", "idempotency_key": "k-1"}, id="same-key"),
+    pytest.param(True, {"reason": "other"}, id="another-answer"),
+    pytest.param(True, None, id="no-body"),
+]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("survey, body", REPEATS)
+def test_a_repeat_cancels_again_when_the_provider_is_renewing(
+    authed_client, user, sub, provider, settings, events, survey, body
+):
+    """Resumed at the provider and the webhook was lost."""
+    if survey:
+        survey_on(settings, required=True)
+    stamp = _cancelled_yesterday(user, sub, survey=survey)
+    response = post(authed_client, body)
+    assert response.status_code == 200
+    assert provider.cancelled == ["sub_1"]
+    sub.refresh_from_db()
+    assert sub.cancel_at_period_end is True
+    assert sub.cancelled_at > stamp + timedelta(hours=23)
+    assert response.json()["cancelled_at"] == sub.cancelled_at.isoformat()
+    assert list(surveys().values_list("reason", "cancelled_at")) == (
+        [("quality", stamp)] if survey else [])
+    assert events == []
+
+
+@pytest.mark.django_db
+def test_a_repeat_after_a_portal_cancel_never_demands_an_answer(
+    authed_client, user, sub, provider, settings, events
+):
+    survey_on(settings, required=True)
+    _cancelled_yesterday(user, sub, survey=False)
+    assert post(authed_client).status_code == 200
+    assert provider.cancelled == ["sub_1"]
+    assert surveys().count() == 0 and events == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("survey, body", REPEATS)
+@pytest.mark.parametrize("state", [SET_TO_END, ENDED, None], ids=["set-to-end", "ended", "missing"])
+def test_a_repeat_changes_nothing_when_the_provider_will_not_renew(
+    authed_client, user, sub, provider, settings, events, state, survey, body
+):
+    if survey:
+        survey_on(settings, required=True)
+    stamp = _cancelled_yesterday(user, sub, survey=survey)
+    provider.state = state
+    before = Subscription.objects.filter(pk=sub.pk).values().get()
+    response = post(authed_client, body)
+    assert response.status_code == 200
+    assert response.json()["cancelled_at"] == stamp.isoformat()
+    assert Subscription.objects.filter(pk=sub.pk).values().get() == before
+    assert provider.cancelled == [] and events == []
+    assert surveys().count() == int(survey)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("survey, body", REPEATS)
+@pytest.mark.parametrize("state", [
+    RuntimeError("timeout"), NotImplementedError("no re-read"), "not an object",
+], ids=["failed", "unsupported", "unreadable"])
+def test_a_repeat_is_not_confirmed_unmeasured(
+    authed_client, user, sub, provider, settings, events, state, survey, body
+):
+    if survey:
+        survey_on(settings, required=True)
+    _cancelled_yesterday(user, sub, survey=survey)
+    provider.state = state
+    before = Subscription.objects.filter(pk=sub.pk).values().get()
+    response = post(authed_client, body)
+    assert (response.status_code, response.json()) == (502, {"status": "error"})
+    assert Subscription.objects.filter(pk=sub.pk).values().get() == before
+    assert provider.cancelled == [] and events == []
+    assert surveys().count() == int(survey)
+
+
+@pytest.mark.django_db
+def test_a_repeat_whose_cancel_fails_changes_nothing(authed_client, user, sub, provider):
+    _cancelled_yesterday(user, sub, survey=False)
+    provider.fail = True
+    before = Subscription.objects.filter(pk=sub.pk).values().get()
+    assert post(authed_client).status_code == 502
+    assert Subscription.objects.filter(pk=sub.pk).values().get() == before
+
+
+@pytest.mark.django_db
+def test_a_webhook_during_a_repeat_keeps_its_time(authed_client, user, sub, provider):
+    _cancelled_yesterday(user, sub, survey=False)
+    stamp = timezone.now() - timedelta(seconds=5)
+    provider.during = lambda: Subscription.objects.filter(pk=sub.pk).update(
+        cancelled_at=stamp)
+    assert post(authed_client).status_code == 200
+    sub.refresh_from_db()
+    assert sub.cancelled_at == stamp
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_repeat_is_measured_under_atomic_requests(
+    authed_client, sub, provider, monkeypatch
+):
+    monkeypatch.setitem(connection.settings_dict, "ATOMIC_REQUESTS", True)
+    assert post(authed_client).status_code == 200
+    assert post(authed_client).status_code == 200
+    assert provider.cancelled == ["sub_1"]
 
 
 @pytest.mark.django_db
@@ -527,18 +668,56 @@ def test_a_cancel_after_a_resume_is_a_new_answer(
 # ─── idempotency_key: the library's request-field convention ─────────
 
 
-@pytest.mark.django_db
-def test_a_late_replay_of_a_key_does_not_cancel_a_resumed_subscription(
-    authed_client, sub, provider, settings
-):
+def _resumed_after_a_keyed_cancel(authed_client, sub, provider, settings):
+    """The first request succeeded; the resume reached the local row too."""
     survey_on(settings, required=True)
     body = {"reason": "quality", "comment": "bye", "idempotency_key": "k-1"}
     assert post(authed_client, body).status_code == 200
     _resume(sub)
+    provider.state, provider.cancelled = RENEWING, []
+    return body
+
+
+@pytest.mark.django_db
+def test_a_replayed_key_cancels_again_after_a_resume(
+    authed_client, sub, provider, settings, events
+):
+    body = _resumed_after_a_keyed_cancel(authed_client, sub, provider, settings)
     replay = post(authed_client, body)
     assert replay.status_code == 200
-    assert replay.json()["cancel_at_period_end"] is False
-    assert provider.cancelled == ["sub_1"] and surveys().count() == 1
+    assert replay.json()["cancel_at_period_end"] is True
+    sub.refresh_from_db()
+    assert sub.cancel_at_period_end is True and sub.cancelled_at is not None
+    assert provider.cancelled == ["sub_1"]
+    assert surveys().count() == 1 and len(events) == 1
+
+
+@pytest.mark.django_db
+def test_a_replayed_key_marks_a_row_that_missed_the_cancel(
+    authed_client, sub, provider, settings, events
+):
+    """The provider says "set to end" while the row says "renewing"."""
+    body = _resumed_after_a_keyed_cancel(authed_client, sub, provider, settings)
+    provider.state = SET_TO_END
+    replay = post(authed_client, body)
+    assert replay.status_code == 200
+    assert replay.json()["cancel_at_period_end"] is True
+    sub.refresh_from_db()
+    assert sub.cancel_at_period_end is True and sub.cancelled_at is not None
+    assert provider.cancelled == []
+    assert surveys().count() == 1 and len(events) == 1
+
+
+@pytest.mark.django_db
+def test_a_replayed_key_is_not_confirmed_unmeasured(
+    authed_client, sub, provider, settings
+):
+    body = _resumed_after_a_keyed_cancel(authed_client, sub, provider, settings)
+    provider.state = RuntimeError("timeout")
+    assert post(authed_client, body).status_code == 502
+    sub.refresh_from_db()
+    assert sub.cancel_at_period_end is False and sub.cancelled_at is None
+    assert provider.cancelled == [] and surveys().count() == 1
 
 
 @pytest.mark.django_db
