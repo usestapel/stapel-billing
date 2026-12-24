@@ -1722,16 +1722,28 @@ and stores nothing.
   under the subscription's row lock marks the subscription, writes the
   `CancellationSurvey` row and emits `subscription.cancellation_surveyed`. A
   provider failure (502) stores nothing; the client sends the same body again.
-- **The first answer wins.** A cancel of a subscription already set to end
-  answers 200 before the body is read: no provider call, `cancelled_at`
-  stays, a second answer is ignored. This holds with the survey off too. Two
-  requests at the same moment may both reach the provider, where the second
-  cancel changes nothing; the answer of the one that commits first is stored.
+- **A repeat is measured.** A cancel of a row already set to end reads the
+  subscription at the provider (`services.measure_subscription`) before it
+  answers, with the survey off too. The body is not read: nothing is demanded,
+  a second answer is ignored, no row and no event is added.
+
+  | At the provider | Answer | Effect |
+  |---|---|---|
+  | set to end, ended, or no such subscription | 200 | none; no cancel is sent |
+  | renewing (a resume whose webhook was lost) | 200 | cancelled again; `cancelled_at` is the new time, the stored survey keeps the first one |
+  | not measured: the read failed, or the provider has no `fetch_subscription` | 502 | none |
+
+- **The first answer wins.** Two first requests at the same moment may both
+  reach the provider, where the second cancel changes nothing; the answer of
+  the one that commits first is stored.
 - **`idempotency_key`** (up to 255 characters, as on the payment endpoints) is
-  stored with the answer. A replay after the subscription was resumed answers
-  200 with the current subscription and cancels nothing; the same key with
-  another answer is `409 error.409.idempotency_key_reused`. A cancel without
-  an answer stores no key.
+  stored with the answer. A replay is a repeat, by the table above, also when
+  the row no longer says "set to end": after a resume it cancels again, and a
+  row that missed the cancel is marked. The key marks one answer, not one
+  provider call, so a client makes a new key for each cancellation and does
+  not resend an old one after a resume. The same key with another answer is
+  `409 error.409.idempotency_key_reused` unless the row is already set to end.
+  A cancel without an answer stores no key.
 - **The comment is personal data.** It is not in the event or in any log.
   A host reads it with `billing.get_cancellation_survey`; a copy it forwards
   elsewhere is beyond this module's export and erasure.

@@ -906,7 +906,7 @@
     "/billing/api/v1/subscription/cancel": {
       "post": {
         "operationId": "billing_api_v1_subscription_cancel_create",
-        "description": "Cancel the authenticated user's subscription at the provider. The subscription stays active until the end of the period already paid for: the response carries `cancel_at_period_end: true` and the `current_period_end` it runs to. Refused with `error.409.subscription_not_paid` when there is no paid subscription (`is_paid: false`) — the free plan is not a subscription and has nothing to cancel. Repeating it is safe: a subscription already set to end answers 200 again and changes nothing. The body is the cancellation survey that capabilities `cancel_survey` describes; it is ignored while the survey is off. An answer the survey does not accept is refused with 400 `error.400.cancellation_survey_required`, `cancellation_reason_invalid`, `cancellation_comment_too_short` or `cancellation_comment_too_long`, and nothing is cancelled.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "Cancel the authenticated user's subscription at the provider. The subscription stays active until the end of the period already paid for: the response carries `cancel_at_period_end: true` and the `current_period_end` it runs to. Refused with `error.409.subscription_not_paid` when there is no paid subscription (`is_paid: false`) — the free plan is not a subscription and has nothing to cancel. Repeating it is safe: a subscription already set to end is re-read at the provider and answers 200 unchanged, is cancelled again if it renews there, and answers 502 if it cannot be read; the body is not read. The body is the cancellation survey that capabilities `cancel_survey` describes; it is ignored while the survey is off. An answer the survey does not accept is refused with 400 `error.400.cancellation_survey_required`, `cancellation_reason_invalid`, `cancellation_comment_too_short` or `cancellation_comment_too_long`, and nothing is cancelled.\n\n**Permissions:** `IsAuthenticated`",
         "tags": [
           "Subscription"
         ],
@@ -2316,7 +2316,7 @@
           "idempotency_key": {
             "type": "string",
             "nullable": true,
-            "description": "Optional key of up to 255 characters; a repeat with the same key and answer never cancels twice, even after a resume"
+            "description": "Optional key of up to 255 characters; a repeat with the same key and answer stores no second answer, and cancels again only if the subscription renews at the provider"
           }
         }
       },

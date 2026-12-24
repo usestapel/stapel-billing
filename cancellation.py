@@ -56,7 +56,7 @@ class CancelRefused(Exception):
 
 
 class CancelAlreadyDone(Exception):
-    """This idempotency key belongs to a cancel that already succeeded."""
+    """This idempotency key belongs to a cancel that succeeded before."""
 
 
 # ─── Configuration ───────────────────────────────────────────────────
@@ -216,9 +216,10 @@ def record_cancel(sub, answer: Optional[SubscriptionCancelRequest], known: set):
 
     One transaction under the subscription's row lock. A survey that is not
     in *known* came from a request that finished meanwhile: the first answer
-    stays and *answer* is dropped. A row that already says it ends (that
-    request, or the provider's webhook) keeps its ``cancelled_at``. Returns
-    the subscription as stored.
+    stays and *answer* is dropped. A row marked since *sub* was read (by that
+    request, or by the provider's webhook) keeps its ``cancelled_at``; one that
+    was already marked then is cancelled anew and gets a new one. Returns the
+    subscription as stored.
     """
     from .models import CancellationSurvey, Subscription
 
@@ -230,7 +231,8 @@ def record_cancel(sub, answer: Optional[SubscriptionCancelRequest], known: set):
         # A checkout may have put another subscription on the row meanwhile;
         # that one was not cancelled.
         if row.stripe_subscription_id == sub.stripe_subscription_id:
-            if row.cancel_at_period_end and row.cancelled_at:
+            marked_meanwhile = not sub.cancel_at_period_end or row.cancelled_at != sub.cancelled_at
+            if row.cancel_at_period_end and row.cancelled_at and marked_meanwhile:
                 cancelled_at = row.cancelled_at
             else:
                 row.cancelled_at = cancelled_at

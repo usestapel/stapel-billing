@@ -262,7 +262,7 @@ class SubscriptionCancelRequest:
     Attributes:
         reason: One of the codes in capabilities `cancel_survey.reasons`. Example: no_longer_needed
         comment: Free text; its length is counted after trimming.
-        idempotency_key: Optional key of up to 255 characters; a repeat with the same key and answer never cancels twice, even after a resume.
+        idempotency_key: Optional key of up to 255 characters; a repeat with the same key and answer stores no second answer, and cancels again only if the subscription renews at the provider.
     """
 
     reason: Optional[str] = ""
