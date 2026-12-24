@@ -25,6 +25,17 @@ No migration.
   and earlier have no provider id left. Unless the row says the subscription
   had stopped, the command counts it as `cannot be judged`, and it has to be
   checked at the provider.
+- A webhook about an erased account, or one whose `metadata.user_id` names no
+  user of this service, is answered with 200 and `{"status": "dropped"}`. It
+  is not stored and no handler runs, a host's own `STRIPE_WEBHOOK_HANDLERS`
+  included. A host that shares the provider account with another product and
+  handles its events here must not put a foreign id in `metadata.user_id`.
+- Accounts erased by 0.29.2 and earlier left no digest. Their late events are
+  recognised only by `metadata.user_id`, once that user is gone.
+- The subscription calls of a closure or an erasure make one attempt with an
+  8-second deadline on their own HTTP session. A host that must use its own
+  `stripe.default_http_client` sets `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`, as
+  for the invoice-payment lookup.
 - Third-party payment adapters that sell subscriptions implement
   `cancel_subscription_now(subscription_id)` and, to undo a cancelled
   closure, `resume_subscription(subscription_id)`. Without the first, the
@@ -46,6 +57,18 @@ No migration.
 - The erased row records the outcome (`status = "cancelled"`, or
   `cancel_at_period_end` with `"period_end"`). A provider id that was never
   recorded stays NULL instead of becoming `""`.
+- "The provider does not know it" is only Stripe's 404 with the code
+  `resource_missing`. A rejected key, a key without access, any other 404 and
+  a key of the wrong mode hold the erasure, the closure and the resume. This
+  is also what `fetch_subscription` returns None for.
+- An event that arrives after the erasure no longer brings the person's data
+  back. The erasure keeps keyed digests of the ids it knew, and the webhook
+  view stores nothing for an event that holds one: no event row, no parked
+  billing period. Events that cross an erasure are removed too.
+- The erasure also erases stored events that name the account by
+  `metadata.user_id`, `client_reference_id`, or one of its ids in the
+  `invoice`, `subscription`, `charge` or `payment_intent` field, and
+  `customer.*` events; and it deletes the customer's parked periods.
 - The erasure scrubs the webhook event rows before it locks the subscription
   and wallet rows, as the lock order in `MODULE.md` requires.
 
@@ -56,6 +79,10 @@ No migration.
   stays off.
 - `manage.py billing_audit_closed_accounts`: a read-only report on the
   subscriptions of closed and erased accounts, from local rows.
+- `PaymentProvider.bounded_calls`: a context in which each call ends within
+  seconds and is not retried; optional, implemented by the Stripe provider.
+- `services.EVENT_DROPPED`: what `apply_stored_event` returns, and
+  `billing_replay_webhook_events` counts, for an event of an erased account.
 - `PaymentProvider.cancel_subscription_now` and `resume_subscription`, both
   optional and implemented by the Stripe provider.
 

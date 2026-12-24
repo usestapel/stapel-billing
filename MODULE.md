@@ -1710,7 +1710,7 @@ Two rules the boolean keys and `PAYMENT_PROVIDER` add to that order:
 | `ALLOW_UNKNOWN_PLAN_SLUGS` | `False` | Escape hatch: let a plan slug that is **not** in `PLANS` (a renamed/retired plan still on a live subscription, or a default plan outside the host's ladder) be treated as "no ceilings" again instead of `reason="unknown_plan"` (and silence `E102`). |
 | `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER` | `False` | Escape hatch for a developer's machine: let an unconfigured provider answer with dev placeholders (fake checkout session, portal link to nowhere, cancel that cancels nothing) instead of refusing. Silences `E104`, reported by `W104`. |
 | `HOLD_DEFAULT_TTL_SECONDS` | `3600` | How long a `services.hold()` reservation stays valid when the caller sets no deadline of its own — the bound on how long a crashed pipeline can keep a customer's credits reserved. `expire_holds` releases holds past it. `0` (or `None`) means "never sweep", which is a decision, not a default. |
-| `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT` | `False` | Send the refund webhook's invoice-payment lookup through the SDK's `stripe.default_http_client` (and its timeout) instead of the lookup's own 8-second session. |
+| `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT` | `False` | Send the refund webhook's invoice-payment lookup through the SDK's `stripe.default_http_client` (and its timeout) instead of the lookup's own 8-second session. The subscription calls of an account closure or erasure follow the same switch, never with a retry. |
 | `STRIPE_WEBHOOK_HANDLERS` | `{}` | Stripe event type → handler, merged **over** `webhooks.BUILTIN_STRIPE_HANDLERS` (last-wins per type — same canon as `STAPEL_NOTIFICATIONS["TYPES"]`). A value is a callable taking the event dict, a dotted path to one, or `None` to switch a built-in off. This is how a host adds an event type the library does not carry, or replaces what `checkout.session.completed` does — without forking the view. An entry that does not import is boot check `stapel_billing.E106`. |
 | `PLAN_BUNDLE_ENTITLEMENTS` | `"stapel_billing.services.default_plan_bundle_entitlements"` | Who receives a plan bundle no payment provider grants. In `import_strings` and `no_env` (it decides who is handed free credits). A zero-argument callable yielding `{"user_id": ..., "plan": <slug>}` mappings — optionally `wallet_id` / `credits` / `period_key` / `expires_at` — or `(user_id, plan_slug)` pairs. Plan membership is HOST knowledge; the default reads the local `Subscription` row and skips Stripe-billed ones. |
 | `LEGACY_IDEMPOTENCY_JSON_LOOKUP` | `True` | Keep answering the pre-0.11.0 spelling of the retry key (`metadata->>'idempotency_key'`) after the indexed `Transaction.idempotency_key` column misses. Expand-only: rows written before 0.11.0 carry the key only in `metadata`, so turning this off before backfilling the column makes every old key a fresh charge. |
@@ -1741,7 +1741,8 @@ ABC contract (the first four are abstract and must be implemented):
 | `create_portal_session` | `(*, customer_id, return_url) -> str` | Self-service billing portal URL. |
 | `cancel_subscription` | `(subscription_id) -> None` | Cancel at period end. No-op when unconfigured; **must raise** on failed remote call (callers refuse to mark cancelled locally otherwise). |
 | `verify_webhook` | `(payload: bytes, signature: str) -> dict` | Parse + verify an incoming webhook; raises `ValueError` on bad signature / unconfigured provider. |
-| `cancel_subscription_now` | `(subscription_id) -> None` | Optional; default `NotImplementedError`. End it immediately. Returning means the provider confirmed it is ended, was already ended or does not exist; safe to repeat. Without it an erasure of a subscribed account waits (see Erasure). |
+| `bounded_calls` | `() -> context manager` | Optional; the default bounds nothing. The subscription calls of a closure or an erasure run inside it, because core may hold a transaction open around them: a call in it should end within seconds and not be retried. |
+| `cancel_subscription_now` | `(subscription_id) -> None` | Optional; default `NotImplementedError`. End it immediately. Returning means the provider confirmed it is ended, was already ended or does not exist; a rejected or unauthorised key raises; safe to repeat. Without it an erasure of a subscribed account waits (see Erasure). |
 | `resume_subscription` | `(subscription_id) -> None` | Optional; default `NotImplementedError`. Undo `cancel_subscription` before the period ends; safe to repeat. |
 
 Providers must read credentials lazily (at call time, via `billing_settings`), never at
@@ -1851,6 +1852,8 @@ reached identically by the in-process provider (monolith) and by the
 | `Transaction.metadata`, `CreditHold.metadata` | cut to `LEDGER_METADATA_KEYS` (`package`, `plan`, `lot_id`, `lots`, `hold_id`, `source`, `expires_at`). Allowlist, not denylist: a key nobody anticipated falls on the erasing side |
 | `Subscription.stripe_customer_id` / `stripe_subscription_id`, and the `StripeWebhookEvent.payload` rows keyed on them | cleared / replaced with `{"erased": true}` — a Stripe payload carries the person's email, address and card details. The webhook **row** stays: its `stripe_event_id` is the unique key that stops a redelivery from crediting a wallet twice |
 | `ProviderGrant` rows of scopes `plan_checkout` (`external_id` = the user id) and `plan_checkout_session` (`"<user id>:<session id>"`) | deleted — a checkout's bookkeeping, keyed by the user id. Not counted in the receipt. Other `ProviderGrant` rows (claims keyed by provider ids, the duplicate-subscription review rows keyed by a subscription id) stay: they stop a second grant or drive the cancel of a subscription that still charges |
+| the user id and the provider ids the erasure knew (customer, subscription, and the invoices, payments and charges of their ledger rows and stored events) | their keyed digests are kept as `ProviderGrant` rows of scopes `erased_user` and `erased_object`, so that a later event can be recognised (below) |
+| `PendingSubscriptionPeriod` rows of the customer | deleted |
 | amounts, credit counts, `balance_after`, lot expiries, timestamps | untouched — an erasure that restated a closed reporting period would be a bookkeeping change wearing a privacy costume |
 
 `CreditLot` and `HoldAllocation` are deliberately absent: they carry no free text and no
@@ -1895,6 +1898,19 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
 - **A repeat has no second effect.** Each attempt reads the subscription
   first. One that has ended, or that the provider does not know, needs no
   cancel; so does a retry after a cancel whose answer was lost.
+- **"Does not know" is the provider's own answer.** For Stripe that is a 404
+  with the code `resource_missing`. A rejected key (401), a key without
+  access (403), a 404 without the code and "a similar object exists in the
+  other mode" are not measurements: the erasure, the closure and the resume
+  wait. A valid key of another account gets `resource_missing` too and
+  cannot be told apart; a WARNING line names the row each time.
+- **The calls are short.** Core runs an erasure inside a database
+  transaction, and its outbox relay runs handlers while it holds the rows of
+  the batch. This module locks no row of its own before the provider has
+  answered, and the Stripe adapter makes one attempt per call with a deadline
+  of 8 seconds (`bounded_calls`), where the SDK alone would wait 80 seconds
+  three times. The redelivery of the event is the retry. Name resolution is
+  not bounded.
 - **No provider subscription id, no provider call.** Such a row is detached
   as before, and a NULL id stays NULL.
 - An erased row whose cancel was confirmed reads `status = "cancelled"` (with
@@ -1902,6 +1918,30 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
 - The records behind it are `ProviderGrant` rows of scopes `closure_renewal_off`
   (the subscription id) and `closure_cancelled` (`"<user id>:<unix ms>"`);
   the erasure deletes them.
+
+### Events after an erasure (`erased_subjects.py`)
+
+The provider keeps sending events about an erased customer. The webhook view
+decides before it stores anything:
+
+| The event | What happens |
+|---|---|
+| holds an id whose digest an erasure left, anywhere in its object, or names an erased user (`metadata.user_id`, `client_reference_id`) | dropped |
+| names a user this service does not have (`metadata.user_id`), and no subscription or payment of an existing user is behind it | dropped |
+| anything else, in particular an event that names an existing user, or no user at all | stored and handled as before |
+
+- Dropped means HTTP 200 with `{"status": "dropped"}`, no
+  `StripeWebhookEvent` row, no parked period, no handler call (a host's
+  handler included) and one log line with the event's id and type. The line
+  is an ERROR when the event says the provider still charges.
+- It applies to every event type, handled or not.
+- A new customer's `customer.subscription.created` may still precede the
+  checkout: it names an existing user, or nobody, and its period is parked.
+- The view asks again after its last write, and the erasure sweeps once more
+  after its commit, so an event that crosses an erasure is removed as well.
+  A row that was already stored keeps its event id with an erased payload.
+- The digests are keyed with `SECRET_KEY`. After a rotation, events of earlier
+  erasures are recognised only by a user that no longer exists.
 
 `manage.py billing_audit_closed_accounts` reads local rows only and writes
 nothing. For subscriptions without an owner or with an inactive one it counts:

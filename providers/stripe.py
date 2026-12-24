@@ -13,6 +13,8 @@ both the log and ``manage.py check`` (W104).
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import functools
 import json
 import logging
@@ -50,6 +52,23 @@ def _refused(exc: BaseException) -> bool:
     """*exc* is the provider answering "no" about the request itself (4xx)."""
     status = getattr(exc, "http_status", None)
     return isinstance(status, int) and 400 <= status < 500 and status not in _NOT_A_REFUSAL
+
+
+def _does_not_exist(exc: BaseException) -> bool:
+    """*exc* is Stripe saying that the object does not exist for this key.
+
+    Only the coded answer counts. A bare 404 is an unknown URL or a proxy, and
+    a key of the wrong mode is told that a similar object exists in the other.
+    """
+    return (
+        getattr(exc, "http_status", None) == 404
+        and getattr(exc, "code", None) == "resource_missing"
+        and "similar object exists" not in str(exc)
+    )
+
+
+#: Set inside :meth:`StripeProvider.bounded_calls`.
+_bounded = contextvars.ContextVar("stapel_billing_stripe_bounded", default=False)
 
 
 class StripeProvider(PaymentProvider):
@@ -282,6 +301,54 @@ class StripeProvider(PaymentProvider):
 
     # ── subscription ───────────────────────────────────────
 
+    #: One subscription request inside :meth:`bounded_calls`, start to end. As
+    #: for the invoice lookup below, only name resolution is not bounded.
+    SUBSCRIPTION_CALL_DEADLINE_SECONDS = 8.0
+
+    @contextlib.contextmanager
+    def bounded_calls(self):
+        """Subscription calls use one attempt and a deadline, not the SDK's
+        80-second timeout with two retries."""
+        token = _bounded.set(True)
+        try:
+            yield
+        finally:
+            _bounded.reset(token)
+
+    def _subscription_call(self, stripe, operation: str, subscription_id: str, params=None):
+        """``retrieve``, ``update`` or ``cancel`` one subscription.
+
+        ``STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`` keeps the host's SDK client for
+        a bounded call; its own timeout then applies, still without retries.
+        """
+        if not _bounded.get():
+            method = {"update": "modify"}.get(operation, operation)
+            return getattr(stripe.Subscription, method)(subscription_id, **(params or {}))
+        from ..conf import billing_settings
+
+        deadline = self.SUBSCRIPTION_CALL_DEADLINE_SECONDS
+        if billing_settings.STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT and stripe.default_http_client:
+            http_client, watch = stripe.default_http_client, contextlib.nullcontext()
+        else:
+            http_client = stripe.RequestsClient(
+                timeout=(self.INVOICE_PAYMENTS_SOCKET_TIMEOUT_SECONDS, deadline),
+                session=self._lookup_session(),
+                verify_ssl_certs=stripe.verify_ssl_certs,
+                proxy=stripe.proxy,
+            )
+            watch = _LookupWatch(time.monotonic() + deadline)
+        client = stripe.StripeClient(
+            self.api_key,
+            stripe_version=stripe.api_version,
+            base_addresses={"api": stripe.api_base},
+            max_network_retries=0,
+            http_client=http_client,
+        )
+        with watch:
+            return getattr(client.subscriptions, operation)(
+                subscription_id, params=params or {}
+            )
+
     def cancel_subscription(self, subscription_id: str) -> None:
         stripe = self._configured_stripe()
         if not stripe:
@@ -295,13 +362,16 @@ class StripeProvider(PaymentProvider):
             # Nothing was ever created provider-side; local state is the
             # whole truth.
             return
-        stripe.Subscription.modify(subscription_id, cancel_at_period_end=True)
+        self._subscription_call(
+            stripe, "update", subscription_id, {"cancel_at_period_end": True}
+        )
 
     def cancel_subscription_now(self, subscription_id: str) -> None:
         """``DELETE /v1/subscriptions/{id}``: no proration, no final invoice.
 
-        Stripe ignores idempotency keys on a DELETE. A repeat is safe
-        without one: a canceled subscription answers 404, as an unknown one.
+        No idempotency key: it is a v1 DELETE, for which the SDK sends none.
+        A repeat has no second effect; a canceled subscription answers
+        ``resource_missing``, as an unknown one does.
         """
         stripe = self._configured_stripe()
         if not stripe:
@@ -310,9 +380,9 @@ class StripeProvider(PaymentProvider):
         if not subscription_id:
             return
         try:
-            answer = stripe.Subscription.cancel(subscription_id)
-        except Exception as exc:  # stripe.error.* — classified by status
-            if getattr(exc, "http_status", None) == 404:
+            answer = self._subscription_call(stripe, "cancel", subscription_id)
+        except Exception as exc:  # stripe.error.* — classified by the answer
+            if _does_not_exist(exc):
                 return
             raise
         if answer["status"] != "canceled":
@@ -325,7 +395,9 @@ class StripeProvider(PaymentProvider):
         if not stripe:
             self._refuse_unless_dev_placeholders_allowed("a subscription resume")
             return
-        stripe.Subscription.modify(subscription_id, cancel_at_period_end=False)
+        self._subscription_call(
+            stripe, "update", subscription_id, {"cancel_at_period_end": False}
+        )
 
     def fetch_subscription(self, subscription_id: str) -> Optional[dict]:
         """Re-read a Stripe subscription. ``None`` when it no longer exists.
@@ -343,9 +415,9 @@ class StripeProvider(PaymentProvider):
         if not subscription_id:
             return None
         try:
-            sub = stripe.Subscription.retrieve(subscription_id)
+            sub = self._subscription_call(stripe, "retrieve", subscription_id)
         except Exception as exc:  # stripe.error.InvalidRequestError et al.
-            if getattr(exc, "http_status", None) == 404:
+            if _does_not_exist(exc):
                 return None
             raise
         # The SDK returns a dict subclass; `dict(...)` is not enough — the

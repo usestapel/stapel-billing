@@ -14,8 +14,9 @@ Three moments, one row (``Subscription`` is one per user):
 
 Every decision is taken on a fresh read of the provider's subscription, so a
 repeat after a lost answer sends no second call. The provider may be called
-inside a database transaction here (core runs an owner's erasure in one); it
-is called before this module locks or writes a row.
+inside a database transaction here (core runs an owner's erasure in one, and
+the outbox relay every handler): it is called before this module locks or
+writes a row, and through ``PaymentProvider.bounded_calls``.
 """
 from __future__ import annotations
 
@@ -58,7 +59,7 @@ def _measure(sub: Subscription, what: str):
     """Read the provider's subscription, or raise when it did not answer."""
     from .services import UNAVAILABLE, _read_provider_subscription
 
-    measured = _read_provider_subscription(sub.stripe_subscription_id)
+    measured = _read_provider_subscription(sub.stripe_subscription_id, bounded=True)
     if measured.outcome == UNAVAILABLE:
         raise _pending(sub, what, "the provider could not be read")
     return measured
@@ -91,10 +92,11 @@ def _stop(sub: Subscription, setting: str, *, before_period_end=None) -> tuple[s
             before_period_end()
     try:
         provider = get_provider()
-        if at_period_end:
-            provider.cancel_subscription(sub.stripe_subscription_id)
-        else:
-            provider.cancel_subscription_now(sub.stripe_subscription_id)
+        with provider.bounded_calls():
+            if at_period_end:
+                provider.cancel_subscription(sub.stripe_subscription_id)
+            else:
+                provider.cancel_subscription_now(sub.stripe_subscription_id)
     except NotImplementedError:
         raise _pending(
             sub, what,
@@ -224,7 +226,9 @@ def _resume(sub: Subscription) -> None:
         return
     if not measured.is_renewing:
         try:
-            get_provider().resume_subscription(sub.stripe_subscription_id)
+            provider = get_provider()
+            with provider.bounded_calls():
+                provider.resume_subscription(sub.stripe_subscription_id)
         except NotImplementedError:
             logger.error(
                 "subscription row %s: the payment provider cannot resume a "

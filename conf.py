@@ -133,7 +133,9 @@ DEFAULTS = {
     # The invoice-payment lookup a refund webhook may make uses its own HTTP
     # session with a short overall deadline. True sends it through the
     # SDK's stripe.default_http_client instead (a host that configured its
-    # own client there); that client's timeout and retries then apply.
+    # own client there); that client's timeout and retries then apply. The
+    # subscription calls of an account closure or erasure follow the same
+    # switch, never with a retry.
     "STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT": False,
     # Who is entitled to a plan bundle that no payment provider grants —
     # the free tier, an invoiced enterprise agreement, a plan the host

@@ -15,6 +15,7 @@ import time — tests and multi-tenant hosts change settings after import.
 """
 from __future__ import annotations
 
+import contextlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Tuple
@@ -238,11 +239,20 @@ class PaymentProvider(ABC):
         no longer being billed.
         """
 
+    def bounded_calls(self):
+        """A context in which each call ends within seconds and is not retried.
+
+        The closure and erasure calls run in it, because core may hold a
+        database transaction open around them. The default bounds nothing.
+        """
+        return contextlib.nullcontext()
+
     def cancel_subscription_now(self, subscription_id: str) -> None:
         """End the provider-side subscription immediately, without a new charge.
 
         Returning means the provider confirmed that the subscription is
-        ended, was already ended or does not exist. Anything else raises.
+        ended, was already ended or does not exist. Anything else raises, a
+        rejected or unauthorised key above all.
         Must be safe to repeat: a caller that got no answer asks again
         (with the provider's idempotency key if a repeat had an effect).
 

@@ -54,7 +54,7 @@ from stapel_core.django.api.permissions import (
 )
 from stapel_core.django.openapi.schemas import StapelErrorSerializer
 
-from . import redirects, services
+from . import erased_subjects, redirects, services
 from .catalog import CREDIT_PACKAGES, PLANS
 from .dto import (
     SimulatedCheckoutResponse,
@@ -685,6 +685,13 @@ class StripeWebhookView(SerializerSeamMixin, APIView):
         if not event_id or not event_type:
             return StapelErrorResponse(400, ERR_400_INVALID_WEBHOOK_PAYLOAD)
 
+        # Before anything is stored: an event about an erased or unknown
+        # account leaves no row (see erased_subjects).
+        refused = erased_subjects.refusal(event)
+        if refused:
+            erased_subjects.drop(event, refused)
+            return StapelResponse({"status": "dropped"}, status=status.HTTP_200_OK)  # noqa: R006
+
         # Idempotency: skip already-PROCESSED events. An event row without
         # processed_at is a previous failed attempt — Stripe's retry must
         # reprocess it, otherwise a paid checkout is lost forever.
@@ -719,12 +726,27 @@ class StripeWebhookView(SerializerSeamMixin, APIView):
                 )
         except Exception as exc:
             logger.exception("Stripe webhook handler failed")
+            if self._erased_meanwhile(event, log):
+                return StapelResponse(  # noqa: R006
+                    {"status": "dropped"}, status=status.HTTP_200_OK
+                )
             log.error = str(exc)
             log.save(update_fields=["error"])
             return StapelResponse(  # noqa: R006
                 {"status": "error"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
+        if self._erased_meanwhile(event, log):
+            return StapelResponse({"status": "dropped"}, status=status.HTTP_200_OK)  # noqa: R006
         return StapelResponse({"status": "ok"})  # noqa: R006
+
+    @staticmethod
+    def _erased_meanwhile(event, log) -> bool:
+        """Remove what this delivery stored if its account was erased meanwhile."""
+        if not erased_subjects.is_erased(event):
+            return False
+        StripeWebhookEvent.objects.filter(pk=log.pk).delete()
+        erased_subjects.drop(event, erased_subjects.ERASED)
+        return True
 
 
 # ─── Internal service-to-service ────────────────────────────

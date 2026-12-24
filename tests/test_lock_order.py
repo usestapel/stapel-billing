@@ -161,6 +161,15 @@ class TestClassify:
     def test_a_grant_of_unreadable_scope_is_forbidden_before_a_subscription(self):
         sql = 'DELETE FROM "billing_provider_grant" WHERE "id" = %s'
         assert classify(sql, ("u",)) == ["grant:?"]
+
+    def test_a_bulk_insert_names_every_scope_of_its_columns(self):
+        sql = (
+            'INSERT INTO "billing_provider_grant" ("id", "scope") '
+            'SELECT * FROM UNNEST((%s)::uuid[], (%s)::varchar[]) ON CONFLICT DO NOTHING'
+        )
+        assert classify(sql, (["a", "b"], ["erased_user", "erased_object"])) == [
+            "grant:erased_object", "grant:erased_user"]
+        assert classify(sql, (["a", "b"], ["invoice", "new"])) == ["grant:?", "grant:invoice"]
         assert forbidden("grant:?", "subscription")
 
     def test_the_allowed_edges_are_allowed(self):

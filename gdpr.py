@@ -280,38 +280,6 @@ def _scrub_free_text(model, wallet_ids) -> int:
     return touched
 
 
-def _scrub_webhook_payloads(customer_ids, subscription_ids) -> int:
-    """Erase the raw Stripe payloads that describe this customer.
-
-    A ``customer.subscription.*`` or ``invoice.*`` payload carries the
-    person's email, billing address and card details — by volume the
-    largest store of their PII in this package, and one no earlier
-    erasure touched. The rows are found by the ids the payloads are keyed
-    on (``data.object.customer``, and ``data.object.id`` for the
-    subscription objects themselves), not by a scan: a JSON key lookup is
-    exact on every backend Django supports, and a text scan over every
-    webhook ever received is neither.
-    """
-    from .models import StripeWebhookEvent
-
-    if not customer_ids and not subscription_ids:
-        return 0
-    touched = 0
-    seen: set = set()
-    lookups = [{'payload__data__object__customer': cid} for cid in customer_ids]
-    lookups += [{'payload__data__object__id': sid} for sid in subscription_ids]
-    for lookup in lookups:
-        for pk in StripeWebhookEvent.objects.filter(**lookup).exclude(
-            payload=ERASED_PAYLOAD
-        ).values_list('pk', flat=True):
-            seen.add(pk)
-    if seen:
-        touched = StripeWebhookEvent.objects.filter(pk__in=seen).update(
-            payload=ERASED_PAYLOAD, error=''
-        )
-    return touched
-
-
 def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | None:
     """Erase one subject from the credit ledger: the person out, the bill kept.
 
@@ -341,7 +309,7 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     """
     from django.db import transaction
 
-    from . import account_closure
+    from . import account_closure, erased_subjects
     from .models import CreditDebt, CreditHold, Subscription, Transaction, Wallet
 
     key = str(subject_key) if subject_key is not None else ''
@@ -361,11 +329,22 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     # Raises until the provider confirmed: nothing below runs before that.
     stopped = account_closure.stop_subscriptions_for_erasure(key)
 
+    # Pin the wallets by primary key before detaching them: everything
+    # below is reached through the wallet FK, and a queryset that filters
+    # on ``user_id`` would stop matching its own rows halfway through.
+    wallet_ids = list(Wallet.objects.filter(user_id=key).values_list('pk', flat=True))
+
     # Before any subscription or wallet row: the lock order of MODULE.md takes
     # a webhook event row first.
-    counts['webhook_events'] = _scrub_webhook_payloads(
-        [s.customer_id for s in stopped.values() if s.customer_id],
-        [s.subscription_id for s in stopped.values() if s.subscription_id],
+    provider_ids = {
+        ref for s in stopped.values() for ref in (s.customer_id, s.subscription_id) if ref
+    }
+    counts['webhook_events'], seen = erased_subjects.scrub_deliveries(provider_ids, key)
+    provider_ids |= seen | erased_subjects.ledger_provider_ids(wallet_ids)
+    erased_subjects.remember_erased(key, provider_ids)
+    # An event stored between the scrub above and the commit.
+    transaction.on_commit(
+        lambda: erased_subjects.scrub_deliveries(provider_ids, key), robust=True
     )
     with transaction.atomic():
         rows = Subscription.objects.select_for_update(no_key=True).filter(user_id=key)
@@ -388,10 +367,6 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
         external_id__startswith=f'{key}:',
     ).delete()
 
-    # Pin the wallets by primary key before detaching them: everything
-    # below is reached through the wallet FK, and a queryset that filters
-    # on ``user_id`` would stop matching its own rows halfway through.
-    wallet_ids = list(Wallet.objects.filter(user_id=key).values_list('pk', flat=True))
     if wallet_ids:
         counts['transactions'] = _scrub_free_text(Transaction, wallet_ids)
         counts['credit_holds'] = _scrub_free_text(CreditHold, wallet_ids)

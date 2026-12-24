@@ -24,6 +24,7 @@ credentials are read lazily at call time — nothing is frozen at import.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import logging
 from uuid import UUID, uuid4, uuid5
@@ -3731,6 +3732,8 @@ def provider_event_time(event: dict) -> Optional[datetime]:
 EVENT_PROCESSED = "processed"
 EVENT_IGNORED_STALE = "ignored_stale"
 EVENT_DUPLICATE = "duplicate"
+#: About an erased account: the row was deleted, the handler did not run.
+EVENT_DROPPED = "dropped"
 
 
 def apply_stored_event(log, event: Optional[dict] = None) -> str:
@@ -3757,14 +3760,16 @@ def apply_stored_event(log, event: Optional[dict] = None) -> str:
             the payload stored on the row.
 
     Returns:
-        ``EVENT_PROCESSED``, ``EVENT_IGNORED_STALE``, or
-        ``EVENT_DUPLICATE`` when the claim was already processed.
+        ``EVENT_PROCESSED``, ``EVENT_IGNORED_STALE``, ``EVENT_DUPLICATE``
+        when the claim was already processed, or ``EVENT_DROPPED`` when the
+        event is about an erased account (``erased_subjects``).
 
     Raises:
         Exception: whatever the handler raises. The caller owns what to
             write into ``error`` — the transaction is already rolled back
             by then, so recording it is a separate write.
     """
+    from . import erased_subjects
     from .webhooks import get_stripe_handler
 
     # A handler may carry a `prepare` step that talks to the provider: it
@@ -3779,6 +3784,9 @@ def apply_stored_event(log, event: Optional[dict] = None) -> str:
         if locked.processed_at is not None:
             return EVENT_DUPLICATE
         payload = locked.payload if event is None else event
+        if erased_subjects.is_erased(payload):
+            locked.delete()
+            return EVENT_DROPPED
         handler = get_stripe_handler(locked.event_type)
         begin_event()
         if handler is not None:
@@ -4280,14 +4288,17 @@ def measure_subscription(subscription_ref) -> SubscriptionMeasurement:
     return _read_provider_subscription(ref)
 
 
-def _read_provider_subscription(ref: str) -> SubscriptionMeasurement:
+def _read_provider_subscription(ref: str, *, bounded: bool = False) -> SubscriptionMeasurement:
     """:func:`measure_subscription` for a caller that runs in a transaction.
 
     An erasure does: core wraps it in one (``account_closure``). It calls
-    this before it locks or writes a row.
+    this before it locks or writes a row, and *bounded*
+    (``PaymentProvider.bounded_calls``).
     """
     try:
-        obj = get_provider().fetch_subscription(ref)
+        provider = get_provider()
+        with provider.bounded_calls() if bounded else contextlib.nullcontext():
+            obj = provider.fetch_subscription(ref)
     except NotImplementedError as exc:
         return SubscriptionMeasurement(
             ref, UNSUPPORTED, error=f"{type(exc).__name__}: {exc}"

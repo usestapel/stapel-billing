@@ -17,6 +17,7 @@ from django.db import transaction
 from stapel_core.comm.registry import action_registry
 from stapel_core.gdpr import register_gdpr_owner
 
+from stapel_billing.catalog import get_plan
 from stapel_billing.conf import billing_settings
 from stapel_billing.gdpr import OWNER, SUBJECT_TYPES, BillingGDPRProvider, erase_subject
 from stapel_billing.models import (
@@ -403,7 +404,282 @@ class TestErasure:
         _close(user, T0 + timedelta(hours=2))
         assert ProviderGrant.objects.count() > 0
         _request_erasure(user)
-        assert ProviderGrant.objects.count() == 0
+        assert not ProviderGrant.objects.filter(scope__startswith="closure_").exists()
+
+
+PERSON = {"customer_email": "gone@example.com", "customer_name": "Gone Person"}
+
+
+def _late(kind, user):
+    """``(type, object)`` of an event the provider can send after the cancel."""
+    metadata = {"user_id": str(user.id)}
+    sub = {"object": "subscription", "id": SUB, "customer": CUS, "status": "canceled"}
+    invoice = {"object": "invoice", "id": "in_late", "customer": CUS, **PERSON,
+               "parent": {"subscription_details": {"subscription": SUB}}}
+    charge = {"object": "charge", "id": "ch_late", "customer": CUS,
+              "payment_intent": "pi_late", "billing_details": PERSON}
+    session = {"object": "checkout.session", "id": "cs_late", "customer": None,
+               "client_reference_id": str(user.id), "customer_details": PERSON}
+    return {
+        "sub_deleted": ("customer.subscription.deleted", sub),
+        "sub_updated": ("customer.subscription.updated", sub),
+        "sub_live": ("customer.subscription.updated", {**sub, "status": "active"}),
+        "sub_metadata_only": ("customer.subscription.created", {
+            **sub, "id": "sub_other", "customer": "cus_other", "metadata": metadata}),
+        "invoice_updated": ("invoice.updated", invoice),
+        "invoice_voided": ("invoice.voided", invoice),
+        "invoice_paid": ("invoice.paid", {
+            **invoice, "status": "paid", "amount_paid": 1990,
+            "billing_reason": "subscription_cycle"}),
+        "invoice_succeeded": ("invoice.payment_succeeded", invoice),
+        "invoice_failed": ("invoice.payment_failed", invoice),
+        "customer_updated": ("customer.updated", {
+            "object": "customer", "id": CUS, "email": "gone@example.com"}),
+        "customer_deleted": ("customer.deleted", {
+            "object": "customer", "id": CUS, "email": "gone@example.com"}),
+        "charge_failed": ("charge.failed", charge),
+        "charge_refunded": ("charge.refunded", {**charge, "amount_refunded": 1}),
+        "intent_canceled": ("payment_intent.canceled", {
+            "object": "payment_intent", "id": "pi_late", "customer": CUS}),
+        "credit_note": ("credit_note.created", {
+            "object": "credit_note", "id": "cn_late", "customer": CUS,
+            "invoice": "in_late"}),
+        "session_completed": ("checkout.session.completed", {
+            **session, "customer": "cus_other", "subscription": "sub_other",
+            "mode": "subscription", "payment_status": "paid",
+            "metadata": {**metadata, "plan": "pro"}}),
+        "session_expired": ("checkout.session.expired", session),
+    }[kind]
+
+
+LATE = [
+    "sub_deleted", "sub_updated", "sub_live", "sub_metadata_only",
+    "invoice_updated", "invoice_voided", "invoice_paid", "invoice_succeeded",
+    "invoice_failed", "customer_updated", "customer_deleted", "charge_failed",
+    "charge_refunded", "intent_canceled", "credit_note", "session_completed",
+    "session_expired",
+]
+
+
+def _webhook(client, kind, obj, event_id="evt_late"):
+    return client.post(
+        "/billing/api/v1/webhooks/stripe",
+        data=json.dumps({"id": event_id, "type": kind,
+                         "created": int(datetime.now().timestamp()),
+                         "data": {"object": obj}}),
+        content_type="application/json", HTTP_STRIPE_SIGNATURE="sig",
+    )
+
+
+def _rows_naming(*needles):
+    """Rows of this app's tables that hold any of *needles*, in any column."""
+    from django.apps import apps
+
+    return [
+        (model.__name__, needle)
+        for model in apps.get_app_config("billing").get_models()
+        for row in model.objects.values()
+        for needle in needles
+        if needle in json.dumps(row, default=str)
+    ]
+
+
+@pytest.mark.django_db
+class TestWebhookAfterTheErasure:
+    @pytest.mark.parametrize("kind", LATE)
+    def test_it_leaves_no_row_naming_the_subject(
+        self, client, user, subscription, kind
+    ):
+        _request_erasure(user)
+        event_type, obj = _late(kind, user)
+
+        assert _webhook(client, event_type, obj).status_code == 200
+
+        assert _rows_naming(
+            SUB, CUS, str(user.id), "gone@example.com", "Gone Person", "in_late",
+            "ch_late", "pi_late", "cs_late", "cn_late", "sub_other", "cus_other",
+        ) == []
+        assert StripeWebhookEvent.objects.count() == 0
+
+    @pytest.mark.parametrize("kind", LATE)
+    def test_the_same_event_of_another_customer_is_stored(
+        self, client, user, subscription, kind, django_user_model
+    ):
+        other = django_user_model.objects.create_user(username="other", password="x")
+        _request_erasure(user)
+        event_type, obj = _late(kind, other)
+        obj = json.loads(json.dumps(obj).replace(SUB, "sub_2").replace(CUS, "cus_2"))
+        with patch("stapel_billing.webhooks.get_stripe_handler", return_value=None):
+            assert _webhook(client, event_type, obj).json() == {"status": "ok"}
+        assert StripeWebhookEvent.objects.get().payload["data"]["object"] == obj
+
+    def test_a_dispute_that_names_only_a_known_charge(self, client, user, subscription):
+        _webhook(client, "charge.succeeded", {
+            "object": "charge", "id": "ch_1", "customer": CUS, "payment_intent": "pi_1"},
+            event_id="evt_before")
+        _request_erasure(user)
+        for n, ref in enumerate([{"charge": "ch_1"}, {"payment_intent": "pi_1"}]):
+            assert _webhook(client, "charge.dispute.created", {
+                "object": "dispute", "id": f"dp_{n}",
+                "evidence": {"customer_email_address": "gone@example.com"}, **ref,
+            }, event_id=f"evt_{n}").json() == {"status": "dropped"}
+        assert _rows_naming("ch_1", "pi_1", "dp_", "gone@example.com") == []
+
+    def test_a_dispute_of_a_payment_only_the_ledger_knows(self, client, user, subscription):
+        from stapel_billing.models import Transaction, TransactionType
+
+        wallet, _ = Wallet.objects.get_or_create(user=user)
+        Transaction.objects.create(
+            wallet=wallet, type=TransactionType.CREDIT_PURCHASE, credits_delta=0,
+            balance_after=0, metadata={"stripe_invoice_id": "in_1", "paid_by": {"pi_1": 5}})
+        _request_erasure(user)
+        _webhook(client, "charge.dispute.created",
+                 {"object": "dispute", "id": "dp_1", "payment_intent": "pi_1"})
+        _webhook(client, "invoice_payment.paid", {
+            "object": "invoice_payment", "id": "inpay_1", "invoice": "in_1"}, event_id="evt_2")
+        assert StripeWebhookEvent.objects.count() == 0
+
+    def test_stored_events_and_parked_periods_are_erased(self, client, user, subscription):
+        from stapel_billing.models import PendingSubscriptionPeriod
+
+        PendingSubscriptionPeriod.objects.create(
+            stripe_subscription_id="sub_parked", stripe_customer_id=CUS)
+        with patch("stapel_billing.webhooks.get_stripe_handler", return_value=None):
+            for n, kind in enumerate(LATE):
+                event_type, obj = _late(kind, user)
+                _webhook(client, event_type, obj, event_id=f"evt_{n}")
+        _request_erasure(user)
+        assert _rows_naming(SUB, CUS, str(user.id), "sub_parked", "gone@example.com") == []
+
+    def test_an_event_stored_just_before_the_commit_is_swept(
+        self, client, user, subscription, django_capture_on_commit_callbacks
+    ):
+        from stapel_billing import erased_subjects
+
+        remember = erased_subjects.remember_erased
+
+        def deliver_first(*args):
+            assert _webhook(client, *_late("sub_deleted", user)).json() == {"status": "ok"}
+            remember(*args)
+
+        with django_capture_on_commit_callbacks(execute=True):
+            with patch.object(erased_subjects, "remember_erased", deliver_first):
+                erase_subject("account", str(user.id))
+            assert _rows_naming(SUB)
+        assert _rows_naming(SUB, CUS) == []
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_an_erasure_during_the_delivery_removes_what_it_stored(
+        self, client, user, subscription, fails
+    ):
+        from stapel_billing.models import PendingSubscriptionPeriod
+
+        def handler(event):
+            erase_subject("account", str(user.id))
+            PendingSubscriptionPeriod.objects.create(
+                stripe_subscription_id=SUB, stripe_customer_id=CUS)
+            if fails:
+                raise RuntimeError(f"{SUB} failed")
+
+        def erase_then_fail(log, event):
+            handler(event)
+
+        with patch("stapel_billing.views.services.apply_stored_event", erase_then_fail):
+            answer = _webhook(client, *_late("sub_deleted", user))
+        assert answer.json() == {"status": "dropped"}
+        assert _rows_naming(SUB, CUS) == []
+
+    def test_an_erasure_before_the_handler_stops_it(self, client, user, subscription):
+        from stapel_billing import services
+
+        event_type, obj = _late("sub_deleted", user)
+        log = StripeWebhookEvent.objects.create(
+            stripe_event_id="evt_x", event_type=event_type, payload={})
+        _request_erasure(user)
+        with patch("stapel_billing.webhooks.get_stripe_handler") as handler:
+            assert services.apply_stored_event(
+                log, {"type": event_type, "data": {"object": obj}}) == services.EVENT_DROPPED
+        assert not handler.return_value.called
+        assert StripeWebhookEvent.objects.count() == 0
+
+    def test_a_dropped_event_that_still_charges_is_an_error_line(
+        self, client, user, subscription, caplog
+    ):
+        _request_erasure(user)
+        caplog.clear()
+        with caplog.at_level("INFO", logger="stapel_billing.erased_subjects"):
+            _webhook(client, *_late("sub_live", user))
+            _webhook(client, *_late("sub_deleted", user), event_id="evt_2")
+        lines = [r for r in caplog.records if r.name == "stapel_billing.erased_subjects"]
+        assert [r.levelname for r in lines] == ["ERROR", "INFO"]
+        assert not any(x in caplog.text for x in (SUB, CUS, str(user.id)))
+
+
+@pytest.mark.django_db
+class TestWebhookOfAnOwnerWeDoNotKnow:
+    @pytest.fixture(autouse=True)
+    def provider(self, configure):
+        configure()
+
+    NOBODY = "7f1d0c52-0000-4000-8000-000000000000"
+
+    @pytest.mark.parametrize("named", [NOBODY, "not-an-account"])
+    @pytest.mark.parametrize("event_type,obj", [
+        ("customer.subscription.created", {"object": "subscription", "status": "active"}),
+        ("checkout.session.completed", {"object": "checkout.session", "mode": "payment"}),
+        ("payment_intent.succeeded", {"object": "payment_intent"}),
+    ])
+    def test_nothing_is_stored(self, client, event_type, obj, named):
+        obj = {**obj, "id": "obj_1", "customer": "cus_n", "metadata": {"user_id": named}}
+        assert _webhook(client, event_type, obj).json() == {"status": "dropped"}
+        assert _rows_naming(named, "obj_1", "cus_n") == []
+
+    def test_a_merged_account_s_id_on_a_subscription_that_lives_on(
+        self, client, user, subscription
+    ):
+        event_type, obj = _late("sub_updated", types.SimpleNamespace(id=self.NOBODY))
+        obj = {**obj, "status": "active", "metadata": {"user_id": self.NOBODY}}
+        assert _webhook(client, event_type, obj).json() == {"status": "ok"}
+        assert StripeWebhookEvent.objects.count() == 1
+
+    def test_a_merged_account_s_id_on_a_payment_of_the_survivor(self, client, user):
+        from stapel_billing.models import Transaction, TransactionType
+
+        wallet, _ = Wallet.objects.get_or_create(user=user)
+        Transaction.objects.create(
+            wallet=wallet, type=TransactionType.CREDIT_PURCHASE, credits_delta=0,
+            balance_after=0, metadata={"stripe_payment_intent": "pi_m"})
+        assert _webhook(client, "payment_intent.succeeded", {
+            "object": "payment_intent", "id": "pi_x", "payment_intent": "pi_m",
+            "metadata": {"user_id": self.NOBODY}}).json() == {"status": "ok"}
+
+    @pytest.mark.parametrize("metadata", ["names the user", "names nobody"])
+    def test_a_new_customer_s_subscription_may_come_before_the_checkout(
+        self, client, user, metadata
+    ):
+        from stapel_billing.models import PendingSubscriptionPeriod
+
+        plan = get_plan("pro")
+        end = int((datetime.now() + timedelta(days=30)).timestamp())
+        named = {"user_id": str(user.id)} if metadata == "names the user" else {}
+        assert _webhook(client, "customer.subscription.created", {
+            "object": "subscription", "id": "sub_new", "customer": "cus_new",
+            "status": "active", "current_period_end": end, "metadata": named,
+        }).json() == {"status": "ok"}
+        assert PendingSubscriptionPeriod.objects.filter(
+            stripe_subscription_id="sub_new").exists()
+
+        assert _webhook(client, "checkout.session.completed", {
+            "object": "checkout.session", "id": "cs_new", "customer": "cus_new",
+            "subscription": "sub_new", "mode": "subscription", "payment_status": "paid",
+            "client_reference_id": str(user.id), "currency": plan.currency.lower(),
+            "amount_total": plan.price_cents,
+            "metadata": {"user_id": str(user.id), "plan": "pro"},
+        }, event_id="evt_2").json() == {"status": "ok"}
+        sub = Subscription.objects.get(user=user)
+        assert sub.stripe_subscription_id == "sub_new"
+        assert int(sub.current_period_end.timestamp()) == end
+        assert not PendingSubscriptionPeriod.objects.exists()
 
 
 @pytest.mark.django_db
@@ -696,6 +972,165 @@ class TestStripeOverTheWire:
         with pytest.raises(Exception):
             adapter.cancel_subscription_now(SUB)
 
+    NOT_MEASURED = {
+        "authentication": (401, {"error": {"type": "invalid_request_error",
+                                           "message": "Invalid API Key provided"}}),
+        "permission": (403, {"error": {"type": "invalid_request_error",
+                                       "message": "The provided key does not have access"}}),
+        "bare 404": (404, {"error": {"type": "invalid_request_error",
+                                     "message": "Unrecognized request URL"}}),
+        "other mode": (404, {"error": {
+            "type": "invalid_request_error", "code": "resource_missing",
+            "message": "No such subscription: 'sub_x'; a similar object exists in "
+                       "live mode, but a test mode key was used to make this request."}}),
+    }
+    LIVE = {"id": SUB, "object": "subscription", "status": "active",
+            "cancel_at_period_end": False}
+
+    @pytest.fixture
+    def stripe_row(self, wire, adapter, user, configure):
+        from stapel_billing.providers.stripe import StripeProvider
+
+        configure(PAYMENT_PROVIDER=_path(StripeProvider),
+                  STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT=True)
+        return Subscription.objects.create(
+            user=user, plan="pro", stripe_subscription_id=SUB, stripe_customer_id=CUS)
+
+    @pytest.mark.django_db
+    @pytest.mark.parametrize("answer", NOT_MEASURED)
+    @pytest.mark.parametrize("at", ["read", "cancel"])
+    def test_an_erasure_is_held_when_the_provider_did_not_answer_for_it(
+        self, wire, user, stripe_row, answer, at
+    ):
+        refusal = self.NOT_MEASURED[answer]
+        wire.answers = [refusal] if at == "read" else [(200, self.LIVE), refusal]
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+        assert _request_erasure.receipts == []
+        stripe_row.refresh_from_db()
+        assert stripe_row.stripe_subscription_id == SUB
+
+        wire.answers = [self.GONE]
+        assert len(_request_erasure(user)) == 1
+
+    @pytest.mark.django_db
+    @pytest.mark.parametrize("answer", NOT_MEASURED)
+    @pytest.mark.parametrize("at", ["read", "write"])
+    def test_closure_and_reopening_are_held_too(
+        self, wire, user, stripe_row, answer, at
+    ):
+        refusal = self.NOT_MEASURED[answer]
+        ending = {**self.LIVE, "cancel_at_period_end": True}
+        wire.answers = [refusal] if at == "read" else [(200, self.LIVE), refusal]
+        with pytest.raises(_pending()):
+            _close(user)
+        wire.answers = [(200, self.LIVE), (200, ending)]
+        _close(user)
+        wire.answers = [refusal] if at == "read" else [(200, ending), refusal]
+        with pytest.raises(_pending()):
+            _reopen(user)
+        stripe_row.refresh_from_db()
+        assert stripe_row.cancel_at_period_end is True
+
+    @pytest.mark.django_db
+    def test_a_missing_subscription_completes_every_step(self, wire, user, stripe_row):
+        wire.answers = [(200, self.LIVE), (200, self.LIVE), self.GONE, self.GONE]
+        _close(user)
+        _reopen(user)
+        assert len(_request_erasure(user)) == 1
+        assert [r[0] for r in wire.requests] == ["get", "post", "get", "get"]
+
+    @pytest.fixture
+    def slow_server(self, monkeypatch, adapter):
+        """A provider that accepts the request and feeds its answer slowly."""
+        import socket
+        import threading
+
+        import stripe
+
+        listener = socket.create_server(("127.0.0.1", 0))
+        accepted, stop = [], threading.Event()
+
+        def serve():
+            while True:
+                try:
+                    connection, _ = listener.accept()
+                except OSError:
+                    return
+                accepted.append(connection)
+                try:
+                    connection.recv(4096)
+                    connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+                    while not stop.wait(0.05):
+                        connection.sendall(b" ")
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        monkeypatch.setattr(stripe, "default_http_client", None)
+        monkeypatch.setattr(
+            stripe, "api_base", f"http://127.0.0.1:{listener.getsockname()[1]}")
+        yield accepted
+        stop.set()
+        listener.close()
+        for connection in accepted:
+            connection.close()
+
+    @pytest.mark.parametrize("operation", [
+        "fetch_subscription", "cancel_subscription", "cancel_subscription_now",
+        "resume_subscription"])
+    def test_a_bounded_call_ends_at_its_deadline_after_one_attempt(
+        self, slow_server, adapter, monkeypatch, operation
+    ):
+        import time
+
+        import stripe
+
+        monkeypatch.setattr(type(adapter), "SUBSCRIPTION_CALL_DEADLINE_SECONDS", 0.5)
+        started = time.monotonic()
+        with adapter.bounded_calls(), pytest.raises(stripe.StripeError):
+            getattr(adapter, operation)(SUB)
+        assert time.monotonic() - started < 3
+        assert len(slow_server) == 1
+
+    def test_a_bounded_call_tells_the_sdk_not_to_retry(
+        self, wire, adapter, configure, monkeypatch
+    ):
+        configure(STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT=True)
+        retries, send = [], wire.request_with_retries
+
+        def spy(*args, **kwargs):
+            retries.append(kwargs.get("max_network_retries"))
+            return send(*args, **kwargs)
+
+        monkeypatch.setattr(wire, "request_with_retries", spy)
+        wire.answers = [(200, self.LIVE)]
+        with adapter.bounded_calls():
+            adapter.fetch_subscription(SUB)
+        assert retries == [0]
+
+    @pytest.mark.django_db
+    def test_every_closure_call_is_bounded(self, wire, user, stripe_row, monkeypatch):
+        from stapel_billing.providers.stripe import StripeProvider, _bounded
+
+        seen, real = [], StripeProvider._subscription_call
+
+        def spy(self, stripe, operation, *args):
+            seen.append((operation, _bounded.get()))
+            return real(self, stripe, operation, *args)
+
+        monkeypatch.setattr(StripeProvider, "_subscription_call", spy)
+        ending = {**self.LIVE, "cancel_at_period_end": True}
+        wire.answers = [(200, self.LIVE), (200, ending), (200, ending), (200, self.LIVE),
+                        (200, self.LIVE), (200, {**self.LIVE, "status": "canceled"})]
+        _close(user)
+        _reopen(user)
+        _request_erasure(user)
+        assert seen == [("retrieve", True), ("update", True), ("retrieve", True),
+                        ("update", True), ("retrieve", True), ("cancel", True)]
+        assert _bounded.get() is False
+
     def test_an_answer_that_is_not_canceled_raises(self, wire, adapter):
         from stapel_billing.providers.base import ProviderUnavailable
 
@@ -718,7 +1153,8 @@ class TestStripeOverTheWire:
 
         from stapel_billing.providers.stripe import StripeProvider
 
-        configure(PAYMENT_PROVIDER=_path(StripeProvider))
+        configure(PAYMENT_PROVIDER=_path(StripeProvider),
+                  STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT=True)
         row = Subscription.objects.create(
             user=user, plan="pro", stripe_subscription_id=SUB, stripe_customer_id=CUS)
         live = {"id": SUB, "object": "subscription", "status": "active",

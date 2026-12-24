@@ -73,6 +73,8 @@ GRANT_SCOPES = frozenset({
     "notify_subscription_ending",
     "plan_checkout",
     "plan_checkout_session",
+    "erased_user",
+    "erased_object",
 })
 
 ANY = "*"
@@ -129,22 +131,26 @@ def _first_params(params, many):
     return params or ()
 
 
-def _grant_scope(sql: str, params, many) -> str:
+def _grant_scopes(sql: str, params, many) -> list[str]:
+    """The scopes a grant statement names; ``?`` for one that cannot be read."""
     values = _first_params(params, many)
     insert = _TARGET["INSERT"].match(sql)
     if insert:
         columns = _QUOTED.findall(insert.group(2))
         if "scope" in columns and isinstance(values, (list, tuple)):
             index = columns.index("scope")
-            if index < len(values) and values[index] in GRANT_SCOPES:
-                return values[index]
-        return "?"
+            # A bulk insert through UNNEST passes one list per column.
+            named = values[index] if index < len(values) else None
+            named = named if isinstance(named, (list, tuple)) else [named]
+            if named:
+                return sorted({v if v in GRANT_SCOPES else "?" for v in named})
+        return ["?"]
     if isinstance(values, dict):
         values = list(values.values())
     for value in values if isinstance(values, (list, tuple)) else ():
         if isinstance(value, str) and value in GRANT_SCOPES:
-            return value
-    return "?"
+            return [value]
+    return ["?"]
 
 
 def classify(sql: str, params=None, many=False) -> list[str]:
@@ -171,10 +177,10 @@ def classify(sql: str, params=None, many=False) -> list[str]:
         label = TABLES.get(table)
         if label is None:
             continue
+        found = [label]
         if label == "grant":
-            label = f"grant:{_grant_scope(sql, params, many)}"
-        if label not in labels:
-            labels.append(label)
+            found = [f"grant:{scope}" for scope in _grant_scopes(sql, params, many)]
+        labels.extend(each for each in found if each not in labels)
     return labels
 
 

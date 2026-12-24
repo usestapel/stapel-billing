@@ -829,6 +829,11 @@ class ProviderGrant(models.Model):
     #: A cancelled closure: ``external_id`` = ``"<user id>:<unix ms>"``. A
     #: closure event older than it is not acted on.
     SCOPE_CLOSURE_CANCELLED = "closure_cancelled"
+    #: Digests an erasure leaves (``erased_subjects``): ``external_id`` =
+    #: ``gdpr.pseudonymize`` of the user id / of a provider id of theirs. An
+    #: event that holds one is not stored.
+    SCOPE_ERASED_USER = "erased_user"
+    SCOPE_ERASED_OBJECT = "erased_object"
 
     #: Rows written by this library about its own decisions, not about an
     #: object a provider issued (also used by SCOPE_PLAN_BUNDLE).
