@@ -73,6 +73,12 @@ wants an environment switch reads its own variable and passes a real bool into
 | PAYMENT_POLL_BUDGET_SECONDS | env | seconds one poll run may take before it stops (`truncated`). | no | 50 |
 | PAYMENT_REFRESH_MIN_SECONDS | env | how often a payer's `?refresh=true` may ask the provider. | no | 10 |
 | HELD_PAYMENT_POLICY | env | a payment the provider holds for capture: `capture` (take it when the amount matches) or `wait` (let the provider release it at its deadline). | no | capture |
+| CANCEL_SURVEY | env | `subscription/cancel` accepts, validates and stores why the subscriber leaves. | no | false |
+| CANCEL_SURVEY_REQUIRED | env | refuse a cancel without a valid reason. Needs `CANCEL_SURVEY` (`E117`). Does not cover the provider's own portal: disable cancellation there. | no | false |
+| CANCEL_SURVEY_REASONS | settings | the accepted reason codes in display order, each `[a-z][a-z0-9_]{0,63}`. Never read from the environment. | no | quality, price_or_limits, no_longer_needed, missing_features, technical_issues, switched_service, other |
+| CANCEL_SURVEY_COMMENT_REQUIRED | env | an answer needs a comment. Needs `CANCEL_SURVEY` (`E117`). | no | false |
+| CANCEL_SURVEY_COMMENT_MIN_LENGTH | env | shortest comment after trimming, applied while a comment is required. | no | 10 |
+| CANCEL_SURVEY_COMMENT_MAX_LENGTH | env | longest comment after trimming, always applied. | no | 2000 |
 | BILLING_CREDITS | settings | route axis: `wallet`, `wallet/transactions`. Off: 404, absent from the schema, `GET capabilities` reports `credits.wallet: false`. Never read from the environment. | no | true |
 | BILLING_CREDIT_PURCHASES | settings | route axis: `checkout` (packages and plans) and `checkout/simulate`. Needs `BILLING_CREDITS` (`E111`). The portal, `subscription` and `subscription/cancel` stay mounted. Never read from the environment. | no | true |
 | BILLING_STRIPE_WEBHOOK | settings | route axis: `webhooks/stripe`. Never read from the environment. | no | true |

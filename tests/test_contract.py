@@ -66,7 +66,7 @@ ARTIFACTS = TRIAD + ("schema.v2.json", "capabilities.json", "llms.txt")
 #: Kept in step with LLMS_BUDGET in the Makefile — the gate and the emitter
 #: have to agree on the ceiling, or `make contract` would write an artifact
 #: this test then refuses to regenerate.
-LLMS_BUDGET = "9260"
+LLMS_BUDGET = "9370"
 
 
 def _emit(out_dir: Path) -> None:
@@ -214,6 +214,7 @@ def test_capabilities_axes_inventory():
     axes = {a["key"]: a for a in doc["axes"]}
     assert set(axes) == {
         "PAYMENT_PROVIDER",
+        "CANCEL_SURVEY",
         "BILLING_CREDITS",
         "BILLING_CREDIT_PURCHASES",
         "BILLING_STRIPE_WEBHOOK",
@@ -225,6 +226,7 @@ def test_capabilities_axes_inventory():
     assert axis["default"] == "stapel_billing.providers.stripe.StripeProvider"
     assert axis["group"] == "billing.provider"
     assert {k: a["default"] for k, a in axes.items() if k != "PAYMENT_PROVIDER"} == {
+        "CANCEL_SURVEY": False,
         "BILLING_CREDITS": True,
         "BILLING_CREDIT_PURCHASES": True,
         "BILLING_STRIPE_WEBHOOK": True,

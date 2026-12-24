@@ -1,11 +1,15 @@
 # Errors — Español
 
-`80` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.es.json`.
+`84` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.es.json`.
 
 | Código | Estado | Parámetros | Acción | Texto |
 |---|---|---|---|---|
 | `error.400.amount_invalid` | 400 | — | `fix_input` | El importe debe ser un número entero positivo |
 | `error.400.bad_request` | 400 | — | `fix_input` | Solicitud incorrecta |
+| `error.400.cancellation_comment_too_long` | 400 | `max_length` | `fix_input` | El comentario debe tener como máximo {max_length} caracteres |
+| `error.400.cancellation_comment_too_short` | 400 | `min_length` | `fix_input` | El comentario debe tener al menos {min_length} caracteres |
+| `error.400.cancellation_reason_invalid` | 400 | — | `fix_input` | Motivo de cancelación desconocido |
+| `error.400.cancellation_survey_required` | 400 | — | `fix_input` | Elige un motivo de cancelación |
 | `error.400.captcha_invalid` | 400 | — | `retry` | La verificación del captcha ha fallado. Inténtalo de nuevo. |
 | `error.400.captcha_required` | 400 | — | `retry` | Se requiere el token del captcha. |
 | `error.400.expected_list` | 400 | — | `fix_input` | Se esperaba una lista de elementos |

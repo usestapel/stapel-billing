@@ -51,6 +51,7 @@ class TestGDPRExport:
             "transactions": [],
             "subscription": {},
             "payments": [],
+            "cancellation_surveys": [],
         }
 
 

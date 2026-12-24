@@ -122,7 +122,10 @@ PYTHON ?= python3
 # error.409.plan_not_purchasable: a refusal a client must handle by name
 # (its params.resolution decides what to offer). No surface entry was
 # added; measured 9252.
-LLMS_BUDGET ?= 9260
+# Raised again for the cancellation survey, by its axis line and its four
+# error keys: each is a refusal a client must handle by name. No surface
+# entry was added; measured 9362.
+LLMS_BUDGET ?= 9370
 
 contract:
 	$(PYTHON) -m stapel_billing._codegen --out docs

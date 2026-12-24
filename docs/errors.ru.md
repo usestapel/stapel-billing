@@ -1,11 +1,15 @@
 # Errors — Русский
 
-`80` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.ru.json`.
+`84` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.ru.json`.
 
 | Код | Статус | Параметры | Действие | Текст |
 |---|---|---|---|---|
 | `error.400.amount_invalid` | 400 | — | `fix_input` | Сумма должна быть положительным целым числом |
 | `error.400.bad_request` | 400 | — | `fix_input` | Некорректный запрос |
+| `error.400.cancellation_comment_too_long` | 400 | `max_length` | `fix_input` | Максимальная длина комментария в символах: {max_length} |
+| `error.400.cancellation_comment_too_short` | 400 | `min_length` | `fix_input` | Минимальная длина комментария в символах: {min_length} |
+| `error.400.cancellation_reason_invalid` | 400 | — | `fix_input` | Неизвестная причина отмены |
+| `error.400.cancellation_survey_required` | 400 | — | `fix_input` | Выберите причину отмены |
 | `error.400.captcha_invalid` | 400 | — | `retry` | Проверка капчи не пройдена. Пожалуйста, попробуйте ещё раз. |
 | `error.400.captcha_required` | 400 | — | `retry` | Требуется токен капчи. |
 | `error.400.expected_list` | 400 | — | `fix_input` | Ожидался список элементов |

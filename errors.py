@@ -13,6 +13,11 @@ ERR_400_INVALID_STRIPE_SIGNATURE = "error.400.invalid_stripe_signature"
 ERR_400_REDIRECT_URL_NOT_CONFIGURED = "error.400.redirect_url_not_configured"
 ERR_400_REDIRECT_URL_NOT_ALLOWED = "error.400.redirect_url_not_allowed"
 ERR_400_INVALID_WEBHOOK_PAYLOAD = "error.400.invalid_webhook_payload"
+# The cancellation survey (cancellation.py)
+ERR_400_CANCELLATION_SURVEY_REQUIRED = "error.400.cancellation_survey_required"
+ERR_400_CANCELLATION_REASON_INVALID = "error.400.cancellation_reason_invalid"
+ERR_400_CANCELLATION_COMMENT_TOO_SHORT = "error.400.cancellation_comment_too_short"
+ERR_400_CANCELLATION_COMMENT_TOO_LONG = "error.400.cancellation_comment_too_long"
 ERR_403_FORBIDDEN_BILLING = "error.403.forbidden_billing"
 ERR_409_DUPLICATE_WEBHOOK = "error.409.duplicate_webhook_event"
 ERR_409_SUBSCRIPTION_NOT_PAID = "error.409.subscription_not_paid"
@@ -58,6 +63,10 @@ BILLING_ERRORS = {
         "Redirect URL origin is not allowlisted for this deployment"
     ),
     ERR_400_INVALID_WEBHOOK_PAYLOAD: "Invalid Stripe webhook payload",
+    ERR_400_CANCELLATION_SURVEY_REQUIRED: "Choose a reason for cancelling",
+    ERR_400_CANCELLATION_REASON_INVALID: "Unknown cancellation reason",
+    ERR_400_CANCELLATION_COMMENT_TOO_SHORT: "The comment must be at least {min_length} characters long",
+    ERR_400_CANCELLATION_COMMENT_TOO_LONG: "The comment must be at most {max_length} characters long",
     ERR_403_FORBIDDEN_BILLING: "Forbidden: cannot manage this billing account",
     ERR_409_DUPLICATE_WEBHOOK: "Stripe event already processed",
     ERR_409_SUBSCRIPTION_NOT_PAID: "There is no paid subscription to cancel",
@@ -150,6 +159,11 @@ BILLING_REMEDIATION = {
     ERR_400_REDIRECT_URL_NOT_CONFIGURED: "contact_support",
     ERR_400_REDIRECT_URL_NOT_ALLOWED: "contact_support",
     ERR_400_INVALID_WEBHOOK_PAYLOAD: "contact_support",
+    # The body of POST subscription/cancel: the subscriber completes the survey.
+    ERR_400_CANCELLATION_SURVEY_REQUIRED: "fix_input",
+    ERR_400_CANCELLATION_REASON_INVALID: "fix_input",
+    ERR_400_CANCELLATION_COMMENT_TOO_SHORT: "fix_input",
+    ERR_400_CANCELLATION_COMMENT_TOO_LONG: "fix_input",
     ERR_403_FORBIDDEN_BILLING: "contact_support",
     ERR_409_DUPLICATE_WEBHOOK: "retry",
     ERR_409_SUBSCRIPTION_NOT_PAID: "verify",

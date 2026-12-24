@@ -1,5 +1,9 @@
 {
   "error.400.amount_invalid": "El importe debe ser un número entero positivo",
+  "error.400.cancellation_comment_too_long": "El comentario debe tener como máximo {max_length} caracteres",
+  "error.400.cancellation_comment_too_short": "El comentario debe tener al menos {min_length} caracteres",
+  "error.400.cancellation_reason_invalid": "Motivo de cancelación desconocido",
+  "error.400.cancellation_survey_required": "Elige un motivo de cancelación",
   "error.400.idempotency_key_invalid": "Se requiere una clave de idempotencia de hasta 255 caracteres.",
   "error.400.invalid_package": "Paquete de créditos no válido",
   "error.400.invalid_plan": "Plan de suscripción no válido",

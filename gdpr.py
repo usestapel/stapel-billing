@@ -102,8 +102,13 @@ class BillingGDPRProvider(GDPRProvider):
         except Subscription.DoesNotExist:
             sub_data = {}
 
-        from .models import Payment
+        from .models import CancellationSurvey, Payment
 
+        surveys = list(
+            CancellationSurvey.objects.filter(user_id=user_id)
+            .order_by('cancelled_at')
+            .values('plan', 'reason', 'comment', 'cancelled_at')
+        )
         payments = []
         for p in Payment.objects.filter(payer_id=str(user_id)).prefetch_related('items'):
             payments.append({
@@ -130,6 +135,7 @@ class BillingGDPRProvider(GDPRProvider):
             'credit_debts': _serialize_dates(debts),
             'transactions': _serialize_dates(transactions),
             'subscription': sub_data,
+            'cancellation_surveys': _serialize_dates(surveys),
         }
 
     def delete(self, user_id: int) -> None:
@@ -348,6 +354,7 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
         'credit_debts': 0,
         'webhook_events': 0,
         'payments': 0,
+        'cancellation_surveys': 0,
     }
 
     customer_ids: list[str] = []
@@ -397,7 +404,12 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     counts['webhook_events'] = _scrub_webhook_payloads(customer_ids, subscription_ids)
     # Reference payments: the payer is detached, the payment (amounts,
     # references, provider ids, statuses) is the recipient's financial record.
-    from .models import Payment
+    from .models import CancellationSurvey, Payment
+
+    # The person's own words, not a financial record: deleted.
+    counts['cancellation_surveys'], _ = CancellationSurvey.objects.filter(
+        user_id=key
+    ).delete()
 
     counts['payments'] = Payment.objects.filter(payer_id=key).update(
         payer_id=pseudonymize(key)

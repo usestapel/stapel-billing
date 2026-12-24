@@ -43,6 +43,7 @@ from stapel_core.signals import payment_completed, subscription_changed
 from . import internal
 from .catalog import CREDIT_PACKAGES_BY_SLUG, get_plan, plan_rank, plan_slugs
 from .models import (
+    CancellationSurvey,
     CreditDebt,
     CreditHold,
     CreditLot,
@@ -1423,6 +1424,7 @@ def merge_wallets(*, from_user_id, into_user_id) -> dict[str, int]:
     # webhook for either user takes its subscription and then its wallet.
     _lock_subscriptions_of(from_user_id, into_user_id)
     counts["subscriptions"] = _merge_subscription(from_user_id, into_user_id)
+    CancellationSurvey.objects.filter(user_id=from_user_id).update(user_id=into_user_id)
 
     merged = Wallet.objects.filter(user_id=from_user_id).first()
     if merged is None:

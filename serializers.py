@@ -20,6 +20,7 @@ from .dto import (
     PlanResponse,
     SimulatedCheckoutRequest,
     SimulatedCheckoutResponse,
+    SubscriptionCancelRequest,
     SubscriptionResponse,
     TransactionListResponse,
     TransactionResponse,
@@ -128,6 +129,11 @@ class CheckoutResponseSerializer(StapelDataclassSerializer):
 class SubscriptionResponseSerializer(StapelDataclassSerializer):
     class Meta:
         dataclass = SubscriptionResponse
+
+
+class SubscriptionCancelRequestSerializer(StapelDataclassSerializer):
+    class Meta:
+        dataclass = SubscriptionCancelRequest
 
 
 class CustomerPortalResponseSerializer(StapelDataclassSerializer):

@@ -35,7 +35,6 @@ rewriting each view's ``permission_classes`` — see that class for why.
 
 import logging
 
-from django.utils import timezone
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import permissions, status
@@ -54,7 +53,7 @@ from stapel_core.django.api.permissions import (
 )
 from stapel_core.django.openapi.schemas import StapelErrorSerializer
 
-from . import redirects, services
+from . import cancellation, redirects, services
 from .catalog import CREDIT_PACKAGES, PLANS
 from .dto import (
     SimulatedCheckoutResponse,
@@ -104,6 +103,7 @@ from .serializers import (
     CreditDebitRequestSerializer,
     CreditOperationResponseSerializer,
     CustomerPortalResponseSerializer,
+    SubscriptionCancelRequestSerializer,
     SubscriptionResponseSerializer,
     TransactionListResponseSerializer,
     WalletResponseSerializer,
@@ -536,6 +536,7 @@ class SubscriptionView(SerializerSeamMixin, GuestDeniedMixin, APIView):
 @extend_schema(tags=["Subscription"])
 class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
     permission_classes = [permissions.IsAuthenticated]
+    request_serializer_class = SubscriptionCancelRequestSerializer
     response_serializer_class = SubscriptionResponseSerializer
 
     @extend_schema(
@@ -546,12 +547,20 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
             "`cancel_at_period_end: true` and the `current_period_end` it "
             "runs to. Refused with `error.409.subscription_not_paid` when "
             "there is no paid subscription (`is_paid: false`) — the free "
-            "plan is not a subscription and has nothing to cancel. Takes no "
-            "request body."
+            "plan is not a subscription and has nothing to cancel. "
+            "Repeating it is safe: a subscription already set to end "
+            "answers 200 again and changes nothing. The body is the "
+            "cancellation survey that capabilities `cancel_survey` "
+            "describes; it is ignored while the survey is off. An answer "
+            "the survey does not accept is refused with 400 "
+            "`error.400.cancellation_survey_required`, "
+            "`cancellation_reason_invalid`, `cancellation_comment_too_short` "
+            "or `cancellation_comment_too_long`, and nothing is cancelled."
         ),
-        request=None,
+        request=SubscriptionCancelRequestSerializer,
         responses={
             200: SubscriptionResponseSerializer,
+            400: StapelErrorSerializer,
             404: StapelErrorSerializer,
             409: StapelErrorSerializer,
             501: StapelErrorSerializer,
@@ -572,6 +581,24 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
             # had never paid, which is what let a client believe the free
             # plan was a cancellable thing.
             return StapelErrorResponse(409, ERR_409_SUBSCRIPTION_NOT_PAID)
+        if sub.cancel_at_period_end:
+            return self._answer(sub)
+        survey = cancellation.survey_config()
+        answer, known = None, set()
+        if survey.enabled:
+            ser = self.get_request_serializer_class()(data=request.data or {})
+            ser.is_valid(raise_exception=True)
+            try:
+                answer = cancellation.accept_answer(
+                    request.user, ser.validated_data, survey
+                )
+            except cancellation.CancelAlreadyDone:
+                return self._answer(sub)
+            except cancellation.CancelRefused as refused:
+                return StapelErrorResponse(
+                    refused.status, refused.key, params=refused.params
+                )
+            known = cancellation.answered_surveys(request.user)
         # `is_paid` guarantees a provider id, so this call is unconditional
         # now: there is no "cancel locally only" branch left to take.
         try:
@@ -594,9 +621,9 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
         # customer off from service they have already bought. The webhook
         # confirms the same two fields a moment later; this write is so the
         # RESPONSE to the click already tells the truth.
-        sub.cancelled_at = timezone.now()
-        sub.cancel_at_period_end = True
-        sub.save(update_fields=["cancelled_at", "cancel_at_period_end", "updated_at"])
+        return self._answer(cancellation.record_cancel(sub, answer, known))
+
+    def _answer(self, sub):
         response_cls = self.get_response_serializer_class()
         return StapelResponse(response_cls(_sub_to_dto(sub)))
 

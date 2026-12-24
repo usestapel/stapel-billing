@@ -222,6 +222,27 @@ DEFAULTS = {
     # already paid) or "wait" (leave it pending; the provider releases it at
     # its own deadline). Provider adapters map their held status onto this.
     "HELD_PAYMENT_POLICY": "capture",
+    # ── Cancellation survey (cancellation.py) ───────────────────────────
+    # POST subscription/cancel accepts and stores why the subscriber leaves.
+    "CANCEL_SURVEY": False,
+    # Refuse a cancel without a valid reason code. Needs CANCEL_SURVEY.
+    "CANCEL_SURVEY_REQUIRED": False,
+    # The codes a client may send, in display order: [a-z][a-z0-9_]{0,63}.
+    # Labels are the client's.
+    "CANCEL_SURVEY_REASONS": [
+        "quality",
+        "price_or_limits",
+        "no_longer_needed",
+        "missing_features",
+        "technical_issues",
+        "switched_service",
+        "other",
+    ],
+    # An answer must carry a comment of at least MIN_LENGTH characters after
+    # trimming. While this is off a comment may be absent or shorter.
+    "CANCEL_SURVEY_COMMENT_REQUIRED": False,
+    "CANCEL_SURVEY_COMMENT_MIN_LENGTH": 10,
+    "CANCEL_SURVEY_COMMENT_MAX_LENGTH": 2000,
     # ── Route axes: which blocks of the HTTP surface exist ──────────────
     # A block whose axis is off is not mounted: 404, absent from the OpenAPI
     # schema, reported false by GET v1/capabilities. Existing surfaces stay
@@ -291,6 +312,8 @@ billing_settings = AppSettings(
         "REFERENCE_TYPES",
         "REFERENCE_PROVIDERS",
         "PAYMENT_SCOPE_PROVIDER",
+        # A list; a variable of this name must not break the cancel.
+        "CANCEL_SURVEY_REASONS",
         *SURFACE_AXES,
     ),
 )
@@ -357,6 +380,21 @@ def allow_unconfigured_payment_provider() -> bool:
     return _opened("ALLOW_UNCONFIGURED_PAYMENT_PROVIDER")
 
 
+def cancel_survey_on() -> bool:
+    """``CANCEL_SURVEY`` as a bool (see :data:`_TRUTHY`)."""
+    return _opened("CANCEL_SURVEY")
+
+
+def cancel_survey_required() -> bool:
+    """``CANCEL_SURVEY_REQUIRED`` as a bool (see :data:`_TRUTHY`)."""
+    return _opened("CANCEL_SURVEY_REQUIRED")
+
+
+def cancel_survey_comment_required() -> bool:
+    """``CANCEL_SURVEY_COMMENT_REQUIRED`` as a bool (see :data:`_TRUTHY`)."""
+    return _opened("CANCEL_SURVEY_COMMENT_REQUIRED")
+
+
 def hold_default_ttl_seconds() -> int:
     """``HOLD_DEFAULT_TTL_SECONDS`` as a non-negative int (0 = never sweep).
 
@@ -413,6 +451,9 @@ __all__ = [
     "reference_payments_on",
     "billing_settings",
     "allow_unconfigured_payment_provider",
+    "cancel_survey_comment_required",
+    "cancel_survey_on",
+    "cancel_survey_required",
     "credit_purchases_disabled",
     "hold_default_ttl_seconds",
     "legacy_idempotency_json_lookup",

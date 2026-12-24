@@ -1,11 +1,15 @@
 # Errors — English
 
-`80` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.en.json`.
+`84` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.en.json`.
 
 | Code | Status | Params | Remediation | Text |
 |---|---|---|---|---|
 | `error.400.amount_invalid` | 400 | — | `fix_input` | Amount must be a positive integer |
 | `error.400.bad_request` | 400 | — | `fix_input` | Bad request |
+| `error.400.cancellation_comment_too_long` | 400 | `max_length` | `fix_input` | The comment must be at most {max_length} characters long |
+| `error.400.cancellation_comment_too_short` | 400 | `min_length` | `fix_input` | The comment must be at least {min_length} characters long |
+| `error.400.cancellation_reason_invalid` | 400 | — | `fix_input` | Unknown cancellation reason |
+| `error.400.cancellation_survey_required` | 400 | — | `fix_input` | Choose a reason for cancelling |
 | `error.400.captcha_invalid` | 400 | — | `retry` | Captcha verification failed. Please try again. |
 | `error.400.captcha_required` | 400 | — | `retry` | Captcha token is required. |
 | `error.400.expected_list` | 400 | — | `fix_input` | Expected a list of items |

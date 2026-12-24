@@ -865,7 +865,8 @@ class TestHousekeeping:
         counts = erase_subject("account", user.pk)
 
         assert set(counts) == {"wallets", "subscriptions", "transactions", "credit_holds",
-                               "credit_debts", "webhook_events", "payments"}
+                               "credit_debts", "webhook_events", "payments",
+                               "cancellation_surveys"}
         assert rows(LEASE) == [str(other.pk)]
         assert rows(SESSION) == [f"{other.pk}:{sid('cs', str(other.pk))}"]
         assert ProviderGrant.objects.filter(pk=kept.pk).exists()

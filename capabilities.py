@@ -1,4 +1,5 @@
-"""``GET v1/capabilities`` — which billing surfaces this deployment mounts.
+"""``GET v1/capabilities`` — which billing surfaces this deployment mounts,
+and what its cancel asks.
 
 The answer and the URLconf read the same flag tuples (``urls_v1.*_FLAGS``).
 The routes are fixed when the URLconf is imported; the answer is read per
@@ -13,6 +14,7 @@ def surface_capabilities():
     from stapel_core.django.surface import flags_on
 
     from . import urls_v1 as gates
+    from .cancellation import survey_config
     from .conf import billing_settings as s
     from .dto import BillingCapabilities, CreditsCapabilities, WebhooksCapabilities
     from .providers.mock import mock_allowed
@@ -27,6 +29,7 @@ def surface_capabilities():
         internal_api=flags_on(s, gates.INTERNAL_API_FLAGS),
         reference_payments=reference_payments,
         mock_driver=reference_payments and mock_allowed(),
+        cancel_survey=survey_config(),
     )
 
 

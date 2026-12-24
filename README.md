@@ -27,10 +27,10 @@ pip install stapel-billing
 | Version | `0.29.2` |
 | Python | `>=3.11` (3.11, 3.12, 3.13, 3.14) |
 | HTTP operations | 21 |
-| Config axes | 6 |
+| Config axes | 7 |
 | Usage surface | 76 |
 | Extension points | 6 |
-| Error codes | 80 |
+| Error codes | 84 |
 | Fleet dependencies | [`stapel-auth`](https://github.com/usestapel/stapel-auth) (optional) · [`stapel-core`](https://github.com/usestapel/stapel-core) |
 
 ## Documentation
@@ -136,6 +136,7 @@ is still a query. Off by default; who counts as internal is
 | `payment.completed` | [schema](schemas/emits/payment.completed.json) | A payment transaction completed successfully. |
 | `payment.failed` | [schema](schemas/emits/payment.failed.json) | A payment attempt was declined. Nothing was granted, so nothing is clawed back — the fact exists to be told to the payer. |
 | `subscription.changed` | [schema](schemas/emits/subscription.changed.json) | User subscription plan or status changed. Carries `cancel_at_period_end`, which no consumer can infer from `status`. |
+| `subscription.cancellation_surveyed` | [schema](schemas/emits/subscription.cancellation_surveyed.json) | A subscriber cancelled and said why: the reason code, never the comment text. Only while the cancellation survey is on. |
 
 ### Consumes
 | `user.deleted` | [schema](schemas/consumes/user.deleted.json) |

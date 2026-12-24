@@ -314,6 +314,13 @@ def test_the_shipped_defaults():
 # ─── GET capabilities ─────────────────────────────────────────────────
 
 
+#: No axis turns the survey on, and its keys are there all the same.
+SURVEY_OFF = {
+    "enabled": False, "required": False, "reasons": [], "comment_required": False,
+    "comment_min_length": 0, "comment_max_length": 2000,
+}
+
+
 def _capabilities(client, settings, config, posture=None):
     from stapel_billing.conf import billing_settings
 
@@ -334,6 +341,7 @@ def test_capabilities_with_every_axis_on(client, settings):
         "internal_api": True,
         "reference_payments": True,
         "mock_driver": False,
+        "cancel_survey": SURVEY_OFF,
     }
 
 
@@ -345,6 +353,7 @@ def test_capabilities_under_the_shipped_defaults(client, settings):
         "internal_api": True,
         "reference_payments": False,
         "mock_driver": False,
+        "cancel_survey": SURVEY_OFF,
     }
 
 
@@ -357,6 +366,7 @@ def test_capabilities_with_every_axis_off(client, settings):
         "internal_api": False,
         "reference_payments": False,
         "mock_driver": False,
+        "cancel_survey": SURVEY_OFF,
     }
 
 
