@@ -634,6 +634,12 @@ def test_environment_text_is_read_as_what_it_says(client, provider, settings, mo
 
 
 @pytest.mark.django_db
+def test_a_string_in_the_settings_dict_is_read_as_what_it_says(client, provider, settings):
+    configure(settings, CANCEL_SURVEY="false")
+    assert _capability(client)["enabled"] is False
+
+
+@pytest.mark.django_db
 def test_a_broken_configuration_never_blocks_a_cancel(
     authed_client, client, sub, provider, settings
 ):
