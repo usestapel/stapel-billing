@@ -62,6 +62,9 @@ class NoProviderCustomerError(LookupError):
 CHECKOUT_EXPIRED = "expired"
 CHECKOUT_ALREADY_EXPIRED = "already_expired"
 CHECKOUT_PAID = "paid"
+#: The provider has no such session: it cannot be paid, or the key belongs to
+#: another account.
+CHECKOUT_MISSING = "missing"
 
 
 class ReferencePaymentsUnsupported(NotImplementedError):
@@ -212,7 +215,8 @@ class PaymentProvider(ABC):
         """Make an open checkout session unpayable.
 
         Answers :data:`CHECKOUT_EXPIRED` (expired now),
-        :data:`CHECKOUT_ALREADY_EXPIRED` (it could not be paid anyway) or
+        :data:`CHECKOUT_ALREADY_EXPIRED` (it could not be paid anyway),
+        :data:`CHECKOUT_MISSING` (the provider has no such session) or
         :data:`CHECKOUT_PAID` (the provider refused because the session is
         complete or being paid: a new session must not be created). Raise
         :class:`ProviderUnavailable` when the provider did not answer: the
@@ -261,6 +265,19 @@ class PaymentProvider(ABC):
         """
         raise NotImplementedError(
             f"{type(self).__name__} cannot end a subscription immediately."
+        )
+
+    def customer_exists(self, customer_id: str) -> bool:
+        """Can the customer be read with this key? A deleted one counts.
+
+        Asked when the provider does not know a subscription or a checkout
+        session: only an account that knows the customer can say that. False
+        means the provider answered that it has no such customer; no answer
+        raises. Not abstract: the default raises :class:`NotImplementedError`,
+        and an erasure then waits for an operator.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot read a customer."
         )
 
     def resume_subscription(self, subscription_id: str) -> None:

@@ -270,7 +270,7 @@ class TestNotRefused:
         resp = authed_client.post(CHECKOUT_URL, {"package": "starter"}, format="json")
         assert resp.status_code == 200
         assert len(STATE.creates) == 1 and STATE.creates[0]["options"] == {}
-        assert ProviderGrant.objects.count() == 0
+        assert not ProviderGrant.objects.exclude(scope="package_checkout_session").exists()
 
     def test_a_subscription_set_to_end_at_its_period_end(self, authed_client, user):
         row(user, cancel_at_period_end=True)
@@ -983,10 +983,17 @@ class TestStripeAdapter:
         stripe_sessions.retrieve_error = _StripeError("timed out", None)
         assert self._stripe().expire_checkout_session("cs_1") == "paid"
 
-    def test_no_such_session_is_already_expired(self, stripe_sessions):
-        stripe_sessions.expire_error = _StripeError("no such session", 404)
-        stripe_sessions.retrieve_error = _StripeError("no such session", 404)
-        assert self._stripe().expire_checkout_session("cs_1") == "already_expired"
+    def test_no_such_session_is_missing(self, stripe_sessions):
+        gone = _StripeError("no such session", 404)
+        gone.code = "resource_missing"
+        stripe_sessions.expire_error = stripe_sessions.retrieve_error = gone
+        assert self._stripe().expire_checkout_session("cs_1") == "missing"
+
+    def test_a_404_without_the_code_is_no_answer(self, stripe_sessions):
+        stripe_sessions.expire_error = _StripeError("unknown url", 404)
+        stripe_sessions.retrieve_error = _StripeError("unknown url", 404)
+        with pytest.raises(ProviderUnavailable):
+            self._stripe().expire_checkout_session("cs_1")
 
     @pytest.mark.parametrize("http_status", [None, 401, 409, 429, 500, 503])
     def test_no_answer_is_unavailable_not_paid(self, stripe_sessions, http_status):

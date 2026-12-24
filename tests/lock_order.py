@@ -75,6 +75,7 @@ GRANT_SCOPES = frozenset({
     "plan_checkout_session",
     "erased_user",
     "erased_object",
+    "package_checkout_session",
 })
 
 ANY = "*"

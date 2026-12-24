@@ -2,8 +2,9 @@
 
 The provider keeps sending events after an erasure: the cancel's own, a last
 invoice, a refund, a dispute. Nothing here links them to the erased account
-any more, so the erasure leaves keyed digests (``gdpr.pseudonymize``) of the
-user id and of the provider ids it knew, as ``ProviderGrant`` rows. An event is
+any more, so the erasure leaves keyed digests (:class:`~.models.ErasureSalt`) of
+the user id and of the provider ids it knew, as ``ProviderGrant`` rows. An event
+is
 
 * ``erased`` when it holds an id with such a digest, anywhere in its object;
 * ``unknown`` when its metadata names a user this service does not have, and
@@ -17,14 +18,19 @@ later sees the other, so an event that arrives in between is removed too.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
+import secrets
 from typing import Iterable, Optional
 
 from django.core.exceptions import ValidationError
 from django.db.models import Q
 
-from .gdpr import ERASED_PAYLOAD, pseudonymize
+from .gdpr import ERASED_PAYLOAD
 from .models import (
+    ErasureRelease,
+    ErasureSalt,
     PendingSubscriptionPeriod,
     ProviderGrant,
     StripeWebhookEvent,
@@ -75,19 +81,75 @@ def _read(node) -> tuple[set, set, set]:
 # ─── What the erasure leaves ───────────────────────────────
 
 
+class ErasureSaltMissing(RuntimeError):
+    """The salt row is gone while digests made with it exist.
+
+    Under a new salt those accounts would not be recognised and their events
+    would be stored, so none is created and nothing is answered.
+    """
+
+
+def _salt(*, create: bool = False) -> Optional[str]:
+    """The stored salt, or None when nothing was digested yet.
+
+    *create* makes the first one.
+    """
+    stored = ErasureSalt.objects.filter(pk=1)
+    row = stored.first()
+    if row is None and (
+        ErasureRelease.objects.exists()
+        or ProviderGrant.objects.filter(
+            provider=ProviderGrant.PROVIDER_LOCAL,
+            scope__in=(ProviderGrant.SCOPE_ERASED_USER, ProviderGrant.SCOPE_ERASED_OBJECT),
+        ).exists()
+    ):
+        row = stored.first()  # another process may just have created both
+        if row is None:
+            raise ErasureSaltMissing(
+                "billing_erasure_salt is empty but digests of erased accounts exist: "
+                "restore the row (id 1) from a backup. Until then no webhook is "
+                "stored and no erasure is answered."
+            )
+    if row is None and create:
+        row, _ = ErasureSalt.objects.get_or_create(
+            pk=1, defaults={"salt": secrets.token_hex(32)}
+        )
+    return row.salt if row is not None else None
+
+
+def _digest(salt: str, ref) -> str:
+    return hmac.new(salt.encode(), str(ref).encode(), hashlib.sha256).hexdigest()
+
+
+def object_digest(ref) -> str:
+    """The digest of one provider id, under the stored salt."""
+    return _digest(_salt(create=True), ref)
+
+
+def _account(user_id) -> str:
+    """One spelling per account id."""
+    from django.contrib.auth import get_user_model
+
+    try:
+        return str(get_user_model()._meta.pk.to_python(user_id))
+    except (TypeError, ValueError, ValidationError):
+        return str(user_id)
+
+
 def _digests(scope: str):
     return ProviderGrant.objects.filter(provider=ProviderGrant.PROVIDER_LOCAL, scope=scope)
 
 
 def remember_erased(user_id, provider_ids: Iterable[str]) -> None:
     """Leave the digests of an erased account. Idempotent."""
-    rows = [(ProviderGrant.SCOPE_ERASED_USER, str(user_id))]
+    salt = _salt(create=True)
+    rows = [(ProviderGrant.SCOPE_ERASED_USER, _account(user_id))]
     rows += [(ProviderGrant.SCOPE_ERASED_OBJECT, ref) for ref in sorted(provider_ids)]
     ProviderGrant.objects.bulk_create(
         [
             ProviderGrant(
                 provider=ProviderGrant.PROVIDER_LOCAL, scope=scope,
-                external_id=pseudonymize(ref),
+                external_id=_digest(salt, ref),
             )
             for scope, ref in rows
         ],
@@ -156,10 +218,13 @@ def scrub_deliveries(provider_ids: Iterable[str], user_id=None) -> tuple[int, se
 
 def _erased_ids(event) -> tuple[set, bool]:
     """``(erased provider ids, an erased user is named)`` in *event*."""
+    salt = _salt()
+    if salt is None:
+        return set(), False
     strings, users, references = _read(_object_of(event))
-    named = {pseudonymize(ref): ref for ref in strings}
+    named = {_digest(salt, ref): ref for ref in strings}
     known = _digests(ProviderGrant.SCOPE_ERASED_OBJECT).filter(external_id__in=list(named))
-    people = [pseudonymize(ref) for ref in users | references]
+    people = [_digest(salt, _account(ref)) for ref in users | references]
     return (
         {named[digest] for digest in known.values_list("external_id", flat=True)},
         bool(people) and _digests(ProviderGrant.SCOPE_ERASED_USER).filter(
@@ -227,22 +292,39 @@ def _means_a_charge(event) -> bool:
     )
 
 
-def drop(event, why: str) -> None:
-    """Remove what earlier deliveries of an erased account left, and log.
+#: A rate above zero under ``why="unknown"`` on a provider account that sells
+#: other products too means that their events arrive here.
+DROPPED_METRIC = "billing_webhook_events_dropped_total"
 
-    The line names the event only. It is an ERROR when the event says that
-    the provider still charges: someone has to look at the provider.
+
+def drop(event, why: str) -> None:
+    """Remove what earlier deliveries of an erased account left; count and log.
+
+    The counter and the line beside it name nobody. An event that says the
+    provider still charges is one ERROR line more, with the event's id, by
+    which a person finds it at the provider.
     """
+    from stapel_core.observability import metrics
+
     if why == ERASED:
         ids, _user = _erased_ids(event)
         if ids:
             scrub_deliveries(ids)
         _recheck_duplicates(event)
-    logger.log(
-        logging.ERROR if _means_a_charge(event) else logging.INFO,
-        "event %s (%s) is about an %s account: not stored, not applied",
-        event.get("id"), event.get("type"), why,
+    metrics.counter(
+        DROPPED_METRIC, labels={"why": why},
+        description="Webhook events not stored: their account is erased or unknown",
     )
+    logger.log(
+        logging.WARNING if why == UNKNOWN else logging.INFO,
+        "a webhook event about an %s account was dropped (%s): not stored, not "
+        "applied", why, event.get("type"),
+    )
+    if _means_a_charge(event):
+        logger.error(
+            "dropped event %s says that the provider still charges an %s account: "
+            "look it up at the provider", event.get("id"), why,
+        )
 
 
 def _recheck_duplicates(event) -> None:
@@ -261,9 +343,11 @@ def _recheck_duplicates(event) -> None:
 __all__ = [
     "ERASED",
     "UNKNOWN",
+    "ErasureSaltMissing",
     "drop",
     "is_erased",
     "ledger_provider_ids",
+    "object_digest",
     "refusal",
     "remember_erased",
     "scrub_deliveries",

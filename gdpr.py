@@ -294,7 +294,8 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     so the wallet's pseudonymization is their erasure, and reporting a
     number for them would inflate a receipt with work that was not done.
 
-    A provider subscription is ended first (``ERASURE_SUBSCRIPTION_CANCEL``).
+    A provider subscription is ended first (``ERASURE_SUBSCRIPTION_CANCEL``),
+    and the account's open checkout sessions are expired.
     Until the provider confirms, this raises
     :class:`~stapel_billing.account_closure.SubscriptionCancelPending` and
     erases nothing: no receipt leaves, and the redelivery asks again.
@@ -327,7 +328,7 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     }
 
     # Raises until the provider confirmed: nothing below runs before that.
-    stopped = account_closure.stop_subscriptions_for_erasure(key)
+    stopped, sessions = account_closure.stop_charges_for_erasure(key)
 
     # Pin the wallets by primary key before detaching them: everything
     # below is reached through the wallet FK, and a queryset that filters
@@ -338,7 +339,7 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
     # a webhook event row first.
     provider_ids = {
         ref for s in stopped.values() for ref in (s.customer_id, s.subscription_id) if ref
-    }
+    } | set(sessions.values())
     counts['webhook_events'], seen = erased_subjects.scrub_deliveries(provider_ids, key)
     provider_ids |= seen | erased_subjects.ledger_provider_ids(wallet_ids)
     erased_subjects.remember_erased(key, provider_ids)
@@ -352,19 +353,15 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
             account_closure.detach_erased_subscription(sub, stopped, pseudonymize(key))
             counts['subscriptions'] += 1
         account_closure.forget_closure_cancellations(key)
+        account_closure.forget_checkouts(key, sessions)
 
-    # The plan checkout's lease and open-session rows name the user in their
-    # external_id. They are bookkeeping of a checkout, not a record: deleted.
+    # The plan checkout's lease names the user in its external_id. It is
+    # bookkeeping of a checkout, not a record: deleted.
     from .models import ProviderGrant
 
     ProviderGrant.objects.filter(
         provider=ProviderGrant.PROVIDER_LOCAL, scope=ProviderGrant.SCOPE_PLAN_CHECKOUT,
         external_id=key,
-    ).delete()
-    ProviderGrant.objects.filter(
-        provider=ProviderGrant.PROVIDER_LOCAL,
-        scope=ProviderGrant.SCOPE_PLAN_CHECKOUT_SESSION,
-        external_id__startswith=f'{key}:',
     ).delete()
 
     if wallet_ids:

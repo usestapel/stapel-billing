@@ -21,6 +21,8 @@ from stapel_billing.catalog import get_plan
 from stapel_billing.conf import billing_settings
 from stapel_billing.gdpr import OWNER, SUBJECT_TYPES, BillingGDPRProvider, erase_subject
 from stapel_billing.models import (
+    ErasureRelease,
+    ErasureSalt,
     ProviderGrant,
     StripeWebhookEvent,
     Subscription,
@@ -49,6 +51,9 @@ class _State:
         #: Provider ids our row held when each cancel arrived.
         self.row_at_cancel = []
         self.on_cancel = None
+        self.customers = {CUS}
+        #: Checkout sessions: id -> "open", "complete" or "expired".
+        self.sessions = {}
 
     def ops(self, op):
         return [ref for name, ref in self.calls if name == op]
@@ -117,6 +122,20 @@ class ClosingProvider(PaymentProvider):
             "resume", subscription_id,
             lambda: self._set(subscription_id, cancel_at_period_end=False),
         )
+
+
+    def customer_exists(self, customer_id):
+        return self._call("customer", customer_id, lambda: customer_id in STATE.customers)
+
+    def expire_checkout_session(self, session_id):
+        def effect():
+            state = STATE.sessions.get(session_id)
+            if state == "open":
+                STATE.sessions[session_id] = "expired"
+            return {"open": "expired", "expired": "already_expired",
+                    "complete": "paid"}.get(state, "missing")
+
+        return self._call("expire", session_id, effect)
 
 
 class NoFetchProvider(ClosingProvider):
@@ -611,8 +630,248 @@ class TestWebhookAfterTheErasure:
             _webhook(client, *_late("sub_live", user))
             _webhook(client, *_late("sub_deleted", user), event_id="evt_2")
         lines = [r for r in caplog.records if r.name == "stapel_billing.erased_subjects"]
-        assert [r.levelname for r in lines] == ["ERROR", "INFO"]
+        assert [r.levelname for r in lines] == ["INFO", "ERROR", "INFO"]
+        assert ["evt_" in r.getMessage() for r in lines] == [False, True, False]
         assert not any(x in caplog.text for x in (SUB, CUS, str(user.id)))
+
+
+def _open_session(user, session_id="cs_open", kind="plan"):
+    STATE.sessions[session_id] = "open"
+    return ProviderGrant.objects.create(
+        provider="local", scope=f"{kind}_checkout_session",
+        external_id=f"{user.id}:{session_id}")
+
+
+@pytest.mark.django_db
+class TestOpenCheckoutsOfAnErasedAccount:
+    @pytest.mark.parametrize("kind", ["plan", "package"])
+    def test_an_open_session_is_expired_before_the_record_goes(self, user, configure, kind):
+        _open_session(user, kind=kind)
+        assert len(_request_erasure(user)) == 1
+        assert STATE.sessions == {"cs_open": "expired"}
+        assert _rows_naming("cs_open", str(user.id)) == []
+
+    @pytest.mark.parametrize("fault", ["fail", "timeout"])
+    def test_a_failed_expiry_holds_the_erasure_but_not_the_cancel(
+        self, user, subscription, fault
+    ):
+        _open_session(user)
+        STATE.faults["expire"] = [fault]
+        with pytest.raises(_pending(), match="checkout expiry.*ConnectionError"):
+            _request_erasure(user)
+        assert STATE.subscriptions[SUB]["status"] == "canceled"
+        subscription.refresh_from_db()
+        assert subscription.stripe_subscription_id == SUB
+        assert _rows_naming("cs_open")
+        assert len(_request_erasure(user)) == 1
+        assert STATE.sessions == {"cs_open": "expired"}
+
+    def test_a_failed_cancel_does_not_keep_the_session_open(self, user, subscription):
+        _open_session(user)
+        STATE.faults["fetch"] = ["fail"]
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+        assert STATE.sessions == {"cs_open": "expired"}
+
+    def test_a_session_being_paid_is_ended_after_its_event(self, client, user, configure):
+        plan = get_plan("pro")
+        _open_session(user, "cs_paid")
+        STATE.sessions["cs_paid"] = "complete"
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+        STATE.subscriptions["sub_late"] = {
+            "id": "sub_late", "status": "active", "cancel_at_period_end": False}
+        assert _webhook(client, "checkout.session.completed", {
+            "object": "checkout.session", "id": "cs_paid", "customer": "cus_late",
+            "subscription": "sub_late", "mode": "subscription", "payment_status": "paid",
+            "currency": plan.currency.lower(), "amount_total": plan.price_cents,
+            "client_reference_id": str(user.id),
+            "metadata": {"user_id": str(user.id), "plan": "pro"},
+        }).json() == {"status": "ok"}
+        assert len(_request_erasure(user)) == 1
+        assert STATE.subscriptions["sub_late"]["status"] == "canceled"
+        assert _rows_naming("cs_paid", "sub_late", "cus_late", str(user.id)) == [
+            ("ProviderGrant", "cs_paid")]  # the claim that stops a second grant
+
+    def test_a_session_past_its_lifetime_is_not_asked_about(self, user, configure):
+        row = _open_session(user)
+        ProviderGrant.objects.filter(pk=row.pk).update(
+            created_at=row.created_at - timedelta(days=2))
+        assert len(_request_erasure(user)) == 1
+        assert STATE.ops("expire") == []
+
+    def test_a_session_opened_meanwhile_holds_the_erasure(self, user, subscription):
+        from stapel_billing import erased_subjects
+
+        remember = erased_subjects.remember_erased
+
+        def open_first(*args):
+            _open_session(user, "cs_newer")
+            remember(*args)
+
+        with patch.object(erased_subjects, "remember_erased", open_first):
+            with pytest.raises(_pending()):
+                _request_erasure(user)
+        assert _request_erasure.receipts == []
+
+    def test_a_missing_session_counts_only_beside_its_customer(self, user, subscription):
+        _open_session(user)
+        STATE.sessions.clear()
+        STATE.customers.clear()
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+        STATE.customers.add(CUS)
+        assert len(_request_erasure(user)) == 1
+
+    def test_a_package_checkout_is_recorded_and_forgotten_when_paid(
+        self, client, user, configure
+    ):
+        from stapel_billing import services
+        from stapel_billing.catalog import CREDIT_PACKAGES
+
+        package = CREDIT_PACKAGES[0].slug
+        with patch.object(ClosingProvider, "create_checkout_session",
+                          return_value=("https://pay", "cs_pack")):
+            services.create_checkout_session(
+                user=user, package=package, plan=None, success_url="s", cancel_url="c")
+        rows = ProviderGrant.objects.filter(scope="package_checkout_session")
+        assert rows.get().external_id == f"{user.id}:cs_pack"
+        with patch.object(services, "_apply_checkout_completed"):
+            _webhook(client, "checkout.session.completed", {
+                "object": "checkout.session", "id": "cs_pack",
+                "metadata": {"user_id": str(user.id), "package": package}})
+        assert not rows.exists()
+
+    def test_an_abandoned_package_session_is_dropped_after_its_lifetime(self, user, configure):
+        from stapel_billing import services
+
+        old, new = _open_session(user, "cs_old", "package"), _open_session(user, "cs_new", "package")
+        ProviderGrant.objects.filter(pk=old.pk).update(
+            created_at=old.created_at - timedelta(days=2))
+        assert services._drop_abandoned_plan_checkout_rows() == 1
+        assert ProviderGrant.objects.get(scope="package_checkout_session").pk == new.pk
+
+
+@pytest.mark.django_db
+class TestTheOperatorsRelease:
+    @pytest.fixture
+    def denied(self, subscription):
+        """The provider knows neither the subscription nor the customer."""
+        STATE.subscriptions.clear()
+        STATE.customers.clear()
+        return subscription
+
+    def _release(self, row, actor="7", reason="right key; test data was purged"):
+        out = StringIO()
+        call_command("billing_release_erasure", str(row), actor=actor, reason=reason,
+                     stdout=out)
+        return out.getvalue()
+
+    def test_a_held_erasure_completes_after_a_recorded_release(self, user, denied, caplog):
+        with pytest.raises(_pending()) as held:
+            _request_erasure(user)
+        assert f"billing_release_erasure {denied.pk}" in str(held.value)
+        assert self._release(denied.pk).startswith("released")
+        assert self._release(denied.pk).startswith("already released")
+
+        assert len(_request_erasure(user)) == 1
+        record = ErasureRelease.objects.get()
+        assert (record.row_id, record.actor) == (denied.pk, "7")
+        assert record.reason and record.created_at
+        assert _rows_naming(SUB, CUS, str(user.id)) == []
+
+    def test_it_covers_the_released_object_only(self, user, denied):
+        self._release(denied.pk)
+        Subscription.objects.filter(pk=denied.pk).update(stripe_subscription_id="sub_2")
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+
+    @pytest.mark.parametrize("known", ["subscription", "customer", "unreachable"])
+    def test_it_is_refused_while_the_provider_says_anything_else(self, denied, known):
+        from django.core.management.base import CommandError
+
+        if known == "subscription":
+            STATE.subscriptions[SUB] = {"id": SUB, "status": "active"}
+        elif known == "customer":
+            STATE.customers.add(CUS)
+        else:
+            STATE.faults["fetch"] = ["fail"]
+        with pytest.raises(CommandError):
+            self._release(denied.pk)
+        assert not ErasureRelease.objects.exists()
+
+    @pytest.mark.parametrize("fields", [
+        {"actor": "a@example.com"}, {"actor": " "}, {"reason": " "},
+        {"reason": "ask a@example.com"}])
+    def test_it_needs_an_actor_and_a_reason_without_an_address(self, denied, fields):
+        from django.core.management.base import CommandError
+
+        with pytest.raises(CommandError):
+            self._release(denied.pk, **fields)
+        assert not ErasureRelease.objects.exists()
+
+    def test_an_unknown_row_is_refused(self, configure):
+        from django.core.management.base import CommandError
+
+        with pytest.raises(CommandError):
+            self._release("7f1d0c52-0000-4000-8000-000000000000")
+
+    def test_a_checkout_session_is_released_too(self, user, configure):
+        row = _open_session(user)
+        STATE.sessions.clear()
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+        self._release(row.pk)
+        assert len(_request_erasure(user)) == 1
+
+    def test_an_adapter_that_cannot_read_a_customer_waits(self, user, subscription):
+        STATE.subscriptions.clear()
+        with patch.object(ClosingProvider, "customer_exists", PaymentProvider.customer_exists):
+            with pytest.raises(_pending()):
+                _request_erasure(user)
+
+
+@pytest.mark.django_db
+class TestTheDigestSalt:
+    def test_a_rotated_secret_key_forgets_nothing(self, client, user, subscription, settings):
+        _request_erasure(user)
+        settings.SECRET_KEY = "rotated-" + "k" * 60
+        assert _webhook(client, *_late("sub_deleted", user)).json() == {"status": "dropped"}
+        assert _rows_naming(SUB, CUS) == []
+
+    def test_there_is_none_until_the_first_erasure(self, client, user, subscription):
+        _webhook(client, "customer.updated", {"object": "customer", "id": CUS})
+        assert not ErasureSalt.objects.exists()
+        _request_erasure(user)
+        salt = ErasureSalt.objects.get(pk=1).salt
+        assert len(salt) == 64
+        _request_erasure(user)
+        assert ErasureSalt.objects.get().salt == salt
+
+    def test_a_lost_salt_stops_the_webhook_and_the_erasure(
+        self, client, user, subscription, django_user_model
+    ):
+        from stapel_billing.erased_subjects import ErasureSaltMissing
+
+        _request_erasure(user)
+        salt = ErasureSalt.objects.get()
+        ErasureSalt.objects.all().delete()
+        other = django_user_model.objects.create_user(username="other", password="x")
+        client.raise_request_exception = False
+        assert _webhook(client, *_late("sub_deleted", user)).status_code == 500
+        with pytest.raises(ErasureSaltMissing):
+            _request_erasure(other)
+        assert StripeWebhookEvent.objects.count() == 0
+        assert not ErasureSalt.objects.exists()
+        salt.save()
+        assert _webhook(client, *_late("sub_deleted", user)).json() == {"status": "dropped"}
+
+    def test_one_account_id_has_one_digest(self, client, user, subscription):
+        _request_erasure(user)
+        event_type, obj = _late("sub_metadata_only", user)
+        obj["metadata"] = {"user_id": str(user.id).upper()}
+        with patch("stapel_billing.erased_subjects._user_exists", return_value=True):
+            assert _webhook(client, event_type, obj).json() == {"status": "dropped"}
 
 
 @pytest.mark.django_db
@@ -631,7 +890,11 @@ class TestWebhookOfAnOwnerWeDoNotKnow:
     ])
     def test_nothing_is_stored(self, client, event_type, obj, named):
         obj = {**obj, "id": "obj_1", "customer": "cus_n", "metadata": {"user_id": named}}
-        assert _webhook(client, event_type, obj).json() == {"status": "dropped"}
+        with patch("stapel_core.observability.metrics.counter") as counter:
+            assert _webhook(client, event_type, obj).json() == {"status": "dropped"}
+        assert [(c.args, c.kwargs["labels"]) for c in counter.call_args_list
+                if "dropped" in c.args[0]] == [
+            (("billing_webhook_events_dropped_total",), {"why": "unknown"})]
         assert _rows_naming(named, "obj_1", "cus_n") == []
 
     def test_a_merged_account_s_id_on_a_subscription_that_lives_on(
@@ -945,6 +1208,9 @@ class TestStripeOverTheWire:
             StripeProvider, "api_key", property(lambda self: "sk_test_wire"))
         return StripeProvider()
 
+    CUSTOMER = (200, {"id": CUS, "object": "customer", "email": "a@example.com"})
+    #: The shape of ``Stripe.DeletedCustomer`` in the provider's typed SDK.
+    DELETED_CUSTOMER = (200, {"id": CUS, "object": "customer", "deleted": True})
     GONE = (404, {"error": {"type": "invalid_request_error",
                             "code": "resource_missing", "message": "No such subscription"}})
 
@@ -1010,7 +1276,7 @@ class TestStripeOverTheWire:
         stripe_row.refresh_from_db()
         assert stripe_row.stripe_subscription_id == SUB
 
-        wire.answers = [self.GONE]
+        wire.answers = [self.GONE, self.CUSTOMER]
         assert len(_request_erasure(user)) == 1
 
     @pytest.mark.django_db
@@ -1033,12 +1299,95 @@ class TestStripeOverTheWire:
         assert stripe_row.cancel_at_period_end is True
 
     @pytest.mark.django_db
+    def test_a_key_of_another_account_holds_every_step(self, wire, user, stripe_row):
+        """It knows neither the subscription nor the customer."""
+        for step in (_close, _request_erasure):
+            wire.answers = [self.GONE, self.GONE]
+            with pytest.raises(_pending()):
+                step(user)
+        ending = {**self.LIVE, "cancel_at_period_end": True}
+        wire.answers = [(200, self.LIVE), (200, ending), self.GONE, self.GONE]
+        _close(user)
+        with pytest.raises(_pending()):
+            _reopen(user)
+        stripe_row.refresh_from_db()
+        assert stripe_row.stripe_subscription_id == SUB
+
+    @pytest.mark.django_db
     def test_a_missing_subscription_completes_every_step(self, wire, user, stripe_row):
-        wire.answers = [(200, self.LIVE), (200, self.LIVE), self.GONE, self.GONE]
+        wire.answers = [(200, self.LIVE), (200, self.LIVE), self.GONE, self.CUSTOMER,
+                        self.GONE, self.DELETED_CUSTOMER]
         _close(user)
         _reopen(user)
         assert len(_request_erasure(user)) == 1
-        assert [r[0] for r in wire.requests] == ["get", "post", "get", "get"]
+        assert [r[1].rsplit("/v1/")[1] for r in wire.requests[2:]] == [
+            f"subscriptions/{SUB}", f"customers/{CUS}"] * 2
+
+    @pytest.mark.django_db
+    @pytest.mark.parametrize("answer", NOT_MEASURED)
+    def test_an_unreadable_customer_is_no_answer(self, wire, user, stripe_row, answer):
+        from stapel_billing.account_closure import release_held_erasure
+
+        wire.answers = [self.GONE, self.NOT_MEASURED[answer]]
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+        wire.answers = [self.GONE, self.NOT_MEASURED[answer]]
+        with pytest.raises(Exception):
+            release_held_erasure(stripe_row.pk, actor="7", reason="checked")
+        assert not ErasureRelease.objects.exists()
+
+    @pytest.mark.parametrize("answer", NOT_MEASURED)
+    def test_a_refused_read_is_not_a_missing_subscription(self, wire, adapter, answer):
+        import stripe
+
+        wire.answers = [self.NOT_MEASURED[answer]]
+        with pytest.raises(stripe.StripeError):
+            adapter.fetch_subscription(SUB)
+
+    @pytest.mark.django_db
+    def test_the_customer_read_and_the_expiry_are_bounded(
+        self, wire, user, stripe_row, monkeypatch
+    ):
+        from stapel_billing.providers.stripe import StripeProvider
+
+        paths, real = [], StripeProvider._bounded_call
+
+        def spy(self, stripe, path, *args):
+            paths.append(path)
+            return real(self, stripe, path, *args)
+
+        monkeypatch.setattr(StripeProvider, "_bounded_call", spy)
+        _open_session(user)
+        wire.answers = [self.GONE, self.CUSTOMER, (200, {"id": "cs_open"})]
+        _request_erasure(user)
+        assert paths == ["subscriptions.retrieve", "customers.retrieve",
+                         "checkout.sessions.expire"]
+
+    def test_the_customer_answers(self, wire, adapter):
+        import stripe
+
+        from stapel_billing.providers.base import ProviderUnavailable
+
+        wire.answers = [self.CUSTOMER, self.DELETED_CUSTOMER, self.GONE,
+                        (200, {"id": "cus_else", "object": "customer"}), (500, {})]
+        assert adapter.customer_exists(CUS) is True
+        assert adapter.customer_exists(CUS) is True
+        assert adapter.customer_exists(CUS) is False
+        with pytest.raises(ProviderUnavailable):
+            adapter.customer_exists(CUS)
+        with pytest.raises(stripe.StripeError):
+            adapter.customer_exists(CUS)
+
+    @pytest.mark.django_db
+    def test_an_open_session_is_expired_over_the_wire(self, wire, user, stripe_row):
+        _open_session(user)
+        wire.answers = [(200, {**self.LIVE, "status": "canceled"}),
+                        (200, {"id": "cs_open", "object": "checkout.session",
+                               "status": "expired"})]
+        assert len(_request_erasure(user)) == 1
+        assert wire.requests[-1][0] == "post"
+        assert wire.requests[-1][1].endswith("/v1/checkout/sessions/cs_open/expire")
+        assert "sub_closing" not in wire.requests[-1][1]
 
     @pytest.fixture
     def slow_server(self, monkeypatch, adapter):
@@ -1079,7 +1428,7 @@ class TestStripeOverTheWire:
 
     @pytest.mark.parametrize("operation", [
         "fetch_subscription", "cancel_subscription", "cancel_subscription_now",
-        "resume_subscription"])
+        "resume_subscription", "customer_exists", "expire_checkout_session"])
     def test_a_bounded_call_ends_at_its_deadline_after_one_attempt(
         self, slow_server, adapter, monkeypatch, operation
     ):
@@ -1087,9 +1436,11 @@ class TestStripeOverTheWire:
 
         import stripe
 
+        from stapel_billing.providers.base import ProviderUnavailable
+
         monkeypatch.setattr(type(adapter), "SUBSCRIPTION_CALL_DEADLINE_SECONDS", 0.5)
         started = time.monotonic()
-        with adapter.bounded_calls(), pytest.raises(stripe.StripeError):
+        with adapter.bounded_calls(), pytest.raises((stripe.StripeError, ProviderUnavailable)):
             getattr(adapter, operation)(SUB)
         assert time.monotonic() - started < 3
         assert len(slow_server) == 1

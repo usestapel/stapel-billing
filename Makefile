@@ -122,7 +122,10 @@ PYTHON ?= python3
 # error.409.plan_not_purchasable: a refusal a client must handle by name
 # (its params.resolution decides what to offer). No surface entry was
 # added; measured 9252.
-LLMS_BUDGET ?= 9260
+# Raised again for stapel-core 0.108.0, by its two new error keys
+# (error.400.expected_account_invalid, error.409.account_mismatch), which
+# every module lists. Nothing of this module was added; measured 9281.
+LLMS_BUDGET ?= 9290
 
 contract:
 	$(PYTHON) -m stapel_billing._codegen --out docs

@@ -2,10 +2,20 @@
 
 ## [Unreleased]
 
-No migration.
+Migration `0017_erasure_salt_and_release` (two new tables, additive).
 
 ### Upgrade
 
+- **If the provider account is shared with another product**: a webhook whose
+  `metadata.user_id` names no user of this service is now answered with 200
+  and `{"status": "dropped"}`. It is not stored, and no handler runs, your own
+  `STRIPE_WEBHOOK_HANDLERS` included. Watch the counter
+  `billing_webhook_events_dropped_total{why="unknown"}`, or the WARNING line
+  beside it (neither names anybody), and do not put a foreign id in
+  `metadata.user_id` of events handled here. Events of an erased account are
+  dropped the same way (`why="erased"`).
+- Run the migration before the new code takes traffic: every webhook reads
+  the new salt table.
 - Nothing to subscribe: the library itself now handles
   `user.deletion_initiated` and `user.deletion_cancelled`. A service that
   receives events through a bus consumer must consume both topics.
@@ -25,18 +35,19 @@ No migration.
   and earlier have no provider id left. Unless the row says the subscription
   had stopped, the command counts it as `cannot be judged`, and it has to be
   checked at the provider.
-- A webhook about an erased account, or one whose `metadata.user_id` names no
-  user of this service, is answered with 200 and `{"status": "dropped"}`. It
-  is not stored and no handler runs, a host's own `STRIPE_WEBHOOK_HANDLERS`
-  included. A host that shares the provider account with another product and
-  handles its events here must not put a foreign id in `metadata.user_id`.
 - Accounts erased by 0.29.2 and earlier left no digest. Their late events are
   recognised only by `metadata.user_id`, once that user is gone.
 - The subscription calls of a closure or an erasure make one attempt with an
   8-second deadline on their own HTTP session. A host that must use its own
   `stripe.default_http_client` sets `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`, as
   for the invoice-payment lookup.
+- An erasure or closure whose provider knows neither the subscription (or
+  checkout session) nor the customer waits. Check that the key belongs to the
+  right account, then run `manage.py billing_release_erasure <row> --actor
+  <user id> --reason "<why>"`; the ERROR line names the row.
 - Third-party payment adapters that sell subscriptions implement
+  `customer_exists(customer_id)`, without which a subscription the provider
+  does not know always waits for that command,
   `cancel_subscription_now(subscription_id)` and, to undo a cancelled
   closure, `resume_subscription(subscription_id)`. Without the first, the
   erasure of a subscribed account waits (or set
@@ -58,13 +69,20 @@ No migration.
   `cancel_at_period_end` with `"period_end"`). A provider id that was never
   recorded stays NULL instead of becoming `""`.
 - "The provider does not know it" is only Stripe's 404 with the code
-  `resource_missing`. A rejected key, a key without access, any other 404 and
+  `resource_missing`, and only when the same key can read the customer (a
+  deleted one too). A key that knows neither holds the erasure, the closure
+  and the resume until an operator releases it. A rejected key, a key without access, any other 404 and
   a key of the wrong mode hold the erasure, the closure and the resume. This
   is also what `fetch_subscription` returns None for.
 - An event that arrives after the erasure no longer brings the person's data
-  back. The erasure keeps keyed digests of the ids it knew, and the webhook
+  back. The erasure keeps digests of the ids it knew, keyed by a random salt
+  stored in the database (not by `SECRET_KEY`), and the webhook
   view stores nothing for an event that holds one: no event row, no parked
   billing period. Events that cross an erasure are removed too.
+- The erasure expires the account's open checkout sessions at the provider
+  before it erases anything, under the same rule: not confirmed, not erased.
+  Package checkout sessions are now recorded for this, as plan sessions
+  already were.
 - The erasure also erases stored events that name the account by
   `metadata.user_id`, `client_reference_id`, or one of its ids in the
   `invoice`, `subscription`, `charge` or `payment_intent` field, and
@@ -72,8 +90,35 @@ No migration.
 - The erasure scrubs the webhook event rows before it locks the subscription
   and wallet rows, as the lock order in `MODULE.md` requires.
 
+### Known limits
+
+- Accounts erased by 0.29.2 and earlier have no digests; see Upgrade.
+- A package checkout opened before this release is not on record, so an
+  erasure within its 24 hours cannot expire it. The same holds for the open
+  sessions of an account that was merged into another. If one is paid after
+  the erasure, the event is dropped with an ERROR line that names it, and the
+  payment (or the new subscription) has to be handled at the provider.
+- Core runs an erasure inside a database transaction, and its outbox relay
+  holds up to 100 outbox rows meanwhile. Each provider call has 8 seconds: two
+  calls for a subscription, a third when the provider does not know it, and up
+  to three per open checkout session.
+- That deadline does not cover name resolution (DNS), which the system
+  resolver does without a timeout.
+- A paid checkout session holds the erasure until its event arrives. If the
+  event never does, its record is dropped after the session's lifetime and the
+  erasure goes on without knowing the subscription.
+- The salt lives in the database. A restored backup brings the salt and the
+  digests of the same moment; erasures made after the backup are undone with
+  the data and must be requested again. A salt lost on its own is not
+  replaced: `ErasureSaltMissing` stops webhooks and erasures until the row is
+  restored. A salt replaced by another value is not noticed.
+
 ### Added
 
+- `manage.py billing_release_erasure` and its audit record, `ErasureRelease`
+  (read-only in the admin).
+- `PaymentProvider.customer_exists`, optional, implemented by the Stripe
+  provider; `expire_checkout_session` may answer `"missing"`.
 - `user.deletion_initiated` stops the renewal; `user.deletion_cancelled`
   turns it on again. A renewal the customer had turned off before the closure
   stays off.

@@ -1,6 +1,6 @@
 # Errors — Русский
 
-`80` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.ru.json`.
+`82` error keys. Canonical texts live in the code (`register_service_errors`); localized texts in `translations/errors.ru.json`.
 
 | Код | Статус | Параметры | Действие | Текст |
 |---|---|---|---|---|
@@ -8,6 +8,7 @@
 | `error.400.bad_request` | 400 | — | `fix_input` | Некорректный запрос |
 | `error.400.captcha_invalid` | 400 | — | `retry` | Проверка капчи не пройдена. Пожалуйста, попробуйте ещё раз. |
 | `error.400.captcha_required` | 400 | — | `retry` | Требуется токен капчи. |
+| `error.400.expected_account_invalid` | 400 | — | `bug` | Ожидаемый аккаунт указан в недопустимом формате |
 | `error.400.expected_list` | 400 | — | `fix_input` | Ожидался список элементов |
 | `error.400.field.blank` | 400 | `field` | `fix_input` | Поле «{field}» не может быть пустым |
 | `error.400.field.does_not_exist` | 400 | `field` | `fix_input` | «{field}» не существует |
@@ -59,6 +60,7 @@
 | `error.405.method_not_allowed` | 405 | — | `retry` | Метод не разрешён |
 | `error.406.not_acceptable` | 406 | — | `retry` | Недопустимый формат ответа |
 | `error.408.request_timeout` | 408 | — | `retry` | Время ожидания запроса истекло |
+| `error.409.account_mismatch` | 409 | — | `reauthenticate` | Запрос отправлен от имени аккаунта, в который здесь не выполнен вход |
 | `error.409.conflict` | 409 | — | `fix_input` | Ресурс уже существует |
 | `error.409.duplicate_webhook_event` | 409 | — | `retry` | Событие Stripe уже обработано |
 | `error.409.idempotency_key_reused` | 409 | — | `bug` | Этот ключ идемпотентности уже использован для другого запроса. |

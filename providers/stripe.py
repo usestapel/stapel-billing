@@ -18,6 +18,7 @@ import contextvars
 import functools
 import json
 import logging
+import operator
 import socket
 import threading
 import time
@@ -229,14 +230,19 @@ class StripeProvider(PaymentProvider):
         """Expire an open session; on a refusal, read the session to say why.
 
         Stripe expires only an ``open`` session. A refusal is measured with
-        a retrieve: ``expired`` (or no such session) is
-        ``already_expired``; anything else (complete, or open but refused) is
+        a retrieve: ``expired`` is ``already_expired``, no such session is
+        ``missing``; anything else (complete, or open but refused) is
         ``paid``, the reading under which no second session is created (also
         when the retrieve fails). No answer to the expire call itself
         (transport, timeout, 5xx, 401/403/409/429) is
         :class:`ProviderUnavailable`: nothing was measured.
         """
-        from .base import CHECKOUT_ALREADY_EXPIRED, CHECKOUT_EXPIRED, CHECKOUT_PAID
+        from .base import (
+            CHECKOUT_ALREADY_EXPIRED,
+            CHECKOUT_EXPIRED,
+            CHECKOUT_MISSING,
+            CHECKOUT_PAID,
+        )
 
         stripe = self._configured_stripe()
         if not stripe:
@@ -245,7 +251,7 @@ class StripeProvider(PaymentProvider):
         if not session_id:
             return CHECKOUT_ALREADY_EXPIRED
         try:
-            stripe.checkout.Session.expire(session_id)
+            self._session_call(stripe, "expire", session_id)
             return CHECKOUT_EXPIRED
         except Exception as exc:  # stripe.error.* — classified by status
             if not _refused(exc):
@@ -254,10 +260,14 @@ class StripeProvider(PaymentProvider):
                 ) from exc
             refusal = exc
         try:
-            session = stripe.checkout.Session.retrieve(session_id)
+            session = self._session_call(stripe, "retrieve", session_id)
         except Exception as exc:
+            if _does_not_exist(exc):
+                return CHECKOUT_MISSING
             if getattr(exc, "http_status", None) == 404:
-                return CHECKOUT_ALREADY_EXPIRED
+                raise ProviderUnavailable(
+                    f"checkout session {session_id}: a 404 that does not say it is missing"
+                ) from exc
             # The refusal is the provider's answer; without the session's
             # status it is read the cautious way.
             logger.warning(
@@ -316,14 +326,26 @@ class StripeProvider(PaymentProvider):
             _bounded.reset(token)
 
     def _subscription_call(self, stripe, operation: str, subscription_id: str, params=None):
-        """``retrieve``, ``update`` or ``cancel`` one subscription.
-
-        ``STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`` keeps the host's SDK client for
-        a bounded call; its own timeout then applies, still without retries.
-        """
+        """``retrieve``, ``update`` or ``cancel`` one subscription."""
         if not _bounded.get():
             method = {"update": "modify"}.get(operation, operation)
             return getattr(stripe.Subscription, method)(subscription_id, **(params or {}))
+        return self._bounded_call(
+            stripe, f"subscriptions.{operation}", subscription_id, params
+        )
+
+    def _session_call(self, stripe, operation: str, session_id: str):
+        """``expire`` or ``retrieve`` one checkout session."""
+        if not _bounded.get():
+            return getattr(stripe.checkout.Session, operation)(session_id)
+        return self._bounded_call(stripe, f"checkout.sessions.{operation}", session_id)
+
+    def _bounded_call(self, stripe, path: str, object_id: str, params=None):
+        """One attempt, ended at the deadline.
+
+        ``STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`` keeps the host's SDK client; its
+        own timeout then applies, still without retries.
+        """
         from ..conf import billing_settings
 
         deadline = self.SUBSCRIPTION_CALL_DEADLINE_SECONDS
@@ -345,9 +367,27 @@ class StripeProvider(PaymentProvider):
             http_client=http_client,
         )
         with watch:
-            return getattr(client.subscriptions, operation)(
-                subscription_id, params=params or {}
+            return operator.attrgetter(path)(client)(object_id, params=params or {})
+
+    def customer_exists(self, customer_id: str) -> bool:
+        """``GET /v1/customers/{id}``; a deleted one is an object with ``deleted``."""
+        stripe = self._configured_stripe()
+        if not stripe:
+            raise ProviderNotConfiguredError(
+                "Stripe is not configured, so a customer cannot be read."
             )
+        try:
+            if _bounded.get():
+                customer = self._bounded_call(stripe, "customers.retrieve", customer_id)
+            else:
+                customer = stripe.Customer.retrieve(customer_id)
+        except Exception as exc:  # stripe.error.* — classified by the answer
+            if _does_not_exist(exc):
+                return False
+            raise
+        if customer["id"] != customer_id:
+            raise ProviderUnavailable("the answer is not the customer that was asked for")
+        return True
 
     def cancel_subscription(self, subscription_id: str) -> None:
         stripe = self._configured_stripe()

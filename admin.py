@@ -9,6 +9,7 @@ from stapel_core.django.admin.base import StapelModelAdmin
 
 from .models import (
     CompPeriod,
+    ErasureRelease,
     CreditDebt,
     CreditHold,
     CreditLot,
@@ -514,6 +515,11 @@ class _ReadOnlyAdminMixin:
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(ErasureRelease)
+class ErasureReleaseAdmin(_ReadOnlyAdminMixin, StapelModelAdmin):
+    list_display = ["id", "row_id", "actor", "reason", "created_at"]
 
 
 class PaymentItemInline(_ReadOnlyAdminMixin, admin.TabularInline):

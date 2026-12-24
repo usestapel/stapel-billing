@@ -44,8 +44,37 @@ def pytest_configure(config):
 
         recorder.install()
 
+        from stapel_billing.tests import network_guard
+
+        network_guard.install()
+
 
 import pytest  # noqa: E402
+
+# ─── No network ───
+#
+# A connection or a name lookup that is not local is refused, and the test
+# that tried it fails even when the code under test swallowed the refusal.
+
+
+@pytest.hookimpl(wrapper=True, trylast=True)
+def pytest_runtest_protocol(item, nextitem):
+    from stapel_billing.tests import network_guard
+
+    network_guard.attempts.clear()
+    return (yield)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True, specname="pytest_runtest_call")
+def pytest_no_network_call(item):
+    from stapel_billing.tests import network_guard
+
+    try:
+        return (yield)
+    finally:
+        if network_guard.attempts:
+            tried = ", ".join(sorted(set(network_guard.attempts)))
+            raise AssertionError(f"the test tried to reach the network: {tried}")
 
 
 # ─── Lock order: forbidden edges, recorded at run time ───
@@ -202,6 +231,7 @@ def provider_without_subscriptions(monkeypatch):
         services, "get_provider",
         lambda: SimpleNamespace(
             fetch_subscription=lambda subscription_id: None, bounded_calls=nullcontext,
+            customer_exists=lambda customer_id: True,
         ),
     )
 

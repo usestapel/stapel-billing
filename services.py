@@ -1946,13 +1946,16 @@ def create_checkout_session(
     logs a WARNING: the provider is then asked inside that transaction.
     """
     if package or not plan:
-        return get_provider().create_checkout_session(
+        url, session_id = get_provider().create_checkout_session(
             user=user,
             package=package,
             plan=plan,
             success_url=success_url,
             cancel_url=cancel_url,
         )
+        if package:
+            _record_package_session(user, session_id)
+        return url, session_id
     return _create_plan_checkout_session(
         user=user, plan=plan, success_url=success_url, cancel_url=cancel_url
     )
@@ -2149,12 +2152,48 @@ def _plan_checkout_row_lifetime() -> timedelta:
     return timedelta(seconds=ttl + CHECKOUT_SESSION_ROW_GRACE_SECONDS)
 
 
+def _package_session_row_lifetime() -> timedelta:
+    return timedelta(
+        seconds=DEFAULT_CHECKOUT_SESSION_LIFETIME_SECONDS + CHECKOUT_SESSION_ROW_GRACE_SECONDS
+    )
+
+
 def _plan_checkout_session_rows(user_id):
     return ProviderGrant.objects.filter(
         provider=ProviderGrant.PROVIDER_LOCAL,
         scope=ProviderGrant.SCOPE_PLAN_CHECKOUT_SESSION,
         external_id__startswith=f"{user_id}:",
     )
+
+
+def _checkout_session_rows(user_id):
+    """The open sessions of a user on record, of plans and of packages."""
+    return ProviderGrant.objects.filter(
+        provider=ProviderGrant.PROVIDER_LOCAL,
+        scope__in=(ProviderGrant.SCOPE_PLAN_CHECKOUT_SESSION,
+                   ProviderGrant.SCOPE_PACKAGE_CHECKOUT_SESSION),
+        external_id__startswith=f"{user_id}:",
+    )
+
+
+def _record_package_session(user, session_id) -> None:
+    """Remember a package session for an erasure. Never raises: it can be paid."""
+    external_id = f"{user.pk}:{session_id}"
+    width = ProviderGrant._meta.get_field("external_id").max_length
+    try:
+        if not session_id or len(external_id) > width:
+            raise ValueError("no usable session id")
+        with transaction.atomic():
+            ProviderGrant.objects.get_or_create(
+                provider=ProviderGrant.PROVIDER_LOCAL,
+                scope=ProviderGrant.SCOPE_PACKAGE_CHECKOUT_SESSION,
+                external_id=external_id,
+            )
+    except Exception:  # noqa: BLE001 — the customer keeps the session
+        logger.exception(
+            "a package checkout session was not recorded: an erasure within its "
+            "lifetime cannot expire it"
+        )
 
 
 def _plan_checkout_leases():
@@ -2295,6 +2334,7 @@ def _expire_plan_sessions(provider, open_sessions):
     from .providers.base import (
         CHECKOUT_ALREADY_EXPIRED,
         CHECKOUT_EXPIRED,
+        CHECKOUT_MISSING,
         CHECKOUT_PAID,
     )
 
@@ -2309,7 +2349,7 @@ def _expire_plan_sessions(provider, open_sessions):
                 session_id, type(exc).__name__, exc,
             )
             continue
-        if answer in (CHECKOUT_EXPIRED, CHECKOUT_ALREADY_EXPIRED):
+        if answer in (CHECKOUT_EXPIRED, CHECKOUT_ALREADY_EXPIRED, CHECKOUT_MISSING):
             confirmed.append(row_id)
         elif answer == CHECKOUT_PAID:
             paid.append(session_id)
@@ -2404,13 +2444,13 @@ def _create_plan_checkout_session(*, user, plan, success_url, cancel_url):
 
 
 def _forget_plan_checkout_session(event: dict) -> None:
-    """A completed plan session is no longer open: delete its row, if any."""
+    """A completed session is no longer open: delete its row, if any."""
     obj = (event.get("data") or {}).get("object") or {}
     metadata = obj.get("metadata") or {}
     user_id, session_id = metadata.get("user_id"), obj.get("id")
-    if not (metadata.get("plan") and user_id and session_id):
+    if not (user_id and session_id):
         return
-    _plan_checkout_session_rows(user_id).filter(
+    _checkout_session_rows(user_id).filter(
         external_id=f"{user_id}:{session_id}"
     ).delete()
 
@@ -2427,6 +2467,10 @@ def _drop_abandoned_plan_checkout_rows() -> int:
         Q(
             scope=ProviderGrant.SCOPE_PLAN_CHECKOUT_SESSION,
             created_at__lte=now - _plan_checkout_row_lifetime(),
+        )
+        | Q(
+            scope=ProviderGrant.SCOPE_PACKAGE_CHECKOUT_SESSION,
+            created_at__lte=now - _package_session_row_lifetime(),
         )
         | Q(
             scope=ProviderGrant.SCOPE_PLAN_CHECKOUT,

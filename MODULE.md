@@ -1533,7 +1533,7 @@ current_period_end, resolution}` and `Retry-After` for `retry`.
 |---|---|---|
 | 0 | none | The row is read. Live, paid, not set to end, `active`/`trialing` with a future period end: refused (`subscription_active`, `none`). Live, paid, not set to end, any other status or period: `measure_subscription`; measured renewing refuses (`active`/`trialing` → `subscription_active`, else `payment_past_due` with `manage_payment`, or `cancel_first` when the row has no provider customer; a measured status the library does not know counts as live and is logged at ERROR). Every other outcome (`missing` with a WARNING, `unavailable`, any outcome added later) proceeds. Nothing is written. |
 | 1 | one, `payments._with_lock_retry` | `get_or_create` the row, lock it `select_for_update(no_key=True)` under `payments._short_lock_wait` (`PAYMENT_CLAIM_LOCK_TIMEOUT_MS`). The trusted verdict of phase 0 refuses again. INSERT the lease (`ProviderGrant`, provider `local`, scope `plan_checkout`, `external_id` = user id) in a savepoint; a holder younger than `CHECKOUT_LEASE_SECONDS` refuses `checkout_in_progress` (`Retry-After` = what is left of it), an older one is deleted and the INSERT runs once more. Session rows (scope `plan_checkout_session`, `"<user id>:<session id>"`) older than the session lifetime plus 10 minutes are deleted; the rest are read. Two losses of the lock wait: `checkout_in_progress`, nothing written. |
-| 2 | none | Each recorded session: `expire_checkout_session`. `expired`/`already_expired`: its row goes in phase 3. No answer (any exception): the row stays, the new session is created anyway. `paid`: no session is created, the lease and the confirmed rows are deleted, `checkout_in_progress`. Then `create_checkout_session`; a provider with `checkout_session_options` gets `idempotence_key` = `plan-checkout:<lease id>:<sha256(plan, success_url, cancel_url)[:16]>` and `expires_in_seconds` = `CHECKOUT_SESSION_TTL_SECONDS` (None: the provider's default). A failed create deletes the lease and re-raises. |
+| 2 | none | Each recorded session: `expire_checkout_session`. `expired`/`already_expired`/`missing`: its row goes in phase 3. No answer (any exception): the row stays, the new session is created anyway. `paid`: no session is created, the lease and the confirmed rows are deleted, `checkout_in_progress`. Then `create_checkout_session`; a provider with `checkout_session_options` gets `idempotence_key` = `plan-checkout:<lease id>:<sha256(plan, success_url, cancel_url)[:16]>` and `expires_in_seconds` = `CHECKOUT_SESSION_TTL_SECONDS` (None: the provider's default). A failed create deletes the lease and re-raises. |
 | 3 | one, same wrappers | Lock the row; delete the lease by its id and the confirmed rows; INSERT the new session's row (skipped with an ERROR when it would not fit 255 characters). The lease already gone (collected as stale), the row renewing meanwhile, or two lost lock waits: the new session is expired after the transaction and the answer is `checkout_in_progress`; its URL is never returned. |
 
 The intent key lives for one request: the lease row is committed before
@@ -1578,12 +1578,13 @@ subscription row (the webhook deletes its row after the subscription
 write). The recorder sees these phases on PostgreSQL.
 
 **Provider seam.** `checkout_session_options: bool = False` and
-`expire_checkout_session(session_id) -> "expired" | "already_expired" |
+`expire_checkout_session(session_id) -> "expired" | "already_expired" | "missing" |
 "paid"` (raise `ProviderUnavailable` when there is no answer; the base
 answers `expired` and does nothing). `StripeProvider`: `Session.expire`;
 a 4xx refusal (other than 401, 403, 409, 429) is measured with
-`Session.retrieve`: `expired` or 404 → `already_expired`, anything else or
-an unreadable session → `paid`.
+`Session.retrieve`: `expired` → `already_expired`, `resource_missing` →
+`missing`, any other 404 raises, anything else or an unreadable session →
+`paid`.
 
 **Left open until 0.30.0** (lease columns, replay). The safeguard of
 "Duplicate subscriptions" handles a second payment in each case:
@@ -1742,6 +1743,7 @@ ABC contract (the first four are abstract and must be implemented):
 | `cancel_subscription` | `(subscription_id) -> None` | Cancel at period end. No-op when unconfigured; **must raise** on failed remote call (callers refuse to mark cancelled locally otherwise). |
 | `verify_webhook` | `(payload: bytes, signature: str) -> dict` | Parse + verify an incoming webhook; raises `ValueError` on bad signature / unconfigured provider. |
 | `bounded_calls` | `() -> context manager` | Optional; the default bounds nothing. The subscription calls of a closure or an erasure run inside it, because core may hold a transaction open around them: a call in it should end within seconds and not be retried. |
+| `customer_exists` | `(customer_id) -> bool` | Optional; default `NotImplementedError`. Can the customer be read with this key, a deleted one included. False only when the provider says it has none; no answer raises. Without it, an erasure whose subscription the provider does not know waits for an operator. |
 | `cancel_subscription_now` | `(subscription_id) -> None` | Optional; default `NotImplementedError`. End it immediately. Returning means the provider confirmed it is ended, was already ended or does not exist; a rejected or unauthorised key raises; safe to repeat. Without it an erasure of a subscribed account waits (see Erasure). |
 | `resume_subscription` | `(subscription_id) -> None` | Optional; default `NotImplementedError`. Undo `cancel_subscription` before the period ends; safe to repeat. |
 
@@ -1851,7 +1853,7 @@ reached identically by the in-process provider (monolith) and by the
 | `Transaction.description`, `CreditHold.description` | blanked — the argument is free-form, and a host that files a meeting title there has filed content |
 | `Transaction.metadata`, `CreditHold.metadata` | cut to `LEDGER_METADATA_KEYS` (`package`, `plan`, `lot_id`, `lots`, `hold_id`, `source`, `expires_at`). Allowlist, not denylist: a key nobody anticipated falls on the erasing side |
 | `Subscription.stripe_customer_id` / `stripe_subscription_id`, and the `StripeWebhookEvent.payload` rows keyed on them | cleared / replaced with `{"erased": true}` — a Stripe payload carries the person's email, address and card details. The webhook **row** stays: its `stripe_event_id` is the unique key that stops a redelivery from crediting a wallet twice |
-| `ProviderGrant` rows of scopes `plan_checkout` (`external_id` = the user id) and `plan_checkout_session` (`"<user id>:<session id>"`) | deleted — a checkout's bookkeeping, keyed by the user id. Not counted in the receipt. Other `ProviderGrant` rows (claims keyed by provider ids, the duplicate-subscription review rows keyed by a subscription id) stay: they stop a second grant or drive the cancel of a subscription that still charges |
+| `ProviderGrant` rows of scopes `plan_checkout` (`external_id` = the user id), `plan_checkout_session` and `package_checkout_session` (`"<user id>:<session id>"`) | deleted, the sessions once they are expired at the provider — a checkout's bookkeeping, keyed by the user id. Not counted in the receipt. Other `ProviderGrant` rows (claims keyed by provider ids, the duplicate-subscription review rows keyed by a subscription id) stay: they stop a second grant or drive the cancel of a subscription that still charges |
 | the user id and the provider ids the erasure knew (customer, subscription, and the invoices, payments and charges of their ledger rows and stored events) | their keyed digests are kept as `ProviderGrant` rows of scopes `erased_user` and `erased_object`, so that a later event can be recognised (below) |
 | `PendingSubscriptionPeriod` rows of the customer | deleted |
 | amounts, credit counts, `balance_after`, lot expiries, timestamps | untouched — an erasure that restated a closed reporting period would be a bookkeeping change wearing a privacy costume |
@@ -1886,14 +1888,14 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
 |---|---|
 | `user.deletion_initiated` | `CLOSURE_SUBSCRIPTION_CANCEL`: `period_end` (default) or `immediate` |
 | `user.deletion_cancelled` | the renewal is turned on again, if the closure turned it off and the subscription has not ended |
-| erasure (`erase_subject`) | `ERASURE_SUBSCRIPTION_CANCEL`: `immediate` (default) or `period_end`, **before** the provider ids are blanked |
+| erasure (`erase_subject`) | `ERASURE_SUBSCRIPTION_CANCEL`: `immediate` (default) or `period_end`, and the open checkout sessions are expired, **before** the provider ids are blanked |
 
 - **An erasure waits for the provider.** Until the cancel is confirmed,
   `erase_subject` raises `account_closure.SubscriptionCancelPending` before it
   writes anything: no receipt leaves, the event is delivered again, and
   stapel-gdpr shows the `billing` part as open (`manage.py
   gdpr_stuck_erasures`, `gdpr.erasure.timeout`). An ERROR line names the
-  subscription row. A refusal, a timeout, an unreadable provider and an
+  row it waits for. A refusal, a timeout, an unreadable provider and an
   adapter without `cancel_subscription_now` all wait.
 - **A repeat has no second effect.** Each attempt reads the subscription
   first. One that has ended, or that the provider does not know, needs no
@@ -1902,15 +1904,30 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
   with the code `resource_missing`. A rejected key (401), a key without
   access (403), a 404 without the code and "a similar object exists in the
   other mode" are not measurements: the erasure, the closure and the resume
-  wait. A valid key of another account gets `resource_missing` too and
-  cannot be told apart; a WARNING line names the row each time.
+  wait. A valid key of another account gets `resource_missing` too, so the
+  customer is read with the same key (`customer_exists`; a deleted customer
+  is still readable). Only an account that knows the customer is believed.
+- **The operator's release.** When the provider knows neither, the step waits
+  until a person has checked the key and runs `manage.py
+  billing_release_erasure <row> --actor <user id> --reason "<why>"`. The
+  command asks the provider again and refuses anything but that double denial.
+  It writes an `ErasureRelease` row (row key, digest of the object, actor,
+  reason, time), which stays as the audit record and covers that object only.
+- **Open checkouts are expired** after the subscription is stopped and before
+  anything is erased. The sessions are on record (`plan_checkout_session`,
+  `package_checkout_session`). No answer, or a session that is paid or being
+  paid, holds the erasure; the session's own event then records the
+  subscription, and the retry ends it. A failed step does not keep the other
+  from being tried. A provider whose `expire_checkout_session` is the default
+  leaves the session payable.
 - **The calls are short.** Core runs an erasure inside a database
   transaction, and its outbox relay runs handlers while it holds the rows of
   the batch. This module locks no row of its own before the provider has
   answered, and the Stripe adapter makes one attempt per call with a deadline
   of 8 seconds (`bounded_calls`), where the SDK alone would wait 80 seconds
-  three times. The redelivery of the event is the retry. Name resolution is
-  not bounded.
+  three times. The redelivery of the event is the retry. Known limits: name
+  resolution (DNS) is not bounded, and the relay holds up to 100 outbox rows
+  for that time.
 - **No provider subscription id, no provider call.** Such a row is detached
   as before, and a NULL id stays NULL.
 - An erased row whose cancel was confirmed reads `status = "cancelled"` (with
@@ -1932,16 +1949,24 @@ decides before it stores anything:
 
 - Dropped means HTTP 200 with `{"status": "dropped"}`, no
   `StripeWebhookEvent` row, no parked period, no handler call (a host's
-  handler included) and one log line with the event's id and type. The line
-  is an ERROR when the event says the provider still charges.
+  handler included), one count of `billing_webhook_events_dropped_total`
+  (`why` = `erased` or `unknown`) and one log line that names nobody (WARNING
+  for `unknown`). An event that says the provider still charges adds an ERROR
+  line with the event's id, by which it is found at the provider.
 - It applies to every event type, handled or not.
 - A new customer's `customer.subscription.created` may still precede the
   checkout: it names an existing user, or nobody, and its period is parked.
 - The view asks again after its last write, and the erasure sweeps once more
   after its commit, so an event that crosses an erasure is removed as well.
   A row that was already stored keeps its event id with an erased payload.
-- The digests are keyed with `SECRET_KEY`. After a rotation, events of earlier
-  erasures are recognised only by a user that no longer exists.
+- The digests are HMAC-SHA256 under a random salt stored in the database
+  (`ErasureSalt`, one row), so rotating `SECRET_KEY` loses none. The first
+  erasure (or release) creates it; until then there is nothing to recognise.
+  If the row is gone while digests exist, `ErasureSaltMissing` is raised: no
+  webhook is stored (HTTP 500, the provider sends it again) and no erasure is
+  answered until the row is restored from a backup. It is never replaced. A
+  backup restored whole brings salt and digests of the same moment; erasures
+  made after it must be requested again, as their data is back too.
 
 `manage.py billing_audit_closed_accounts` reads local rows only and writes
 nothing. For subscriptions without an owner or with an inactive one it counts:

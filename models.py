@@ -829,9 +829,13 @@ class ProviderGrant(models.Model):
     #: A cancelled closure: ``external_id`` = ``"<user id>:<unix ms>"``. A
     #: closure event older than it is not acted on.
     SCOPE_CLOSURE_CANCELLED = "closure_cancelled"
-    #: Digests an erasure leaves (``erased_subjects``): ``external_id`` =
-    #: ``gdpr.pseudonymize`` of the user id / of a provider id of theirs. An
-    #: event that holds one is not stored.
+    #: A package checkout session whose URL was handed out and not yet seen
+    #: completed: ``external_id`` = ``"<user id>:<session id>"``. An erasure
+    #: expires it.
+    SCOPE_PACKAGE_CHECKOUT_SESSION = "package_checkout_session"
+    #: Digests an erasure leaves (``erased_subjects``): ``external_id`` = a
+    #: keyed digest (:class:`ErasureSalt`) of the user id / of a provider id of
+    #: theirs. An event that holds one is not stored.
     SCOPE_ERASED_USER = "erased_user"
     SCOPE_ERASED_OBJECT = "erased_object"
 
@@ -951,6 +955,53 @@ class StripeWebhookEvent(models.Model):
     class Meta:
         db_table = "billing_stripe_webhook_event"
         indexes = [models.Index(fields=["event_type", "-received_at"])]
+
+
+class ErasureSalt(models.Model):
+    """The one row (pk 1) whose random salt keys the digests of erased ids.
+
+    In the database and not derived from ``SECRET_KEY``: a key can be rotated,
+    and an event of an account erased before that has to be recognised after it.
+    """
+
+    salt = models.CharField(max_length=64, editable=False)
+
+    class Meta:
+        db_table = "billing_erasure_salt"
+
+    def __str__(self):
+        return "Erasure salt"
+
+
+@access.ops
+class ErasureRelease(models.Model):
+    """An operator's word that a held erasure need not wait for the provider.
+
+    Written only by ``account_closure.release_held_erasure`` (the command
+    ``billing_release_erasure``) and kept after the erasure as its audit
+    record. It names the local row and a digest of the provider object, so it
+    covers that object only and holds no identifier of the subject.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    row_id = models.UUIDField(
+        help_text="The Subscription or ProviderGrant row the erasure waited for"
+    )
+    object_digest = models.CharField(max_length=64)
+    actor = models.CharField(max_length=255, help_text="Who decided: a user id, not an e-mail")
+    reason = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = "billing_erasure_release"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["row_id", "object_digest"], name="billing_erasure_release_unique"
+            )
+        ]
+
+    def __str__(self):
+        return f"release of row {self.row_id}"
 
 
 @access.ops
