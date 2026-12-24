@@ -125,7 +125,10 @@ PYTHON ?= python3
 # Raised again for stapel-core 0.108.0, by its two new error keys
 # (error.400.expected_account_invalid, error.409.account_mismatch), which
 # every module lists. Nothing of this module was added; measured 9281.
-LLMS_BUDGET ?= 9290
+# Raised again for the cancellation survey, by its axis line and its four
+# error keys: each is a refusal a client must handle by name. No surface
+# entry was added; measured 9386.
+LLMS_BUDGET ?= 9400
 
 contract:
 	$(PYTHON) -m stapel_billing._codegen --out docs

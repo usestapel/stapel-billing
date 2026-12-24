@@ -761,6 +761,41 @@ class Subscription(models.Model):
 
 
 @access.ops
+class CancellationSurvey(models.Model):
+    """Why one subscriber cancelled, as answered at ``POST subscription/cancel``.
+
+    Written only by :func:`stapel_billing.cancellation.record_cancel`. The
+    comment is personal data: exported and deleted with the account
+    (:mod:`stapel_billing.gdpr`), hence CASCADE rather than a detached row.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="cancellation_surveys",
+    )
+    plan = models.CharField(
+        max_length=16, help_text="Plan slug of the subscription when it was cancelled."
+    )
+    reason = models.CharField(
+        max_length=64, help_text="Reason code from CANCEL_SURVEY_REASONS."
+    )
+    comment = models.TextField(blank=True, default="")
+    idempotency_key = ProviderStringField(
+        blank=True, default="", help_text="The client's key for this cancel, if it sent one."
+    )
+    cancelled_at = models.DateTimeField(help_text="When the cancellation was requested.")
+
+    class Meta:
+        db_table = "billing_cancellation_survey"
+        indexes = [models.Index(fields=["user", "-cancelled_at"])]
+
+    def __str__(self):
+        return f"{self.user_id}: {self.reason}"
+
+
+@access.ops
 class ProviderGrant(models.Model):
     """One provider object, one grant — enforced by the database.
 

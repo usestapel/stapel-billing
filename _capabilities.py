@@ -9,19 +9,21 @@ from stapel_tools.capabilities import axis_group_rules, run_capabilities_cli
 
 
 #: Which settings keys are configuration AXES. PAYMENT_PROVIDER selects the
-#: payment backend; the ``BILLING_*`` route axes mount URL blocks.
+#: payment backend; the ``BILLING_*`` route axes mount URL blocks;
+#: CANCEL_SURVEY makes the cancel ask why.
 #: CREDIT_PACKAGES / PLANS are catalog-override extension points (curated in
 #: docs/capabilities.meta.json); Stripe keys and redirect URLs are
 #: secrets/tuning — neither axes nor extension points.
 def IS_AXIS(key):  # noqa: N802 - a rule, exported under the name it is used by
     from stapel_billing.conf import SURFACE_AXES
 
-    return key == "PAYMENT_PROVIDER" or key in SURFACE_AXES
+    return key in ("PAYMENT_PROVIDER", "CANCEL_SURVEY") or key in SURFACE_AXES
 
 
 AXIS_GROUP = axis_group_rules(
     exact={
         "PAYMENT_PROVIDER": "billing.provider",
+        "CANCEL_SURVEY": "billing.subscriptions",
         "BILLING_CREDITS": "billing.credits",
         "BILLING_CREDIT_PURCHASES": "billing.credits",
         "BILLING_STRIPE_WEBHOOK": "billing.webhooks",

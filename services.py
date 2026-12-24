@@ -44,6 +44,7 @@ from stapel_core.signals import payment_completed, subscription_changed
 from . import internal
 from .catalog import CREDIT_PACKAGES_BY_SLUG, get_plan, plan_rank, plan_slugs
 from .models import (
+    CancellationSurvey,
     CreditDebt,
     CreditHold,
     CreditLot,
@@ -1434,6 +1435,7 @@ def merge_wallets(*, from_user_id, into_user_id) -> dict[str, int]:
         from_user_id, into_user_id,
         detached=detached if detached and detached.user_id is None else None,
     )
+    CancellationSurvey.objects.filter(user_id=from_user_id).update(user_id=into_user_id)
 
     merged = Wallet.objects.filter(user_id=from_user_id).first()
     if merged is None:

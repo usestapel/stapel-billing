@@ -2,7 +2,7 @@
 
 Payments and billing: per-user credit wallets held as expiry-aware credit lots over an immutable ledger, reservations (hold/capture/release) for work priced only after it runs, partial charges that record what a wallet could not cover as a collectable debt, plan bundles granted with or without a payment provider, one-off credit packages and subscription plans, Stripe-backed checkout, customer portal and refund clawback, idempotent webhooks and a service-to-service debit endpoint. Reference payments (`stapel_billing.payments`: a host's own invoices paid through any registered provider): `create_payment`, `refund_payment`, `refresh_payment`, `refresh_refund`, `handle_callback` and `apply_snapshot`, healed by `poll_payments`. Each raises `ProviderCallInTransaction` inside a caller's open transaction (use `ProviderCallViewMixin` / `non_atomic_requests` on the view, or call after the commit). A payment freezes the merchant's `recipient_name` and `desk_ref` at creation and no provider call goes out through another desk. A contradiction raises `needs_review` with one `review_reason` by `payments.REVIEW_PRECEDENCE` (amount, currency, recipient, held, refund mismatches, repeat_reference, status_after_success, desk_unreachable, late_success, late_submit, desk_changed) and one `payment.needs_review` per reason.
 
-Contract: axes 6 · surface 76 · extension points 6 · operations 21 · error codes 82.
+Contract: axes 7 · surface 76 · extension points 6 · operations 21 · error codes 86.
 Generated from docs/capabilities.json by `stapel-llms-txt` — do not edit; drift-gated by `make contract-check`.
 
 ## Configuration axes — what a product switches on
@@ -22,6 +22,8 @@ Settings keys; `default` is what you get by saying nothing. Turning an axis off 
 - BILLING_STRIPE_WEBHOOK [bool, default true] — Stripe notifications
   The Stripe webhook. On by default.
   gates 1 operation(s)
+- CANCEL_SURVEY [bool, default false] — Ask why a subscriber cancels
+  The cancel endpoint takes a reason and a comment, optionally as a condition. Off by default.
 - PAYMENT_PROVIDER [enum, default "stapel_billing.providers.stripe.StripeProvider"] — Payment processor
   Which payment backend handles checkout, subscriptions and webhooks. Stripe out of the box; any other processor plugs in as a host-project provider class.
 
@@ -271,10 +273,14 @@ Paths are relative to `/billing/api/v1/`.
 ### Webhooks
 - POST /webhooks/stripe — billing_api_v1_webhooks_stripe_create
 
-## Error codes (82) — the StapelError envelope
+## Error codes (86) — the StapelError envelope
 Render `t(code, params)`; branch UX on the remediation. Localized text lives in docs/errors.<lang>.md, not here.
 - error.400.amount_invalid [400] fix_input
 - error.400.bad_request [400] fix_input
+- error.400.cancellation_comment_too_long [400] fix_input {max_length}
+- error.400.cancellation_comment_too_short [400] fix_input {min_length}
+- error.400.cancellation_reason_invalid [400] fix_input
+- error.400.cancellation_survey_required [400] fix_input
 - error.400.captcha_invalid [400] retry
 - error.400.captcha_required [400] retry
 - error.400.expected_account_invalid [400] bug

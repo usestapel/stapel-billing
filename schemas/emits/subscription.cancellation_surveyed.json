@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "subscription.cancellation_surveyed",
+  "description": "A subscriber cancelled through POST subscription/cancel and answered the cancellation survey. Emitted once per stored survey, in the transaction that stores it and marks the subscription. Not emitted for a cancel without an answer (survey off, or optional and skipped) or for a subscription that ends any other way. The comment is personal data and is not here: read it with billing.get_cancellation_survey. Delivery is at-least-once: dedupe on survey_id.",
+  "type": "object",
+  "required": [
+    "survey_id",
+    "user_id",
+    "plan",
+    "reason",
+    "has_comment",
+    "cancelled_at"
+  ],
+  "properties": {
+    "survey_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "user_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "plan": {
+      "type": "string",
+      "description": "Plan slug of the cancelled subscription."
+    },
+    "reason": {
+      "type": "string",
+      "description": "The reason code, one of the host's CANCEL_SURVEY_REASONS at the time."
+    },
+    "has_comment": {
+      "type": "boolean",
+      "description": "A comment is stored with the survey."
+    },
+    "cancelled_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "When the cancellation was requested. The subscription runs on to the end of its paid period."
+    }
+  },
+  "additionalProperties": true
+}

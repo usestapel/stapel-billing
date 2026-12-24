@@ -1,5 +1,9 @@
 {
   "error.400.amount_invalid": "Сумма должна быть положительным целым числом",
+  "error.400.cancellation_comment_too_long": "Максимальная длина комментария в символах: {max_length}",
+  "error.400.cancellation_comment_too_short": "Минимальная длина комментария в символах: {min_length}",
+  "error.400.cancellation_reason_invalid": "Неизвестная причина отмены",
+  "error.400.cancellation_survey_required": "Выберите причину отмены",
   "error.400.idempotency_key_invalid": "Требуется ключ идемпотентности длиной до 255 символов.",
   "error.400.invalid_package": "Недопустимый пакет кредитов",
   "error.400.invalid_plan": "Недопустимый план подписки",

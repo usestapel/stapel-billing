@@ -1645,9 +1645,13 @@ tuples the URLconf is gated by:
 
 ```json
 {"credits": {"wallet": true, "purchases": true}, "webhooks": {"stripe": true},
- "internal_api": true, "reference_payments": false, "mock_driver": false}
+ "internal_api": true, "reference_payments": false, "mock_driver": false,
+ "cancel_survey": {"enabled": false, "required": false, "reasons": [],
+                   "comment_required": false, "comment_min_length": 0,
+                   "comment_max_length": 2000}}
 ```
 
+`cancel_survey` is described under "Cancellation survey" below.
 `mock_driver` is true while reference payments are on and the deployment is in
 the prototype posture stage (the mock routes answer there only).
 
@@ -1676,6 +1680,74 @@ The suite and `make contract` run with every axis on
 (`_codegen_settings.FULL_SURFACE`; `conftest.py` overlays
 `SUITE_OPEN_DEFAULTS` so partial `STAPEL_BILLING` overrides keep reference
 payments on); `tests/test_route_axes.py` reads the shipped defaults.
+
+## Cancellation survey (Unreleased)
+
+`POST subscription/cancel` can ask why (`cancellation.py`). Off by default:
+the body is ignored and nothing is stored.
+
+| Setting (`STAPEL_BILLING`) | Default | Meaning |
+|---|---|---|
+| `CANCEL_SURVEY` | `False` | The endpoint accepts, validates and stores an answer |
+| `CANCEL_SURVEY_REQUIRED` | `False` | A cancel without a valid reason is refused |
+| `CANCEL_SURVEY_REASONS` | `quality`, `price_or_limits`, `no_longer_needed`, `missing_features`, `technical_issues`, `switched_service`, `other` | The accepted codes in display order, each `[a-z][a-z0-9_]{0,63}`. The host's list replaces the default one; labels are the client's. Never read from the environment |
+| `CANCEL_SURVEY_COMMENT_REQUIRED` | `False` | An answer needs a comment |
+| `CANCEL_SURVEY_COMMENT_MIN_LENGTH` | `10` | The shortest comment, applied while a comment is required |
+| `CANCEL_SURVEY_COMMENT_MAX_LENGTH` | `2000` | The longest comment, always applied |
+
+`E117` refuses a survey nobody could answer (no codes, malformed or repeated
+codes, unusable lengths) and a `_REQUIRED` flag without `CANCEL_SURVEY`. In a
+process that ran no check such a configuration never blocks a cancel:
+malformed codes are left out, and without a usable one the survey is off.
+
+`GET capabilities` carries `cancel_survey` with every key in every state:
+
+```json
+{"enabled": true, "required": true, "reasons": ["quality", "other"],
+ "comment_required": true, "comment_min_length": 10, "comment_max_length": 2000}
+```
+
+`reasons` is `[]` while disabled; `comment_min_length` is `0` while a comment
+is not required, so a client compares the trimmed length with it as it is.
+
+Body: `{"reason": "...", "comment": "...", "idempotency_key": "..."}`, each
+optional in the schema. Lengths are counted in characters after trimming. A
+refusal comes before the provider is asked, and nothing is cancelled:
+
+| Key | When | `params` |
+|---|---|---|
+| `error.400.cancellation_survey_required` | no reason while one is required, or a comment without a reason | `reasons` |
+| `error.400.cancellation_reason_invalid` | a code that is not in the list | `reasons` |
+| `error.400.cancellation_comment_too_short` | a required comment below the minimum | `min_length` |
+| `error.400.cancellation_comment_too_long` | a comment above the maximum | `max_length` |
+
+While the survey is optional, a body without a reason and a comment cancels
+and stores nothing.
+
+- **Stored with the cancel.** After the provider confirmed, one transaction
+  under the subscription's row lock marks the subscription, writes the
+  `CancellationSurvey` row and emits `subscription.cancellation_surveyed`. A
+  provider failure (502) stores nothing; the client sends the same body again.
+- **The first answer wins.** A cancel of a subscription already set to end
+  answers 200 before the body is read: no provider call, `cancelled_at`
+  stays, a second answer is ignored. This holds with the survey off too. Two
+  requests at the same moment may both reach the provider, where the second
+  cancel changes nothing; the answer of the one that commits first is stored.
+- **`idempotency_key`** (up to 255 characters, as on the payment endpoints) is
+  stored with the answer. A replay after the subscription was resumed answers
+  200 with the current subscription and cancels nothing; the same key with
+  another answer is `409 error.409.idempotency_key_reused`. A cancel without
+  an answer stores no key.
+- **The comment is personal data.** It is not in the event or in any log.
+  A host reads it with `billing.get_cancellation_survey`; a copy it forwards
+  elsewhere is beyond this module's export and erasure.
+- **Retention.** Surveys are kept until the account is erased.
+
+**Only this endpoint asks.** The provider's customer portal and dashboard,
+webhooks, dunning, a duplicate subscription the library cancels, admin edits
+and an account closure or erasure are not gated and store no survey. A host
+that needs the survey to be unavoidable must disable cancellation in the
+provider's portal configuration itself; nothing here can check that.
 
 ## Extension points (fork-free)
 
@@ -1721,6 +1793,7 @@ Two rules the boolean keys and `PAYMENT_PROVIDER` add to that order:
 | `PLAN_BUNDLE_ENTITLEMENTS` | `"stapel_billing.services.default_plan_bundle_entitlements"` | Who receives a plan bundle no payment provider grants. In `import_strings` and `no_env` (it decides who is handed free credits). A zero-argument callable yielding `{"user_id": ..., "plan": <slug>}` mappings — optionally `wallet_id` / `credits` / `period_key` / `expires_at` — or `(user_id, plan_slug)` pairs. Plan membership is HOST knowledge; the default reads the local `Subscription` row and skips Stripe-billed ones. |
 | `LEGACY_IDEMPOTENCY_JSON_LOOKUP` | `True` | Keep answering the pre-0.11.0 spelling of the retry key (`metadata->>'idempotency_key'`) after the indexed `Transaction.idempotency_key` column misses. Expand-only: rows written before 0.11.0 carry the key only in `metadata`, so turning this off before backfilling the column makes every old key a fresh charge. |
 | `STRICT_CHECKOUT_RECONCILIATION` | `True` | Reconcile the provider's checkout session (mode, payment status, currency, amount vs. the catalog price, buyer) before granting credits or a plan. Off means the session's metadata is taken on faith. |
+| `CANCEL_SURVEY*` (six keys) | off | The cancellation survey — see "Cancellation survey". |
 
 ### Payment providers (dotted-path swap)
 
@@ -1782,7 +1855,7 @@ URLconf instead of the stock route — HTTP method bodies stay untouched.
 | `CheckoutView` | `checkout` | `CheckoutRequestSerializer` | `CheckoutResponseSerializer` |
 | `CustomerPortalView` | `customer-portal` | — | `CustomerPortalResponseSerializer` |
 | `SubscriptionView` | `subscription` | — | `SubscriptionResponseSerializer` |
-| `SubscriptionCancelView` | `subscription-cancel` | — | `SubscriptionResponseSerializer` |
+| `SubscriptionCancelView` | `subscription-cancel` | `SubscriptionCancelRequestSerializer` (read while `CANCEL_SURVEY` is on) | `SubscriptionResponseSerializer` |
 | `StripeWebhookView` | `stripe-webhook` | — | — |
 | `InternalDebitView` | `internal-debit` | `CreditDebitRequestSerializer` | `CreditOperationResponseSerializer` |
 
@@ -1802,6 +1875,7 @@ live in `schemas/emits/`, `schemas/consumes/` and `schemas/functions/`.
 | `payment.completed` / `payment.failed` / `payment.needs_review` / `payment.refunded` (reference payments, since 0.26.0), `payment.refund_failed` (since 0.26.1) | `payment_id`, `items`, … — see **Reference payments** | Provider-measured transitions of a reference payment |
 | `subscription.changed` | `user_id`, `plan`, `status` (+ `current_period_end`) | Subscription created / status updated / deleted |
 | `subscription.duplicate_detected` (Unreleased) | `user_id`, `loser_subscription_id`, `rule`, `detected_at` (+ `kept_subscription_id`, `kept_plan`, `loser_plan`, `session_id` or `invoice_id`) | Once per duplicate subscription recorded (see **Duplicate subscriptions**); the bundled subscriber sends `billing.duplicate_subscription` when it carries `session_id` (found at a paid checkout), never for one found at a renewal |
+| `subscription.cancellation_surveyed` (Unreleased; from `cancellation.py`) | `survey_id`, `user_id`, `plan`, `reason`, `has_comment`, `cancelled_at` | Once per stored cancellation survey; never the comment text (see **Cancellation survey**) |
 | `gdpr.section.erased` | `owner`, `subject_type`, `subject_key`, `correlation_id`, `receipt_id`, `counts` | Receipt for one erasure — same transaction as the erasure (see **Erasure**) |
 | `gdpr.owner.alive` | `owner`, `subject_types` (+ `correlation_id`) | Answer to the liveness probe |
 
@@ -1835,6 +1909,7 @@ contracts in `schemas/functions/`):
 | `billing.hold` | `user_id`, `credits`, `idempotency_key` (required, unique per wallet; + optional `type`/`description`/`metadata`/`expires_in_seconds`) | `{ok, hold_id, balance, reason}` — reserves the credits out of the lots; `reason` is `insufficient_credits` / `user_not_found` / `hold_already_resolved` (the key names a hold that is **captured** — the answer carries that hold's `hold_id` and `status`, and **nothing is reserved**; a released or expired hold is re-armed instead and answers `ok=true` with the same `hold_id`). |
 | `billing.capture` | `hold_id` (+ optional `actual_credits`/`description`/`metadata`) | `{ok, balance, transaction_id, reason}` — bills the hold and writes the ledger row; `reason` is `hold_not_found` / `hold_not_held` / `insufficient_credits` (the last leaves the hold *held*, so the caller may capture at the reserved amount instead). |
 | `billing.release` | `hold_id` | `{ok, balance, status, reason}` — gives the credits back with their original expiry; a hold that is already resolved is a no-op. `reason` is `hold_not_found`. |
+| `billing.get_cancellation_survey` (`cancellation.py`) | `survey_id` | `{ok, survey, reason}` — a pure read of one survey: `survey` = `{survey_id, user_id, plan, reason, comment, cancelled_at}`; `reason` is `survey_not_found`, also after an erasure. |
 
 Callers that must degrade when billing is absent catch `FunctionNotRegistered` /
 `FunctionRouteNotConfigured` and treat it as "allowed" (see stapel-workspaces).
@@ -1863,6 +1938,7 @@ reached identically by the in-process provider (monolith) and by the
 | `ProviderGrant` rows of scopes `plan_checkout` (`external_id` = the user id), `plan_checkout_session` and `package_checkout_session` (`"<user id>:<session id>"`) | deleted, the sessions once they are expired at the provider — a checkout's bookkeeping, keyed by the user id. Not counted in the receipt. Other `ProviderGrant` rows (claims keyed by provider ids, the duplicate-subscription review rows keyed by a subscription id) stay: they stop a second grant or drive the cancel of a subscription that still charges |
 | the user id and the provider ids the erasure knew (customer, subscription, and the invoices, payments and charges of their ledger rows and stored events) | their keyed digests are kept as `ProviderGrant` rows of scopes `erased_user` and `erased_object`, so that a later event can be recognised (below) |
 | `PendingSubscriptionPeriod` rows of the customer | deleted |
+| `CancellationSurvey` rows | deleted, counted as `cancellation_surveys` — the person's own words, not a financial record. The export lists them |
 | amounts, credit counts, `balance_after`, lot expiries, timestamps | untouched — an erasure that restated a closed reporting period would be a bookkeeping change wearing a privacy costume |
 
 `CreditLot` and `HoldAllocation` are deliberately absent: they carry no free text and no
@@ -2094,7 +2170,7 @@ No model in this repo stores a secret/token/credential value — `STRIPE_SECRET_
 `STRIPE_WEBHOOK_SECRET` are process settings read lazily via `billing_settings`, never
 persisted to a DB field — so `@access.secret` does not apply anywhere here. The same holds for
 reference-payment merchant secrets (`MERCHANT_RESOLVER`, per call). `PaymentProviderEvent` and
-`MockProviderObject` are `@access.ops`; the payment tables are read-only in the admin.
+`MockProviderObject` are `@access.ops`, and so is `CancellationSurvey` (the comment is personal data); the payment tables are read-only in the admin.
 
 ### Error localization
 

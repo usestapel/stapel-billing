@@ -8,6 +8,7 @@ from django.utils import timezone
 from stapel_core.django.admin.base import StapelModelAdmin
 
 from .models import (
+    CancellationSurvey,
     CompPeriod,
     ErasureRelease,
     CreditDebt,
@@ -565,3 +566,11 @@ class PaymentProviderEventAdmin(_ReadOnlyAdminMixin, StapelModelAdmin):
 @admin.register(MockProviderObject)
 class MockProviderObjectAdmin(_ReadOnlyAdminMixin, StapelModelAdmin):
     list_display = ["provider_ref", "payment_id", "status", "amount_minor", "currency"]
+
+
+@admin.register(CancellationSurvey)
+class CancellationSurveyAdmin(_ReadOnlyAdminMixin, StapelModelAdmin):
+    list_display = ["cancelled_at", "user", "plan", "reason", "comment"]
+    list_filter = ["reason", "plan"]
+    search_fields = ["user__email", "user__id"]
+    date_hierarchy = "cancelled_at"

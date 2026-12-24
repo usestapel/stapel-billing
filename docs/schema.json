@@ -906,10 +906,29 @@
     "/billing/api/v1/subscription/cancel": {
       "post": {
         "operationId": "billing_api_v1_subscription_cancel_create",
-        "description": "Cancel the authenticated user's subscription at the provider. The subscription stays active until the end of the period already paid for: the response carries `cancel_at_period_end: true` and the `current_period_end` it runs to. Refused with `error.409.subscription_not_paid` when there is no paid subscription (`is_paid: false`) — the free plan is not a subscription and has nothing to cancel. Takes no request body.\n\n**Permissions:** `IsAuthenticated`",
+        "description": "Cancel the authenticated user's subscription at the provider. The subscription stays active until the end of the period already paid for: the response carries `cancel_at_period_end: true` and the `current_period_end` it runs to. Refused with `error.409.subscription_not_paid` when there is no paid subscription (`is_paid: false`) — the free plan is not a subscription and has nothing to cancel. Repeating it is safe: a subscription already set to end answers 200 again and changes nothing. The body is the cancellation survey that capabilities `cancel_survey` describes; it is ignored while the survey is off. An answer the survey does not accept is refused with 400 `error.400.cancellation_survey_required`, `cancellation_reason_invalid`, `cancellation_comment_too_short` or `cancellation_comment_too_long`, and nothing is cancelled.\n\n**Permissions:** `IsAuthenticated`",
         "tags": [
           "Subscription"
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscriptionCancelRequest"
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscriptionCancelRequest"
+              }
+            },
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/SubscriptionCancelRequest"
+              }
+            }
+          }
+        },
         "security": [
           {
             "JWTCookieAuth": []
@@ -921,6 +940,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SubscriptionResponse"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StapelError"
                 }
               }
             },
@@ -1192,14 +1221,64 @@
           "mock_driver": {
             "type": "boolean",
             "description": "The mock payment driver answers here: reference payments"
+          },
+          "cancel_survey": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/CancelSurveyCapabilities"
+              }
+            ],
+            "description": "What POST subscription/cancel asks the subscriber"
           }
         },
         "required": [
+          "cancel_survey",
           "credits",
           "internal_api",
           "mock_driver",
           "reference_payments",
           "webhooks"
+        ]
+      },
+      "CancelSurveyCapabilities": {
+        "type": "object",
+        "description": "The survey POST subscription/cancel asks.",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "The endpoint accepts and stores an answer (CANCEL_SURVEY)"
+          },
+          "required": {
+            "type": "boolean",
+            "description": "A cancel without a valid reason is refused"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The accepted codes in display order; empty while disabled"
+          },
+          "comment_required": {
+            "type": "boolean",
+            "description": "An answer needs a comment of comment_min_length"
+          },
+          "comment_min_length": {
+            "type": "integer",
+            "description": "Shortest accepted comment after trimming, in characters; 0 while a comment is not required"
+          },
+          "comment_max_length": {
+            "type": "integer",
+            "description": "Longest accepted comment, counted the same way"
+          }
+        },
+        "required": [
+          "comment_max_length",
+          "comment_min_length",
+          "comment_required",
+          "enabled",
+          "reasons",
+          "required"
         ]
       },
       "CatalogResponse": {
@@ -2218,6 +2297,28 @@
           "error",
           "localizable_error"
         ]
+      },
+      "SubscriptionCancelRequest": {
+        "type": "object",
+        "description": "Why the subscriber cancels. Ignored while the survey is off.",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "nullable": true,
+            "description": "One of the codes in capabilities `cancel_survey.reasons`",
+            "example": "no_longer_needed"
+          },
+          "comment": {
+            "type": "string",
+            "nullable": true,
+            "description": "Free text; its length is counted after trimming"
+          },
+          "idempotency_key": {
+            "type": "string",
+            "nullable": true,
+            "description": "Optional key of up to 255 characters; a repeat with the same key and answer never cancels twice, even after a resume"
+          }
+        }
       },
       "SubscriptionResponse": {
         "type": "object",

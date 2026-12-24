@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "billing.get_cancellation_survey",
+  "description": "Payload for the billing.get_cancellation_survey comm Function — one stored cancellation survey, including the comment that subscription.cancellation_surveyed leaves out. A pure read. The comment is personal data: a copy the caller keeps is outside this module's export and erasure. Returns {\"ok\": bool, \"survey\": {survey_id, user_id, plan, reason, comment, cancelled_at}|null, \"reason\": str|null}; reason is survey_not_found, also after the account was erased.",
+  "type": "object",
+  "required": ["survey_id"],
+  "properties": {
+    "survey_id": { "type": "string", "format": "uuid" }
+  },
+  "additionalProperties": false
+}

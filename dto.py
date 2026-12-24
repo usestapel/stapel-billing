@@ -256,6 +256,21 @@ class SubscriptionResponse:  # noqa: R004
 
 
 @dataclass
+class SubscriptionCancelRequest:
+    """Why the subscriber cancels. Ignored while the survey is off.
+
+    Attributes:
+        reason: One of the codes in capabilities `cancel_survey.reasons`. Example: no_longer_needed
+        comment: Free text; its length is counted after trimming.
+        idempotency_key: Optional key of up to 255 characters; a repeat with the same key and answer never cancels twice, even after a resume.
+    """
+
+    reason: Optional[str] = ""
+    comment: Optional[str] = ""
+    idempotency_key: Optional[str] = ""
+
+
+@dataclass
 class CustomerPortalResponse:  # noqa: R004
     portal_url: str
 
@@ -341,6 +356,27 @@ class WebhooksCapabilities:
 
 
 @dataclass
+class CancelSurveyCapabilities:
+    """The survey POST subscription/cancel asks.
+
+    Attributes:
+        enabled: The endpoint accepts and stores an answer (CANCEL_SURVEY).
+        required: A cancel without a valid reason is refused.
+        reasons: The accepted codes in display order; empty while disabled.
+        comment_required: An answer needs a comment of comment_min_length.
+        comment_min_length: Shortest accepted comment after trimming, in characters; 0 while a comment is not required.
+        comment_max_length: Longest accepted comment, counted the same way.
+    """
+
+    enabled: bool
+    required: bool
+    reasons: List[str]
+    comment_required: bool
+    comment_min_length: int
+    comment_max_length: int
+
+
+@dataclass
 class BillingCapabilities:
     """Which billing surfaces this deployment serves. Every key is always present.
 
@@ -351,6 +387,7 @@ class BillingCapabilities:
         reference_payments: payments/... is mounted (BILLING_REFERENCE_PAYMENTS).
         mock_driver: The mock payment driver answers here: reference payments
             are on and the deployment is in the prototype posture stage.
+        cancel_survey: What POST subscription/cancel asks the subscriber.
     """
 
     credits: CreditsCapabilities
@@ -358,3 +395,4 @@ class BillingCapabilities:
     internal_api: bool
     reference_payments: bool
     mock_driver: bool
+    cancel_survey: CancelSurveyCapabilities

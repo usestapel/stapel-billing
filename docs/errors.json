@@ -16,6 +16,42 @@
     "owner": "stapel_core"
   },
   {
+    "code": "error.400.cancellation_comment_too_long",
+    "status": 400,
+    "params": [
+      "max_length"
+    ],
+    "remediation": "fix_input",
+    "en": "The comment must be at most {max_length} characters long",
+    "owner": "stapel_billing"
+  },
+  {
+    "code": "error.400.cancellation_comment_too_short",
+    "status": 400,
+    "params": [
+      "min_length"
+    ],
+    "remediation": "fix_input",
+    "en": "The comment must be at least {min_length} characters long",
+    "owner": "stapel_billing"
+  },
+  {
+    "code": "error.400.cancellation_reason_invalid",
+    "status": 400,
+    "params": [],
+    "remediation": "fix_input",
+    "en": "Unknown cancellation reason",
+    "owner": "stapel_billing"
+  },
+  {
+    "code": "error.400.cancellation_survey_required",
+    "status": 400,
+    "params": [],
+    "remediation": "fix_input",
+    "en": "Choose a reason for cancelling",
+    "owner": "stapel_billing"
+  },
+  {
     "code": "error.400.captcha_invalid",
     "status": 400,
     "params": [],

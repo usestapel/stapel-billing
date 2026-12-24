@@ -2,6 +2,53 @@
 
 ## [Unreleased]
 
+New required member: `BillingCapabilities.cancel_survey` (`GET capabilities`).
+
+### Upgrade
+
+- Run `migrate`: `0018_cancellation_survey` adds one table and changes
+  nothing else. It is safe before the new code starts and under the old code.
+  After a rollback, 0.30.0 neither exports nor erases stored surveys, and
+  their foreign key keeps it from deleting those users' rows.
+- Nothing is asked until `STAPEL_BILLING["CANCEL_SURVEY"] = True`. The other
+  settings: `CANCEL_SURVEY_REQUIRED` (`False`), `CANCEL_SURVEY_REASONS` (seven
+  generic codes), `CANCEL_SURVEY_COMMENT_REQUIRED` (`False`),
+  `CANCEL_SURVEY_COMMENT_MIN_LENGTH` (`10`, applied while a comment is
+  required), `CANCEL_SURVEY_COMMENT_MAX_LENGTH` (`2000`). An invalid
+  combination fails `manage.py check` with `stapel_billing.E117`.
+- `GET capabilities` always carries `cancel_survey` with `enabled`,
+  `required`, `reasons`, `comment_required`, `comment_min_length` and
+  `comment_max_length`. Host code that constructs `BillingCapabilities`
+  passes it.
+- To make the survey a condition: ship the frontend that asks it, then set
+  `CANCEL_SURVEY_REQUIRED`; an older client gets
+  `400 error.400.cancellation_survey_required` from that moment.
+- The provider's customer portal is not covered. A host that needs the survey
+  to be unavoidable disables cancellation in the portal configuration at the
+  provider.
+- Behaviour change with the survey off too: a repeated
+  `POST subscription/cancel` of a subscription already set to end answers 200
+  without calling the provider again and keeps `cancelled_at`.
+- A service that wants the answers consumes
+  `subscription.cancellation_surveyed` and reads the comment with
+  `billing.get_cancellation_survey`.
+
+### Added — a cancellation survey on `POST subscription/cancel`
+
+- Optional body `reason`, `comment`, `idempotency_key`. Refused before the
+  provider is asked: `error.400.cancellation_survey_required`,
+  `cancellation_reason_invalid`, `cancellation_comment_too_short`,
+  `cancellation_comment_too_long`.
+- `CancellationSurvey` is written in the transaction that marks the
+  subscription, and only after the provider confirmed. The first answer wins.
+  Read-only in the admin.
+- Event `subscription.cancellation_surveyed`: `survey_id`, `user_id`, `plan`,
+  `reason`, `has_comment`, `cancelled_at`; never the comment text.
+- comm Function `billing.get_cancellation_survey`.
+- The GDPR export lists the surveys (`cancellation_surveys`); an erasure
+  deletes them and counts them under the same name; an account merge moves
+  them.
+
 ## [0.30.0] — 2026-12-25
 
 Migration `0017_erasure_salt_and_release` (two new tables, additive).

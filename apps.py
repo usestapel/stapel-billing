@@ -51,6 +51,8 @@ class BillingConfig(AppConfig):
         # billing.debit). register() is idempotent — ready() may run twice.
         from . import entitlements
         entitlements.register()
+        from . import cancellation  # billing.get_cancellation_survey
+        cancellation.register()
 
         # Configuration that must fail the deploy, not the customer. A process
         # started without manage.py runs no system check: E110 is logged too.

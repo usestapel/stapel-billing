@@ -18,6 +18,20 @@
       }
     },
     {
+      "key": "CANCEL_SURVEY",
+      "kind": "bool",
+      "default": false,
+      "group": "billing.subscriptions",
+      "gates": {
+        "operations": [],
+        "co_gates": []
+      },
+      "curated": {
+        "summary": "The cancel endpoint takes a reason and a comment, optionally as a condition. Off by default.",
+        "business_label": "Ask why a subscriber cancels"
+      }
+    },
+    {
       "key": "BILLING_CREDITS",
       "kind": "bool",
       "default": true,

@@ -97,6 +97,7 @@ is still a query. Off by default; who counts as internal is
 | `payment.completed` | [schema](schemas/emits/payment.completed.json) | A payment transaction completed successfully. |
 | `payment.failed` | [schema](schemas/emits/payment.failed.json) | A payment attempt was declined. Nothing was granted, so nothing is clawed back — the fact exists to be told to the payer. |
 | `subscription.changed` | [schema](schemas/emits/subscription.changed.json) | User subscription plan or status changed. Carries `cancel_at_period_end`, which no consumer can infer from `status`. |
+| `subscription.cancellation_surveyed` | [schema](schemas/emits/subscription.cancellation_surveyed.json) | A subscriber cancelled and said why: the reason code, never the comment text. Only while the cancellation survey is on. |
 
 ### Consumes
 | `user.deleted` | [schema](schemas/consumes/user.deleted.json) |

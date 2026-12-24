@@ -50,6 +50,10 @@
       "business_label": "Payment processor",
       "summary": "Which payment backend handles checkout, subscriptions and webhooks. Stripe out of the box; any other processor plugs in as a host-project provider class."
     },
+    "CANCEL_SURVEY": {
+      "business_label": "Ask why a subscriber cancels",
+      "summary": "The cancel endpoint takes a reason and a comment, optionally as a condition. Off by default."
+    },
     "BILLING_CREDITS": {
       "business_label": "Credit wallet",
       "summary": "Balance and history. On by default."

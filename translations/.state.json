@@ -4,6 +4,22 @@
       "hash": "d0485533de03f7fa",
       "origin": "seed:stapel-builtin"
     },
+    "error.400.cancellation_comment_too_long": {
+      "hash": "38134dfb6fb71e14",
+      "origin": "llm"
+    },
+    "error.400.cancellation_comment_too_short": {
+      "hash": "ea97f68067ac5faa",
+      "origin": "llm"
+    },
+    "error.400.cancellation_reason_invalid": {
+      "hash": "b5c37b40f516cb58",
+      "origin": "llm"
+    },
+    "error.400.cancellation_survey_required": {
+      "hash": "9845f127ec4db885",
+      "origin": "llm"
+    },
     "error.400.idempotency_key_invalid": {
       "hash": "15b9db4dfe99c75b",
       "origin": "llm"
@@ -149,6 +165,22 @@
     "error.400.amount_invalid": {
       "hash": "d0485533de03f7fa",
       "origin": "seed:stapel-builtin"
+    },
+    "error.400.cancellation_comment_too_long": {
+      "hash": "38134dfb6fb71e14",
+      "origin": "llm"
+    },
+    "error.400.cancellation_comment_too_short": {
+      "hash": "ea97f68067ac5faa",
+      "origin": "llm"
+    },
+    "error.400.cancellation_reason_invalid": {
+      "hash": "b5c37b40f516cb58",
+      "origin": "llm"
+    },
+    "error.400.cancellation_survey_required": {
+      "hash": "9845f127ec4db885",
+      "origin": "llm"
     },
     "error.400.idempotency_key_invalid": {
       "hash": "15b9db4dfe99c75b",

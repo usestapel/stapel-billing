@@ -502,6 +502,21 @@ def check_route_axes(app_configs, **kwargs):
 
 
 @checks.register(checks.Tags.compatibility)
+def check_cancel_survey(app_configs, **kwargs):
+    """E117: the ``CANCEL_SURVEY*`` settings do not describe a survey."""
+    from .cancellation import config_problems
+
+    return [
+        checks.Error(
+            problem,
+            hint="See \"Cancellation survey\" in stapel-billing's MODULE.md.",
+            id="stapel_billing.E117",
+        )
+        for problem in config_problems()
+    ]
+
+
+@checks.register(checks.Tags.compatibility)
 def check_plan_checkouts_are_settled(app_configs, **kwargs):
     """W113: plans are sold and nothing retries a duplicate's cancel.
 

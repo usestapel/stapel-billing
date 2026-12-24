@@ -234,6 +234,7 @@ class TestEraseSubject:
         assert erase_subject("account", user.id) == {
             "wallets": 0, "subscriptions": 0, "transactions": 0,
             "credit_holds": 0, "credit_debts": 0, "webhook_events": 0, "payments": 0,
+            "cancellation_surveys": 0,
         }
 
     def test_an_unclaimed_subject_returns_none(self, user):
@@ -276,6 +277,7 @@ class TestErasureRequested:
         assert payload["counts"] == {
             "wallets": 1, "subscriptions": 1, "transactions": 2,
             "credit_holds": 1, "credit_debts": 0, "webhook_events": 0, "payments": 0,
+            "cancellation_surveys": 0,
         }
         assert Wallet.objects.get().user_id is None
 
@@ -295,6 +297,7 @@ class TestErasureRequested:
         assert second["counts"] == {
             "wallets": 0, "subscriptions": 0, "transactions": 0,
             "credit_holds": 0, "credit_debts": 0, "webhook_events": 0, "payments": 0,
+            "cancellation_surveys": 0,
         }
         assert first["receipt_id"] == second["receipt_id"]
 
