@@ -1579,8 +1579,9 @@ write). The recorder sees these phases on PostgreSQL.
 
 **Provider seam.** `checkout_session_options: bool = False` and
 `expire_checkout_session(session_id) -> "expired" | "already_expired" | "missing" |
-"paid"` (raise `ProviderUnavailable` when there is no answer; the base
-answers `expired` and does nothing). `StripeProvider`: `Session.expire`;
+"paid"` (raise `ProviderUnavailable` when there is no answer; the base raises
+`NotImplementedError`, so the older session stays on record until its
+lifetime ends). `StripeProvider`: `Session.expire`;
 a 4xx refusal (other than 401, 403, 409, 429) is measured with
 `Session.retrieve`: `expired` → `already_expired`, `resource_missing` →
 `missing`, any other 404 raises, anything else or an unreadable session →
@@ -1743,6 +1744,8 @@ ABC contract (the first four are abstract and must be implemented):
 | `cancel_subscription` | `(subscription_id) -> None` | Cancel at period end. No-op when unconfigured; **must raise** on failed remote call (callers refuse to mark cancelled locally otherwise). |
 | `verify_webhook` | `(payload: bytes, signature: str) -> dict` | Parse + verify an incoming webhook; raises `ValueError` on bad signature / unconfigured provider. |
 | `bounded_calls` | `() -> context manager` | Optional; the default bounds nothing. The subscription calls of a closure or an erasure run inside it, because core may hold a transaction open around them: a call in it should end within seconds and not be retried. |
+| `expire_checkout_session` | `(session_id) -> str` | Optional; default `NotImplementedError` (see Plan checkout). |
+| `checkout_session_state` | `(session_id) -> "open" \| "complete" \| "expired" \| "missing"` | Optional; default `NotImplementedError`. Reads and changes nothing; no answer raises. |
 | `customer_exists` | `(customer_id) -> bool` | Optional; default `NotImplementedError`. Can the customer be read with this key, a deleted one included. False only when the provider says it has none; no answer raises. Without it, an erasure whose subscription the provider does not know waits for an operator. |
 | `cancel_subscription_now` | `(subscription_id) -> None` | Optional; default `NotImplementedError`. End it immediately. Returning means the provider confirmed it is ended, was already ended or does not exist; a rejected or unauthorised key raises; safe to repeat. Without it an erasure of a subscribed account waits (see Erasure). |
 | `resume_subscription` | `(subscription_id) -> None` | Optional; default `NotImplementedError`. Undo `cancel_subscription` before the period ends; safe to repeat. |
@@ -1910,16 +1913,32 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
 - **The operator's release.** When the provider knows neither, the step waits
   until a person has checked the key and runs `manage.py
   billing_release_erasure <row> --actor <user id> --reason "<why>"`. The
-  command asks the provider again and refuses anything but that double denial.
-  It writes an `ErasureRelease` row (row key, digest of the object, actor,
-  reason, time), which stays as the audit record and covers that object only.
+  command only reads the provider. It prints the row, the state of its owner,
+  what the provider says and what it is about to do, without provider ids, and
+  releases nothing but that double denial or a row the adapter cannot read and
+  settle. An open checkout session is never released; `--expire` expires it at
+  the provider. A row of an account without a waiting erasure or closure is
+  refused before the provider is asked, with `--expire` too: a mistyped key
+  must not reach a customer. The account is known to be waiting from
+  `ProviderGrant` rows of scopes `erasure_waiting` and `closure_open` (digests,
+  written when the event arrives, deleted by the erasure or the reopening).
+  Every action writes an `ErasureRelease` row (row key, digest of the object,
+  action, actor, reason, time), which stays as the audit record and covers
+  that object only.
+- **What an adapter does not implement is never a success.** Without
+  `expire_checkout_session` the session is read (`checkout_session_state`) and
+  must have expired; without both, or without `cancel_subscription_now` or
+  `resume_subscription` where a subscription cannot be read either, the step
+  waits for the operator. Without `fetch_subscription` a period-end cancel is
+  sent on every attempt, whatever the local row says. A readable subscription
+  passes as soon as the provider says so, for example after a person ended or
+  resumed it there.
 - **Open checkouts are expired** after the subscription is stopped and before
   anything is erased. The sessions are on record (`plan_checkout_session`,
   `package_checkout_session`). No answer, or a session that is paid or being
   paid, holds the erasure; the session's own event then records the
   subscription, and the retry ends it. A failed step does not keep the other
-  from being tried. A provider whose `expire_checkout_session` is the default
-  leaves the session payable.
+  from being tried. A session past its lifetime is not asked about.
 - **The calls are short.** Core runs an erasure inside a database
   transaction, and its outbox relay runs handlers while it holds the rows of
   the batch. This module locks no row of its own before the provider has

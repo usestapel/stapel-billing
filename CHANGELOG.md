@@ -44,7 +44,14 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
 - An erasure or closure whose provider knows neither the subscription (or
   checkout session) nor the customer waits. Check that the key belongs to the
   right account, then run `manage.py billing_release_erasure <row> --actor
-  <user id> --reason "<why>"`; the ERROR line names the row.
+  <user id> --reason "<why>"`; the ERROR line names the row. The command only
+  reads the provider; `--expire` expires an open checkout session. It refuses
+  a row of an account without a waiting erasure or closure.
+- The default of `PaymentProvider.expire_checkout_session` raises
+  `NotImplementedError` instead of answering `"expired"`. With an adapter that
+  does not implement it, a plan checkout still creates its new session and
+  logs a WARNING, and an erasure waits while a session is on record: at most
+  its 24-hour lifetime, or until `billing_release_erasure`.
 - Third-party payment adapters that sell subscriptions implement
   `customer_exists(customer_id)`, without which a subscription the provider
   does not know always waits for that command,
@@ -52,8 +59,8 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   closure, `resume_subscription(subscription_id)`. Without
   `cancel_subscription_now`, the erasure of a subscribed account waits (or set
   `ERASURE_SUBSCRIPTION_CANCEL = "period_end"`); without
-  `resume_subscription`, the subscription ends at its period end and an ERROR
-  line says so.
+  `resume_subscription`, a cancelled closure waits, with an ERROR line, until
+  the subscription is resumed at the provider or released.
 
 ### Fixed — an erased account's subscription is cancelled at the provider
 
@@ -63,9 +70,9 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   `account_closure.SubscriptionCancelPending`: nothing is erased, no receipt
   is sent, and the event is delivered again.
 - Every attempt reads the subscription before it acts, so a retry after a
-  lost answer sends no second cancel. A subscription that has already ended
-  counts as cancelled. A row without a
-  provider subscription id costs no provider call.
+  lost answer sends no second cancel; with an adapter that cannot read one,
+  the cancel is sent again. A subscription that has already ended counts as
+  cancelled. A row without a provider subscription id costs no provider call.
 - The erased row records the outcome (`status = "cancelled"`, or
   `cancel_at_period_end` with `"period_end"`). A provider id that was never
   recorded stays NULL instead of becoming `""`.
@@ -118,8 +125,8 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
 
 - `manage.py billing_release_erasure` and its audit record, `ErasureRelease`
   (read-only in the admin).
-- `PaymentProvider.customer_exists`, optional, implemented by the Stripe
-  provider; `expire_checkout_session` may answer `"missing"`.
+- `PaymentProvider.customer_exists` and `checkout_session_state`, optional,
+  implemented by the Stripe provider; `expire_checkout_session` may answer `"missing"`.
 - `user.deletion_initiated` stops the renewal; `user.deletion_cancelled`
   turns it on again. A renewal the customer had turned off before the closure
   stays off.

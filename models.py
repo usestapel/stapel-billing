@@ -833,6 +833,11 @@ class ProviderGrant(models.Model):
     #: completed: ``external_id`` = ``"<user id>:<session id>"``. An erasure
     #: expires it.
     SCOPE_PACKAGE_CHECKOUT_SESSION = "package_checkout_session"
+    #: An account whose erasure was requested and is not done, and one whose
+    #: closure has started: ``external_id`` = the digest of the user id
+    #: (``erased_subjects``). ``billing_release_erasure`` acts on no other.
+    SCOPE_ERASURE_WAITING = "erasure_waiting"
+    SCOPE_CLOSURE_OPEN = "closure_open"
     #: Digests an erasure leaves (``erased_subjects``): ``external_id`` = a
     #: keyed digest (:class:`ErasureSalt`) of the user id / of a provider id of
     #: theirs. An event that holds one is not stored.
@@ -975,7 +980,7 @@ class ErasureSalt(models.Model):
 
 @access.ops
 class ErasureRelease(models.Model):
-    """An operator's word that a held erasure need not wait for the provider.
+    """What an operator did about an erasure that waited for the provider.
 
     Written only by ``account_closure.release_held_erasure`` (the command
     ``billing_release_erasure``) and kept after the erasure as its audit
@@ -983,11 +988,17 @@ class ErasureRelease(models.Model):
     covers that object only and holds no identifier of the subject.
     """
 
+    #: The erasure need not wait for this object any longer.
+    ACTION_RELEASE = "release"
+    #: The open checkout session was expired at the provider.
+    ACTION_EXPIRE = "expire"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     row_id = models.UUIDField(
         help_text="The Subscription or ProviderGrant row the erasure waited for"
     )
     object_digest = models.CharField(max_length=64)
+    action = models.CharField(max_length=16, default=ACTION_RELEASE)
     actor = models.CharField(max_length=255, help_text="Who decided: a user id, not an e-mail")
     reason = models.TextField()
     created_at = models.DateTimeField(auto_now_add=True)
@@ -996,7 +1007,7 @@ class ErasureRelease(models.Model):
         db_table = "billing_erasure_release"
         constraints = [
             models.UniqueConstraint(
-                fields=["row_id", "object_digest"], name="billing_erasure_release_unique"
+                fields=["row_id", "object_digest", "action"], name="billing_erasure_release_unique"
             )
         ]
 

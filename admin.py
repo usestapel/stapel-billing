@@ -519,7 +519,7 @@ class _ReadOnlyAdminMixin:
 
 @admin.register(ErasureRelease)
 class ErasureReleaseAdmin(_ReadOnlyAdminMixin, StapelModelAdmin):
-    list_display = ["id", "row_id", "actor", "reason", "created_at"]
+    list_display = ["id", "row_id", "action", "actor", "reason", "created_at"]
 
 
 class PaymentItemInline(_ReadOnlyAdminMixin, admin.TabularInline):

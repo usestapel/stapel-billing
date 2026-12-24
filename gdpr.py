@@ -353,6 +353,7 @@ def erase_subject(subject_type: str, subject_key, workspace_id=None) -> dict | N
             account_closure.detach_erased_subscription(sub, stopped, pseudonymize(key))
             counts['subscriptions'] += 1
         account_closure.forget_closure_cancellations(key)
+        account_closure.forget_waiting(key)
         account_closure.forget_checkouts(key, sessions)
 
     # The plan checkout's lease names the user in its external_id. It is

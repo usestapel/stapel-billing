@@ -283,6 +283,30 @@ class StripeProvider(PaymentProvider):
         )
         return CHECKOUT_PAID
 
+    def checkout_session_state(self, session_id: str) -> str:
+        """``GET /v1/checkout/sessions/{id}``."""
+        from .base import (
+            CHECKOUT_COMPLETE,
+            CHECKOUT_EXPIRED,
+            CHECKOUT_MISSING,
+            CHECKOUT_OPEN,
+        )
+
+        stripe = self._configured_stripe()
+        if not stripe:
+            raise ProviderNotConfiguredError(
+                "Stripe is not configured, so a checkout session cannot be read."
+            )
+        try:
+            state = self._session_call(stripe, "retrieve", session_id)["status"]
+        except Exception as exc:  # stripe.error.* — classified by the answer
+            if _does_not_exist(exc):
+                return CHECKOUT_MISSING
+            raise
+        if state not in (CHECKOUT_OPEN, CHECKOUT_COMPLETE, CHECKOUT_EXPIRED):
+            raise ProviderUnavailable("the checkout session has an unknown status")
+        return state
+
     # ── portal ─────────────────────────────────────────────
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:

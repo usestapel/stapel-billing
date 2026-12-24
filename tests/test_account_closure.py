@@ -137,6 +137,10 @@ class ClosingProvider(PaymentProvider):
 
         return self._call("expire", session_id, effect)
 
+    def checkout_session_state(self, session_id):
+        return self._call(
+            "state", session_id, lambda: STATE.sessions.get(session_id, "missing"))
+
 
 class NoFetchProvider(ClosingProvider):
     def fetch_subscription(self, subscription_id):
@@ -148,6 +152,17 @@ class PeriodEndOnlyProvider(ClosingProvider):
 
     cancel_subscription_now = PaymentProvider.__dict__.get("cancel_subscription_now")
     resume_subscription = PaymentProvider.__dict__.get("resume_subscription")
+
+
+class BareProvider(PaymentProvider):
+    """A third-party adapter with the abstract methods only."""
+
+    name = "bare-test"
+    create_checkout_session = ClosingProvider.create_checkout_session
+    create_portal_session = ClosingProvider.create_portal_session
+    verify_webhook = ClosingProvider.verify_webhook
+    cancel_subscription = ClosingProvider.cancel_subscription
+    _call, _set = ClosingProvider._call, ClosingProvider._set
 
 
 def _path(cls):
@@ -192,6 +207,9 @@ def _request_erasure(user):
                  "subject_key": str(user.id)},
         event_id="evt",
     )
+    from stapel_billing.actions import note_erasure_requested
+
+    note_erasure_requested(event)
     with patch("stapel_core.comm.emit") as emit:
         try:
             OWNER_HANDLERS.handle_erasure_requested(event)
@@ -753,7 +771,66 @@ class TestOpenCheckoutsOfAnErasedAccount:
 
 
 @pytest.mark.django_db
+class TestABareAdapter:
+    """An optional method nobody implemented is never a success."""
+
+    @pytest.fixture(autouse=True)
+    def bare(self, configure):
+        configure(PAYMENT_PROVIDER=_path(BareProvider))
+
+    @pytest.mark.parametrize("method", [
+        "cancel_subscription_now", "resume_subscription", "fetch_subscription",
+        "customer_exists", "expire_checkout_session", "checkout_session_state"])
+    def test_every_optional_answer_is_not_implemented(self, method):
+        with pytest.raises(NotImplementedError):
+            getattr(BareProvider(), method)("ref_1")
+
+    def test_an_open_session_holds_the_erasure(self, user):
+        _open_session(user)
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+        assert _rows_naming("cs_open")
+
+    def test_the_immediate_cancel_holds_the_erasure(self, user, subscription):
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+        subscription.refresh_from_db()
+        assert subscription.stripe_subscription_id == SUB
+
+    def test_the_resume_is_held_and_the_record_kept(self, user, subscription):
+        _close(user)
+        with pytest.raises(_pending()):
+            _reopen(user)
+        subscription.refresh_from_db()
+        assert subscription.cancel_at_period_end is True
+        assert ProviderGrant.objects.filter(scope="closure_renewal_off").exists()
+
+    def test_a_local_flag_alone_does_not_end_the_erasure_of_a_subscription(
+        self, user, subscription, configure
+    ):
+        """The row says "ending", nothing at the provider was read."""
+        configure(PAYMENT_PROVIDER=_path(BareProvider),
+                  ERASURE_SUBSCRIPTION_CANCEL="period_end")
+        Subscription.objects.filter(pk=subscription.pk).update(cancel_at_period_end=True)
+        _request_erasure(user)
+        assert STATE.subscriptions[SUB]["cancel_at_period_end"] is True
+
+
+@pytest.mark.django_db
 class TestTheOperatorsRelease:
+    @pytest.mark.parametrize("flags", [{}, {"expire": True}])
+    def test_the_open_session_of_an_active_account_is_not_touched(
+        self, user, configure, flags
+    ):
+        from django.core.management.base import CommandError
+
+        row = _open_session(user)
+        with pytest.raises(CommandError):
+            call_command("billing_release_erasure", str(row.pk), actor="7",
+                         reason="a mistyped key", stdout=StringIO(), **flags)
+        assert STATE.calls == [] and STATE.sessions == {"cs_open": "open"}
+        assert not ErasureRelease.objects.exists()
+
     @pytest.fixture
     def denied(self, subscription):
         """The provider knows neither the subscription nor the customer."""
@@ -761,18 +838,39 @@ class TestTheOperatorsRelease:
         STATE.customers.clear()
         return subscription
 
-    def _release(self, row, actor="7", reason="right key; test data was purged"):
+    @pytest.fixture
+    def waiting(self, user, denied):
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+        STATE.calls.clear()
+        return denied
+
+    def _release(self, row, actor="7", reason="right key; test data was purged", **flags):
         out = StringIO()
-        call_command("billing_release_erasure", str(row), actor=actor, reason=reason,
-                     stdout=out)
-        return out.getvalue()
+        try:
+            call_command("billing_release_erasure", str(row), actor=actor,
+                         reason=reason, stdout=out, **flags)
+        finally:
+            self.out = out.getvalue()
+            for ref in (SUB, CUS, "cs_open", "@"):
+                assert ref not in self.out
+            print(self.out)
+        return self.out
 
     def test_a_held_erasure_completes_after_a_recorded_release(self, user, denied, caplog):
         with pytest.raises(_pending()) as held:
             _request_erasure(user)
         assert f"billing_release_erasure {denied.pk}" in str(held.value)
-        assert self._release(denied.pk).startswith("released")
-        assert self._release(denied.pk).startswith("already released")
+        assert self._release(denied.pk).splitlines() == [
+            f"row: {denied.pk} (subscription)",
+            f"owner: subscription row {denied.pk} (active); an erasure is waiting",
+            "provider: knows neither the object nor, as far as can be read, its customer",
+            "about to: record that it need not wait for this row; nothing is sent to "
+            "the provider",
+            f"done: release, audit record {ErasureRelease.objects.get().pk}",
+        ]
+        assert "done before: release" in self._release(denied.pk)
+        assert {op for op, _ in STATE.calls} == {"fetch", "customer"}
 
         assert len(_request_erasure(user)) == 1
         record = ErasureRelease.objects.get()
@@ -780,14 +878,16 @@ class TestTheOperatorsRelease:
         assert record.reason and record.created_at
         assert _rows_naming(SUB, CUS, str(user.id)) == []
 
-    def test_it_covers_the_released_object_only(self, user, denied):
+    def test_it_covers_the_released_object_only(self, user, waiting, denied):
         self._release(denied.pk)
         Subscription.objects.filter(pk=denied.pk).update(stripe_subscription_id="sub_2")
         with pytest.raises(_pending()):
             _request_erasure(user)
 
     @pytest.mark.parametrize("known", ["subscription", "customer", "unreachable"])
-    def test_it_is_refused_while_the_provider_says_anything_else(self, denied, known):
+    def test_it_is_refused_while_the_provider_says_anything_else(
+        self, waiting, denied, known
+    ):
         from django.core.management.base import CommandError
 
         if known == "subscription":
@@ -798,12 +898,15 @@ class TestTheOperatorsRelease:
             STATE.faults["fetch"] = ["fail"]
         with pytest.raises(CommandError):
             self._release(denied.pk)
+        assert "about to: do nothing" in self.out
         assert not ErasureRelease.objects.exists()
 
     @pytest.mark.parametrize("fields", [
         {"actor": "a@example.com"}, {"actor": " "}, {"reason": " "},
         {"reason": "ask a@example.com"}])
-    def test_it_needs_an_actor_and_a_reason_without_an_address(self, denied, fields):
+    def test_it_needs_an_actor_and_a_reason_without_an_address(
+        self, waiting, denied, fields
+    ):
         from django.core.management.base import CommandError
 
         with pytest.raises(CommandError):
@@ -821,8 +924,157 @@ class TestTheOperatorsRelease:
         STATE.sessions.clear()
         with pytest.raises(_pending()):
             _request_erasure(user)
+        STATE.calls.clear()
         self._release(row.pk)
+        assert STATE.calls == [("state", "cs_open")]
         assert len(_request_erasure(user)) == 1
+
+    @pytest.fixture
+    def stuck(self, user, configure):
+        """An open session whose expiry failed."""
+        row = _open_session(user)
+        STATE.faults["expire"] = ["fail"]
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+        STATE.calls.clear()
+        return row
+
+    def test_an_open_session_is_only_read_without_the_flag(self, user, stuck):
+        from django.core.management.base import CommandError
+
+        with pytest.raises(CommandError, match="--expire"):
+            self._release(stuck.pk)
+        assert "about to: do nothing" in self.out
+        assert STATE.calls == [("state", "cs_open")]
+        assert STATE.sessions == {"cs_open": "open"}
+        assert not ErasureRelease.objects.exists()
+
+    def test_the_flag_expires_an_open_session_and_records_it(self, user, stuck):
+        out = self._release(stuck.pk, expire=True)
+        assert out.splitlines()[1:4] == [
+            "owner: no subscription row; an erasure is waiting",
+            "provider: says the session is open and can be paid",
+            "about to: expire this checkout session at the provider and record it",
+        ]
+        assert STATE.sessions == {"cs_open": "expired"}
+        assert ErasureRelease.objects.get().action == "expire"
+        assert len(_request_erasure(user)) == 1
+
+    def test_an_expiry_that_fails_records_nothing(self, stuck):
+        from django.core.management.base import CommandError
+
+        STATE.faults["expire"] = ["fail"]
+        with pytest.raises(CommandError):
+            self._release(stuck.pk, expire=True)
+        assert not ErasureRelease.objects.exists()
+
+    @pytest.mark.parametrize("state", ["complete", "expired"])
+    @pytest.mark.parametrize("expire", [False, True])
+    def test_a_paid_or_expired_session_is_left_alone(self, stuck, state, expire):
+        from django.core.management.base import CommandError
+
+        STATE.sessions["cs_open"] = state
+        with pytest.raises(CommandError):
+            self._release(stuck.pk, expire=expire)
+        assert STATE.calls == [("state", "cs_open")]
+        assert not ErasureRelease.objects.exists()
+
+    def test_the_flag_does_not_release_a_missing_session(self, stuck):
+        from django.core.management.base import CommandError
+
+        STATE.sessions.clear()
+        with pytest.raises(CommandError, match="leave out --expire"):
+            self._release(stuck.pk, expire=True)
+        assert not ErasureRelease.objects.exists()
+
+    def test_the_flag_is_not_for_a_subscription(self, waiting):
+        from django.core.management.base import CommandError
+
+        with pytest.raises(CommandError, match="checkout sessions"):
+            self._release(waiting.pk, expire=True)
+        assert STATE.calls == []
+
+    def test_the_subscription_of_an_active_account_is_not_even_read(self, denied):
+        from django.core.management.base import CommandError
+
+        with pytest.raises(CommandError):
+            self._release(denied.pk)
+        assert "active: no erasure or closure is waiting" in self.out
+        assert STATE.calls == []
+
+    def test_a_reopened_account_is_active_again(self, user, subscription):
+        from django.core.management.base import CommandError
+
+        _close(user)
+        with pytest.raises(CommandError, match="provider can read"):
+            self._release(subscription.pk)
+        _reopen(user)
+        STATE.calls.clear()
+        with pytest.raises(CommandError):
+            self._release(subscription.pk)
+        assert STATE.calls == []
+
+    @pytest.mark.parametrize("held", ["session", "subscription", "resume"])
+    def test_a_bare_adapter_is_released_by_the_operator_only(
+        self, user, subscription, configure, held
+    ):
+        configure(PAYMENT_PROVIDER=_path(BareProvider))
+        step, row = _request_erasure, subscription
+        if held == "session":
+            Subscription.objects.filter(pk=subscription.pk).update(stripe_subscription_id=None)
+            row = _open_session(user)
+        elif held == "resume":
+            _close(user)
+            step = _reopen
+        with pytest.raises(_pending(), match="billing_release_erasure"):
+            step(user)
+        with pytest.raises(_pending()):
+            step(user)
+        self._release(row.pk)
+        step(user)
+        assert not ProviderGrant.objects.filter(scope="closure_renewal_off").exists()
+
+    def test_an_expiry_is_no_release(self, user, stuck):
+        """The provider then denies the session and the customer: it waits."""
+        self._release(stuck.pk, expire=True)
+        STATE.sessions.clear()
+        STATE.customers.clear()
+        with pytest.raises(_pending()):
+            _request_erasure(user)
+
+    def test_a_release_ends_with_an_adapter_that_can_read(
+        self, user, subscription, configure
+    ):
+        configure(PAYMENT_PROVIDER=_path(BareProvider))
+        _close(user)
+        with pytest.raises(_pending()):
+            _reopen(user)
+        self._release(subscription.pk)
+        configure(PAYMENT_PROVIDER=_path(PeriodEndOnlyProvider))
+        with pytest.raises(_pending(), match="resume it at the provider"):
+            _reopen(user)
+
+    def test_a_closure_that_waits_is_released_too(self, user, denied):
+        with pytest.raises(_pending()):
+            _close(user)
+        assert "its closure has started" in self._release(denied.pk)
+        _close(user)
+
+    def test_the_request_is_noted_before_core_s_handler(self):
+        for name in ("gdpr.erasure.requested", "user.deleted"):
+            order = [
+                h.__name__ for h in action_registry.handlers(name)
+                if h.__module__ == "stapel_billing.actions"
+                or getattr(h, "stapel_gdpr_owner", None) == OWNER
+            ]
+            assert order[0] == "note_erasure_requested" and len(order) > 1
+
+    def test_the_note_names_nobody_and_leaves_with_the_erasure(self, user, waiting):
+        note = ProviderGrant.objects.get(scope="erasure_waiting")
+        assert str(user.id) not in note.external_id
+        STATE.customers.add(CUS)
+        _request_erasure(user)
+        assert not ProviderGrant.objects.filter(scope="erasure_waiting").exists()
 
     def test_an_adapter_that_cannot_read_a_customer_waits(self, user, subscription):
         STATE.subscriptions.clear()
@@ -976,7 +1228,20 @@ class TestClosureStarted:
         configure(PAYMENT_PROVIDER=_path(NoFetchProvider))
         _close(user)
         _close(user)
-        assert STATE.ops("cancel_at_period_end") == [SUB]
+        assert STATE.effects == [(SUB, {"cancel_at_period_end": True})]
+        _reopen(user)
+        assert STATE.subscriptions[SUB]["cancel_at_period_end"] is False
+
+    def test_the_customer_s_own_end_of_renewal_survives_unread_too(
+        self, user, subscription, configure
+    ):
+        configure(PAYMENT_PROVIDER=_path(NoFetchProvider))
+        STATE.subscriptions[SUB]["cancel_at_period_end"] = True
+        Subscription.objects.filter(pk=subscription.pk).update(cancel_at_period_end=True)
+        _close(user)
+        _reopen(user)
+        assert STATE.ops("resume") == []
+        assert STATE.subscriptions[SUB]["cancel_at_period_end"] is True
 
     def test_no_provider_subscription_no_provider_call(self, user, configure):
         Subscription.objects.create(user=user, plan="pro")
@@ -1041,15 +1306,20 @@ class TestClosureCancelled:
         _reopen(user)
         assert STATE.ops("resume") == []
 
-    def test_an_adapter_without_resume_is_reported(
+    def test_an_adapter_without_resume_waits_until_it_renews_again(
         self, user, subscription, configure, caplog
     ):
         configure(PAYMENT_PROVIDER=_path(PeriodEndOnlyProvider))
         _close(user)
-        _reopen(user)
+        with pytest.raises(_pending()):
+            _reopen(user)
         assert "cannot resume" in caplog.text
         subscription.refresh_from_db()
         assert subscription.cancel_at_period_end is True
+        STATE.subscriptions[SUB]["cancel_at_period_end"] = False  # by hand, at the provider
+        _reopen(user)
+        subscription.refresh_from_db()
+        assert subscription.cancel_at_period_end is False
 
     def test_a_closure_event_older_than_its_cancellation_does_nothing(
         self, user, subscription
@@ -1363,6 +1633,22 @@ class TestStripeOverTheWire:
         assert paths == ["subscriptions.retrieve", "customers.retrieve",
                          "checkout.sessions.expire"]
 
+    def test_the_state_of_a_session_is_only_read(self, wire, adapter):
+        import stripe
+
+        from stapel_billing.providers.base import ProviderUnavailable
+
+        for status in ("open", "complete", "expired"):
+            wire.answers = [(200, {"id": "cs_1", "status": status})]
+            assert adapter.checkout_session_state("cs_1") == status
+        wire.answers = [self.GONE, (200, {"id": "cs_1", "status": "new"}), (403, {})]
+        assert adapter.checkout_session_state("cs_1") == "missing"
+        with pytest.raises(ProviderUnavailable):
+            adapter.checkout_session_state("cs_1")
+        with pytest.raises(stripe.StripeError):
+            adapter.checkout_session_state("cs_1")
+        assert {method for method, *_ in wire.requests} == {"get"}
+
     def test_the_customer_answers(self, wire, adapter):
         import stripe
 
@@ -1428,7 +1714,8 @@ class TestStripeOverTheWire:
 
     @pytest.mark.parametrize("operation", [
         "fetch_subscription", "cancel_subscription", "cancel_subscription_now",
-        "resume_subscription", "customer_exists", "expire_checkout_session"])
+        "resume_subscription", "customer_exists", "expire_checkout_session",
+        "checkout_session_state"])
     def test_a_bounded_call_ends_at_its_deadline_after_one_attempt(
         self, slow_server, adapter, monkeypatch, operation
     ):

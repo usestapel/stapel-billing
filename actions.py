@@ -148,6 +148,24 @@ def handle_deletion_initiated(event):
     closure_started(user_id, getattr(event, "timestamp", None))
 
 
+@on_action("gdpr.erasure.requested")
+@on_action("user.deleted")
+def note_erasure_requested(event):
+    """Record that an account's erasure is waiting, before core's handler runs.
+
+    ``billing_release_erasure`` acts only on such an account. The erasure
+    itself deletes the record; an erasure that waits is rolled back whole, so
+    it cannot write one.
+    """
+    from .account_closure import note_waiting
+    from .gdpr import SUBJECT_TYPES
+
+    payload = event.payload or {}
+    user_id = payload.get("user_id") or payload.get("subject_key")
+    if user_id and payload.get("subject_type", "account") in SUBJECT_TYPES:
+        note_waiting(user_id)
+
+
 @on_action("user.deletion_cancelled")
 def handle_deletion_cancelled(event):
     """Turn the renewal back on when the closure that turned it off is cancelled."""
@@ -627,6 +645,7 @@ def _request_owed_duplicate_notices(*, requested_before=None, dry_run: bool = Fa
 
 __all__ = [
     "handle_user_merged",
+    "note_erasure_requested",
     "handle_deletion_initiated",
     "handle_deletion_cancelled",
     "handle_payment_completed_notification",

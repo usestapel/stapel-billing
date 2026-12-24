@@ -4349,7 +4349,13 @@ def _read_provider_subscription(ref: str, *, bounded: bool = False) -> Subscript
         )
     except Exception as exc:  # noqa: BLE001 — every other failure is "unavailable"
         error = f"{type(exc).__name__}: {exc}"
-        logger.warning("could not measure subscription %s — %s", ref, error)
+        if bounded:  # a closing or erased account: the line names no id
+            logger.warning(
+                "could not measure the subscription of a closing account — %s",
+                type(exc).__name__,
+            )
+        else:
+            logger.warning("could not measure subscription %s — %s", ref, error)
         return SubscriptionMeasurement(ref, UNAVAILABLE, error=error)
     if obj is None:
         return SubscriptionMeasurement(ref, MISSING)

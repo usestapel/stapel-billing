@@ -1,17 +1,24 @@
-"""Release an erasure that waits because the provider denies its objects.
+"""Settle a row an erasure or closure waits for, by an operator's decision.
 
 An erasure ends the provider subscription and expires the open checkouts
-first. When the provider knows neither the object nor its customer, the key
-may belong to another account, and the erasure waits. Check that the
-configured key is the one of the account that sold the subscription, then:
+first. It waits when the provider knows neither the object nor its customer
+(the key may belong to another account) or when the adapter cannot tell. Check
+at the provider, then:
 
     manage.py billing_release_erasure <row> --actor <user id> --reason "<why>"
 
-``<row>`` is the key the ERROR line names. The provider is asked again: a row
-it can read, an unreachable provider and a rejected key are refused. (A
-checkout session it does know is expired by that question.) The decision is
-kept as an ``ErasureRelease`` row: who, when, why, and which row. Then have the
-erasure event delivered again if it is no longer being retried.
+``<row>`` is the key the ERROR line names. The provider is only read. The
+command prints the row, the state of its owner, what the provider says and what
+it is about to do (local row keys and statuses, no provider ids), and records
+the release. An open checkout session is not released; ``--expire`` expires it
+at the provider instead.
+
+A row of an account without a waiting erasure or closure is refused before the
+provider is asked anything, also with ``--expire``: the flag says what to do
+with a waiting row, not that the row is waiting.
+
+Every action leaves an ``ErasureRelease`` row: who, when, why, which row. Then
+have the event delivered again if it is no longer being retried.
 """
 
 from __future__ import annotations
@@ -25,23 +32,29 @@ from ...account_closure import release_held_erasure
 
 class Command(BaseCommand):
     help = (
-        "Let a waiting erasure pass a row whose provider object and customer "
-        "the provider does not know. Writes an audit record."
+        "Release a row that a waiting erasure or closure cannot settle with the "
+        "provider, or expire its open checkout session (--expire). Writes an "
+        "audit record."
     )
 
     def add_arguments(self, parser):
         parser.add_argument("row", type=uuid.UUID, help="The row key from the ERROR line.")
         parser.add_argument("--actor", required=True, help="Your user id, not an e-mail.")
         parser.add_argument("--reason", required=True, help="Why; kept, no personal data.")
+        parser.add_argument(
+            "--expire", action="store_true",
+            help="Expire the open checkout session of this row at the provider.",
+        )
 
     def handle(self, *args, **options):
         try:
             release, created = release_held_erasure(
-                options["row"], actor=options["actor"], reason=options["reason"]
+                options["row"], actor=options["actor"], reason=options["reason"],
+                expire=options["expire"],
+                announce=lambda lines: self.stdout.write("\n".join(lines)),
             )
-        except Exception as exc:
-            raise CommandError(f"not released: {type(exc).__name__}: {exc}") from exc
+        except ValueError as exc:
+            raise CommandError(f"nothing done: {exc}") from None
         self.stdout.write(
-            f"{'released' if created else 'already released'}: row {release.row_id}, "
-            f"audit record {release.pk}"
+            f"done{'' if created else ' before'}: {release.action}, audit record {release.pk}"
         )

@@ -136,6 +136,11 @@ def _account(user_id) -> str:
         return str(user_id)
 
 
+def account_digest(user_id) -> str:
+    """The digest of one account id, under the stored salt."""
+    return _digest(_salt(create=True), _account(user_id))
+
+
 def _digests(scope: str):
     return ProviderGrant.objects.filter(provider=ProviderGrant.PROVIDER_LOCAL, scope=scope)
 
@@ -344,6 +349,7 @@ __all__ = [
     "ERASED",
     "UNKNOWN",
     "ErasureSaltMissing",
+    "account_digest",
     "drop",
     "is_erased",
     "ledger_provider_ids",

@@ -22,6 +22,10 @@ class BillingConfig(AppConfig):
         # down for this section exactly: until 0.19.0 this module carried
         # its own copy of the protocol, and the bridge could only tell they
         # were the same APP, not the same section (gdpr.W012).
+        #
+        # Imported first: actions.note_erasure_requested has to run before
+        # core's handler, which rolls its work back when the erasure waits.
+        from . import actions  # noqa: F401
         from stapel_core.gdpr import register_gdpr_owner
 
         from .gdpr import OWNER, SUBJECT_TYPES, erase_subject
@@ -29,8 +33,8 @@ class BillingConfig(AppConfig):
         register_gdpr_owner(OWNER, SUBJECT_TYPES, erase_subject)
 
         # Action subscriptions (in-process in a monolith, bus consumer in
-        # microservices — same code, transport chosen by STAPEL_COMM).
-        from . import actions  # noqa: F401
+        # microservices — same code, transport chosen by STAPEL_COMM) are
+        # registered by the import above.
 
         # comm Function providers (billing.check_entitlement /
         # billing.debit). register() is idempotent — ready() may run twice.

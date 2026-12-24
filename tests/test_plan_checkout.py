@@ -717,10 +717,15 @@ class TestProviderOptions:
         second = buy(authed_client)
         assert second.status_code == 200
         assert [c["options"] for c in STATE.creates] == [{}, {}]
-        assert rows(SESSION) == [session_row(user, second.json()["session_id"])]
+        # Not expired, so the older one stays on record until its lifetime ends.
+        assert rows(SESSION) == [
+            session_row(user, first.json()["session_id"]),
+            session_row(user, second.json()["session_id"]),
+        ]
 
-    def test_the_base_expire_answers_expired_without_a_call(self):
-        assert StrictProvider().expire_checkout_session("cs_whatever") == "expired"
+    def test_the_base_expire_is_not_implemented(self):
+        with pytest.raises(NotImplementedError):
+            StrictProvider().expire_checkout_session("cs_whatever")
         assert PaymentProvider.checkout_session_options is False
 
 

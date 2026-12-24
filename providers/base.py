@@ -65,6 +65,9 @@ CHECKOUT_PAID = "paid"
 #: The provider has no such session: it cannot be paid, or the key belongs to
 #: another account.
 CHECKOUT_MISSING = "missing"
+#: Further answers of :meth:`PaymentProvider.checkout_session_state`.
+CHECKOUT_OPEN = "open"
+CHECKOUT_COMPLETE = "complete"
 
 
 class ReferencePaymentsUnsupported(NotImplementedError):
@@ -222,11 +225,25 @@ class PaymentProvider(ABC):
         :class:`ProviderUnavailable` when the provider did not answer: the
         caller then keeps the session on record and asks again next time.
 
-        Not abstract. The default answers :data:`CHECKOUT_EXPIRED` and does
-        nothing: a provider that cannot expire a session leaves the older
-        one payable until its own lifetime ends.
+        Not abstract: the default raises :class:`NotImplementedError`. The
+        older session then stays on record and payable until its lifetime
+        ends, and an erasure waits for that or for an operator.
         """
-        return CHECKOUT_EXPIRED
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot expire a checkout session."
+        )
+
+    def checkout_session_state(self, session_id: str) -> str:
+        """Read a checkout session and change nothing.
+
+        Answers :data:`CHECKOUT_OPEN` (it can still be paid),
+        :data:`CHECKOUT_COMPLETE`, :data:`CHECKOUT_EXPIRED` or
+        :data:`CHECKOUT_MISSING`; no answer raises. Not abstract: the default
+        raises :class:`NotImplementedError`.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot read a checkout session."
+        )
 
     @abstractmethod
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
