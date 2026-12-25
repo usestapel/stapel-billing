@@ -350,21 +350,26 @@ def _found_off(sub: Subscription, user_id, started_ms: Optional[int]) -> bool:
     return _apart(sub, work)
 
 
-def _turned_off_by_us(sub: Subscription, user_id, at_ms: int) -> Optional[bool]:
+def _turned_off_by_us(
+    sub: Subscription, user_id, at_ms: int, *, first: bool
+) -> Optional[bool]:
     """Did the closure cancelled at *at_ms* turn the renewal off? None: not known.
 
     A confirmation counts for the first cancellation after its closure started.
+    A cancellation (*first*) stamped before the closure on record is not known
+    to be of that closure: two clocks may disagree.
     """
     def work():
         rows = [
             (scope, _started(ref))
             for scope, ref in _renewal_rows(sub).values_list("scope", "external_id")
         ]
-        return [row for row in rows if row[1] <= at_ms], _cancellation_moments(user_id)
+        return rows, _cancellation_moments(user_id)
 
-    rows, moments = _apart(sub, work)
+    known, moments = _apart(sub, work)
+    rows = [row for row in known if row[1] <= at_ms]
     if not rows:
-        return False
+        return None if known and first else False
     return True if any(
         scope == ProviderGrant.SCOPE_CLOSURE_RENEWAL_OFF
         and not any(started <= ms < at_ms for ms in moments)
@@ -376,12 +381,12 @@ def _started(ref: str) -> int:
     return int(ref.rsplit(":", 1)[1])
 
 
-def _forget_renewal(sub: Subscription, at_ms: int) -> None:
-    """The closures that started until *at_ms* are over."""
+def _forget_renewal(sub: Subscription, at_ms: Optional[int]) -> None:
+    """The closures that started until *at_ms* are over; None: all of them."""
     def forget():
         over = [
             pk for pk, ref in _renewal_rows(sub).values_list("pk", "external_id")
-            if _started(ref) <= at_ms
+            if at_ms is None or _started(ref) <= at_ms
         ]
         ProviderGrant.objects.filter(pk__in=over).delete()
 
@@ -523,7 +528,7 @@ def _undo(sub: Subscription, user_id, at_ms: int, *, first: bool = False) -> Non
     """
     from .services import MEASURED, MISSING
 
-    ours = _turned_off_by_us(sub, user_id, at_ms)
+    ours = _turned_off_by_us(sub, user_id, at_ms, first=first)
     if ours:
         _resume(sub, at_ms)
         return
@@ -539,7 +544,7 @@ def _undo(sub: Subscription, user_id, at_ms: int, *, first: bool = False) -> Non
         return
     if ours is None or measured.outcome == MEASURED or sub.cancel_at_period_end:
         _tell_unknown(sub)
-        _forget_renewal(sub, at_ms)
+        _forget_renewal(sub, None if first else at_ms)
 
 
 def closure_cancelled(user_id, cancelled_at: datetime) -> None:

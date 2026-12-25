@@ -1966,7 +1966,8 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
   An intent (the answer was lost, or is not there yet while the renewal is
   already off): an ERROR line for a person, nothing is resumed. No row: the
   customer's own, left alone. The row belongs to the closure that wrote it; one
-  left by an earlier closure resumes nothing. If the intent cannot be written,
+  left by an earlier closure resumes nothing, and a cancellation stamped before
+  the closure on record gets the ERROR line. If the intent cannot be written,
   the provider is not asked: a pool of one connection keeps the closure
   pending. SQLite has one writer: the records share the caller's
   transaction there, and a renewal found off without one gets the ERROR line.

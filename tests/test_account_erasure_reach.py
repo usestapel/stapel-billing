@@ -526,12 +526,41 @@ class TestARecordBelongsToOneClosure:
         _reopen(user, self.LATER + timedelta(hours=1))
         assert STATE.ops("resume") == [SUB] and _closure_rows(user) == []
 
-    def test_an_earlier_cancellation_leaves_the_later_closure_alone(
-        self, user, subscription
+    @pytest.mark.parametrize("next_steps", ["close, reopen", "reopen, close"])
+    def test_a_cancellation_stamped_before_its_closure_goes_to_a_person(
+        self, user, subscription, caplog, next_steps
     ):
+        _close(user, _second(1))
+        _reopen(user, _second(0.9))
+        assert STATE.ops("resume") == [] and _closure_rows(user) == []
+        assert _asks_a_person(caplog, subscription)
+
+        _cancelled_by_the_customer(self.LATER - timedelta(days=1))
+        for step in next_steps.split(", "):
+            if step == "close":
+                _close(user, self.LATER)
+            else:
+                _reopen(user, self.LATER + timedelta(seconds=1))
+        assert STATE.ops("resume") == [] and _closure_rows(user) == []
+
+    def test_one_that_finds_the_renewal_on_says_nothing(
+        self, user, subscription, caplog
+    ):
+        _close(user, _second(1))
+        STATE.subscriptions[SUB]["cancel_at_period_end"] = False
+        _reopen(user, _second(0.9))
+        assert STATE.ops("resume") == [] and "is not known" not in caplog.text
+
+    def test_an_old_closure_event_leaves_the_later_closure_alone(
+        self, user, subscription, caplog
+    ):
+        _close(user)
+        _reopen(user, _second(60))
         _close(user, self.LATER)
-        _reopen(user, _second(3600))
-        assert STATE.ops("resume") == [] and len(_closure_rows(user)) == 1
+        _close(user)
+        assert "is not known" not in caplog.text and len(_closure_rows(user)) == 1
+        _reopen(user, self.LATER + timedelta(hours=1))
+        assert STATE.ops("resume") == [SUB, SUB]
 
 
 @pytest.mark.skipif("connection.vendor != 'postgresql'")

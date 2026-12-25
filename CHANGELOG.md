@@ -168,7 +168,11 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   off again, or turns it off between our read and our cancel, is not told apart
   from the closure: a cancelled closure turns the renewal on. That gap is
   seconds, but with an adapter that cannot read a subscription it lasts until
-  the provider's webhook has told us of the customer's cancel.
+  the provider's webhook has told us of the customer's cancel. The same holds
+  when the event of a cancelled closure never arrives: if the customer then
+  turns the renewal on and off again, the next cancellation turns it on.
+- A cancelled closure stamped before the closure on record (two clocks, or an
+  old event delivered again) turns nothing on: the ERROR line asks a person.
 - With `STRIPE_LOG` or `stripe.log` set, the SDK prints its lines, ids
   included, to stderr past the logging module.
 - A duplicate subscription recorded by hand that names no user, neither here
