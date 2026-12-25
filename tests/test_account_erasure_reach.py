@@ -10,7 +10,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
-from django.db import connection, transaction
+from django.db import connection, connections, transaction
 
 from stapel_billing import services
 from stapel_billing.models import (
@@ -351,78 +351,249 @@ class _Crash(BaseException):
     pass
 
 
-@pytest.mark.django_db
-class TestAClosureThatCrashed:
-    """The provider turned the renewal off; the transaction did not commit."""
+def _cancelled_by_the_customer(at):
+    STATE.subscriptions[SUB].update(
+        cancel_at_period_end=True, canceled_at=int(at.timestamp()) if at else None)
 
-    def _crash(self, user, canceled_at):
-        with pytest.raises(_Crash), transaction.atomic():
-            _close(user)
-            raise _Crash
+
+def _asks_a_person(caplog, sub):
+    told = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert SUB not in caplog.text
+    return len(told) == 1 and str(sub.pk) in told[0] and "is not known" in told[0]
+
+
+def _second(n):
+    return T0 + timedelta(seconds=n)
+
+
+@pytest.mark.django_db(transaction=True)
+class TestTheCustomersOwnCancelIsNeverUndone:
+    """Whatever the clocks say: the closure sent no cancel."""
+
+    @pytest.mark.parametrize("cancelled, closed", [
+        (-600, 0), (-30, 0), (None, 0),
+        (300, 0),  # the closure event is handled late
+        (-30, -40),  # our clock is 40 seconds behind
+    ])
+    def test_before_the_closure_was_handled(
+        self, user, subscription, caplog, cancelled, closed
+    ):
+        _cancelled_by_the_customer(None if cancelled is None else _second(cancelled))
+        _close(user, _second(closed))
+        _reopen(user)
+        assert STATE.effects == []
+        # Without a second connection a lost record cannot be ruled out.
+        assert _asks_a_person(caplog, subscription) is (connection.vendor == "sqlite")
+
+    @pytest.mark.parametrize("crashed", [False, True])
+    @pytest.mark.parametrize("cancelled", [300, 3595, 3605])
+    def test_the_closure_is_handled_after_the_reopening(
+        self, user, subscription, cancelled, crashed
+    ):
+        if crashed:
+            _crash(_close, user)
+            _reopen(user)
+            if connection.vendor == "sqlite":
+                STATE.subscriptions[SUB]["cancel_at_period_end"] = False
+        else:
+            _reopen(user)
+        _cancelled_by_the_customer(_second(cancelled))
+        before = list(STATE.effects)
+        _close(user)
+        assert STATE.effects == before
         assert STATE.subscriptions[SUB]["cancel_at_period_end"] is True
-        assert not ProviderGrant.objects.filter(scope="closure_renewal_off").exists()
-        if canceled_at is not None:
-            STATE.subscriptions[SUB]["canceled_at"] = int(canceled_at.timestamp())
 
-    @pytest.mark.parametrize("webhook_first", [False, True])
-    def test_the_retry_knows_it_by_its_time_and_the_plan_is_resumed(
-        self, user, subscription, webhook_first
-    ):
-        self._crash(user, T0 + timedelta(seconds=5))
-        if webhook_first:
-            Subscription.objects.update(cancel_at_period_end=True)
+    def test_after_a_resume_that_was_rolled_back(self, user, subscription):
         _close(user)
-        subscription.refresh_from_db()
-        assert subscription.cancel_at_period_end is True
+        _crash(_reopen, user)
+        if connection.vendor == "sqlite":
+            pytest.skip("the record is rolled back with the caller")
+        _cancelled_by_the_customer(_second(3700))
         _reopen(user)
         assert STATE.ops("resume") == [SUB]
-        assert STATE.subscriptions[SUB]["cancel_at_period_end"] is False
 
-    def test_a_retry_after_the_reopening_resumes_it(self, user, subscription):
-        self._crash(user, T0 + timedelta(seconds=5))
-        _reopen(user)
-        assert STATE.ops("resume") == []
-        _close(user)
-        assert STATE.ops("resume") == [SUB]
-
-    @pytest.mark.parametrize("reopened_first", [False, True])
-    def test_without_a_time_a_person_is_told(self, user, subscription, reopened_first, caplog):
-        self._crash(user, None)
-        for step in (_reopen, _close) if reopened_first else (_close, _reopen):
-            step(user)
-        assert STATE.ops("resume") == []
-        told = [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert len(told) == 1 and str(subscription.pk) in told[0].getMessage()
-        assert SUB not in caplog.text
-
-    @pytest.mark.parametrize("before, told", [(3600, False), (30, True)])
-    def test_the_customer_s_own_cancel_is_not_undone(
-        self, user, subscription, caplog, before, told
-    ):
-        _live(SUB, cancel_at_period_end=True,
-              canceled_at=int((T0 - timedelta(seconds=before)).timestamp()))
+    def test_a_failed_attempt_of_ours_does_not_claim_it(self, user, subscription, caplog):
+        STATE.faults["cancel_at_period_end"] = ["fail"]
+        with pytest.raises(_pending()):
+            _close(user)
+        _cancelled_by_the_customer(_second(300))
         _close(user)
         _reopen(user)
         assert STATE.effects == []
-        assert ("is not known" in caplog.text) is told
+        assert "is not known" in caplog.text
 
-    def test_a_cancel_after_the_reopening_is_not_undone(self, user, subscription, caplog):
-        _close(user)
-        _reopen(user)
-        STATE.subscriptions[SUB].update(
-            cancel_at_period_end=True, canceled_at=int((T0 + TWO_DAYS).timestamp()))
-        _close(user)
-        assert STATE.ops("resume") == [SUB]
-        assert "is not known" not in caplog.text
-
-    def test_a_provider_that_cannot_reread(self, user, subscription, configure):
-        """The provider's own event told the row about our cancel."""
+    @pytest.mark.parametrize("failed_first", [False, True])
+    def test_an_adapter_that_cannot_reread(
+        self, user, subscription, configure, caplog, failed_first
+    ):
         configure(PAYMENT_PROVIDER=_path(NoFetchProvider))
-        self._crash(user, None)
-        Subscription.objects.update(
-            cancel_at_period_end=True, cancelled_at=T0 + timedelta(seconds=5))
+        if failed_first:
+            STATE.faults["cancel_at_period_end"] = ["fail"]
+            with pytest.raises(_pending()):
+                _close(user)
+            caplog.clear()
+        _cancelled_by_the_customer(_second(300))
+        Subscription.objects.update(cancel_at_period_end=True, cancelled_at=_second(300))
         _close(user)
         _reopen(user)
+        assert STATE.effects == []
+        assert _asks_a_person(caplog, subscription) is (
+            failed_first or connection.vendor == "sqlite")
+
+
+class _Crash(BaseException):
+    pass
+
+
+def _crash(step, *args):
+    """*step* runs in the relay's transaction, whose process then dies."""
+    with pytest.raises(_Crash), transaction.atomic():
+        step(*args)
+        raise _Crash
+
+
+@pytest.mark.django_db(transaction=True)
+class TestAClosureThatCrashed:
+    """The provider turned the renewal off; the transaction did not commit."""
+
+    @pytest.mark.parametrize("canceled_at", [None, 5, 3601])
+    @pytest.mark.parametrize("reopened_first", [False, True])
+    def test_a_confirmed_cancel_is_undone(
+        self, user, subscription, reopened_first, canceled_at, caplog
+    ):
+        _crash(_close, user)
+        if canceled_at:
+            STATE.subscriptions[SUB]["canceled_at"] = int(_second(canceled_at).timestamp())
+        for step in (_reopen, _close) if reopened_first else (_close, _reopen):
+            step(user)
+        subscription.refresh_from_db()
+        if connection.vendor == "sqlite":
+            assert STATE.ops("resume") == [] and _asks_a_person(caplog, subscription)
+            return
+        assert STATE.ops("resume") == [SUB]
+        assert STATE.subscriptions[SUB]["cancel_at_period_end"] is False
+        assert subscription.cancel_at_period_end is False
+        assert not ProviderGrant.objects.filter(scope__startswith="closure_renewal").exists()
+
+    def test_the_retry_writes_the_row(self, user, subscription):
+        _crash(_close, user)
+        _close(user)
+        subscription.refresh_from_db()
+        assert STATE.ops("cancel_at_period_end") == [SUB]
+        assert subscription.cancel_at_period_end is (connection.vendor != "sqlite")
+
+    @pytest.mark.parametrize("canceled_at", [None, 5, 3601])
+    @pytest.mark.parametrize("reopened_first", [False, True])
+    def test_an_unconfirmed_cancel_goes_to_a_person(
+        self, user, subscription, reopened_first, canceled_at, caplog
+    ):
+        """The answer never came, whatever the provider's time says."""
+        def died():
+            raise _Crash
+
+        STATE.on_cancel = died
+        with pytest.raises(_Crash), transaction.atomic():
+            _close(user)
+        STATE.on_cancel = None
+        _cancelled_by_the_customer(_second(canceled_at) if canceled_at else None)
+        for step in (_reopen, _close) if reopened_first else (_close, _reopen):
+            step(user)
+        assert STATE.ops("resume") == []
+        assert _asks_a_person(caplog, subscription)
+
+    def test_a_lost_answer_goes_to_a_person(self, user, subscription, caplog):
+        STATE.faults["cancel_at_period_end"] = ["timeout"]
+        with pytest.raises(_pending()):
+            _close(user)
+        caplog.clear()
+        _close(user)
+        _reopen(user)
+        assert STATE.ops("resume") == []
+        assert _asks_a_person(caplog, subscription)
+
+    def test_a_cancel_that_failed_and_then_worked_is_undone(self, user, subscription):
+        STATE.faults["cancel_at_period_end"] = ["fail"]
+        with pytest.raises(_pending()):
+            _close(user)
+        _close(user)
+        _reopen(user)
+        assert STATE.subscriptions[SUB]["cancel_at_period_end"] is False
+
+    @pytest.mark.skipif("connection.vendor == 'sqlite'")
+    def test_the_intent_is_committed_before_the_provider_is_asked(self, user, subscription):
+        seen = []
+
+        def look():
+            def other():
+                seen.extend(ProviderGrant.objects.filter(
+                    scope__startswith="closure_").values_list("scope", flat=True))
+                connection.close()
+
+            thread = threading.Thread(target=other)
+            thread.start()
+            thread.join(10)
+
+        STATE.on_cancel = look
+        with transaction.atomic():
+            _close(user)
+        assert seen == ["closure_renewal_intent"]
+
+    def test_a_cancel_that_never_arrived_leaves_nothing(self, user, subscription, caplog):
+        STATE.faults["cancel_at_period_end"] = ["fail"]
+        with pytest.raises(_pending()):
+            _close(user)
+        _reopen(user)
+        assert "is not known" not in caplog.text
+        _close(user)
+        assert STATE.effects == []
+        assert not ProviderGrant.objects.filter(scope__startswith="closure_renewal").exists()
+
+    def test_a_late_delivery_finishes_the_resume(self, user, subscription):
+        """Reopened while the provider was being asked, and the resume failed."""
+        def reopened():
+            STATE.on_cancel = None
+            _reopen(user)
+
+        STATE.on_cancel, STATE.faults["resume"] = reopened, ["fail"]
+        with pytest.raises(_pending()):
+            _close(user)
+        assert STATE.subscriptions[SUB]["cancel_at_period_end"] is True
+        _close(user)
+        assert STATE.subscriptions[SUB]["cancel_at_period_end"] is False
+
+    @pytest.mark.skipif("connection.vendor == 'sqlite'")
+    def test_the_second_connection_is_closed(self, user, subscription):
+        used, closed = set(), []
+        wrapper = type(connections["default"])
+        connect, close = wrapper.connect, wrapper.close
+
+        def connecting(self):
+            used.add(id(self))
+            return connect(self)
+
+        def closing(self):
+            closed.append(id(self))
+            return close(self)
+
+        with patch.object(wrapper, "connect", connecting):
+            with patch.object(wrapper, "close", closing), transaction.atomic():
+                _close(user)
+        assert used and used <= set(closed)
+
+    def test_no_intent_no_call(self, user, subscription):
+        from django.db import DatabaseError
+
+        with patch.object(ProviderGrant.objects, "get_or_create", side_effect=DatabaseError):
+            with pytest.raises(_pending()):
+                _close(user)
+        assert STATE.effects == []
+
+    def test_a_closure_and_its_cancellation_in_one_batch(self, user, subscription):
+        with transaction.atomic():
+            for day in (0, 2):
+                _close(user, T0 + timedelta(days=day))
+                _reopen(user, T0 + timedelta(days=day + 1))
+        assert STATE.ops("resume") == [SUB, SUB]
         assert STATE.subscriptions[SUB]["cancel_at_period_end"] is False
 
 
@@ -433,6 +604,7 @@ def test_the_records_of_a_closure_leave_with_a_period_end_erasure(
     configure(ERASURE_SUBSCRIPTION_CANCEL="period_end")
     _close(user)
     assert ProviderGrant.objects.filter(scope="closure_renewal_off").exists()
+    assert ProviderGrant.objects.filter(scope="closure_renewal_intent").exists()
     assert len(_request_erasure(user)) == 1
     assert _rows_naming(SUB, CUS, str(user.id)) == []
 
@@ -494,6 +666,124 @@ class TestNoProviderIdInTheLog:
         with pytest.raises(_pending()):
             _request_erasure(user)
         assert "cs_open" not in caplog.text
+
+    @pytest.fixture
+    def server(self, monkeypatch, configure):
+        """The real SDK over HTTP to a local server that refuses to cancel."""
+        import http.server
+
+        import stripe
+
+        from stapel_billing.providers.stripe import StripeProvider
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                ref = self.path.split("?")[0].rsplit("/", 1)[1]
+                self._answer(200, {
+                    "id": ref, "object": "subscription", "status": "active",
+                    "cancel_at_period_end": False,
+                    "items": {"object": "list", "data": []}})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                self._answer(500, {"error": {"message": f"no {self.path}"}})
+
+            do_DELETE = do_POST
+
+            def _answer(self, status, body):
+                httpd.paths.append(self.path)
+                raw = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        httpd.paths = []
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        monkeypatch.setattr(stripe, "api_base", f"http://127.0.0.1:{httpd.server_port}")
+        monkeypatch.setattr(StripeProvider, "api_key", property(lambda self: "sk_test_wire"))
+        monkeypatch.setattr(StripeProvider, "_lookup_session_cache", None)
+        configure(PAYMENT_PROVIDER=_path(StripeProvider))
+        yield httpd
+        httpd.shutdown()
+        httpd.server_close()
+
+    @pytest.fixture
+    def every_line(self):
+        """What any logger emits, from DEBUG, whatever its own level."""
+        lines = []
+
+        class Handler(logging.Handler):
+            def emit(self, record):
+                lines.append(f"{record.name}: {record.getMessage()}")
+
+        handler, before = Handler(), []
+        for logger in [logging.getLogger(), *map(logging.getLogger, list(
+                logging.root.manager.loggerDict))]:
+            before.append((logger, logger.level, logger.disabled))
+            logger.setLevel(logging.DEBUG)
+            logger.disabled = False
+            if logger is logging.root or not logger.propagate:
+                logger.addHandler(handler)
+        yield lines
+        for logger, level, disabled in before:
+            logger.removeHandler(handler)
+            logger.setLevel(level)
+            logger.disabled = disabled
+
+    @pytest.mark.parametrize("step", ["erase", "close"])
+    def test_nothing_of_the_sdk_at_any_level(
+        self, user, subscription, server, every_line, step
+    ):
+        import stripe
+
+        logging.getLogger("stripe").info("a call of the host")
+        with pytest.raises(_pending()):
+            (_request_erasure if step == "erase" else _close)(user)
+        assert [line for line in every_line if SUB in line or CUS in line] == []
+        assert any("is not confirmed" in line for line in every_line)
+        assert "stripe: a call of the host" in every_line
+        every_line.clear()
+        with pytest.raises(stripe.StripeError):
+            stripe.Subscription.modify("sub_host", api_key="sk_test_wire")
+        assert any("sub_host" in line for line in every_line)
+
+    @pytest.mark.parametrize("bounded", [False, True])
+    def test_no_call_of_the_adapter_is_logged(self, user, server, every_line, bounded):
+        import contextlib as cl
+
+        from stapel_billing.providers.stripe import StripeProvider
+
+        adapter = StripeProvider()
+        for call in (
+            lambda: adapter.create_checkout_session(
+                user=user, plan=None, package="starter",
+                success_url="https://x.example", cancel_url="https://x.example"),
+            lambda: adapter.create_portal_session(
+                customer_id="cus_x", return_url="https://x.example"),
+            lambda: adapter.expire_checkout_session("cs_x"),
+            lambda: adapter.checkout_session_state("cs_x"),
+            lambda: adapter.customer_exists("cus_x"),
+            lambda: adapter.cancel_subscription("sub_x"),
+            lambda: adapter.cancel_subscription_now("sub_x"),
+            lambda: adapter.resume_subscription("sub_x"),
+            lambda: adapter.fetch_subscription("sub_x"),
+            lambda: adapter.fetch_invoice_payments(payment_intent="pi_x"),
+        ):
+            with adapter.bounded_calls() if bounded else cl.nullcontext():
+                with cl.suppress(Exception):
+                    call()
+        for part in ("checkout/sessions", "billing_portal/sessions", "cs_x/expire",
+                     "customers/cus_x", "subscriptions/sub_x", "invoice_payments"):
+            assert any(part in path for path in server.paths), part
+        assert [
+            line for line in every_line
+            if line.split(":")[0] in ("stripe", "urllib3.connectionpool", "httpx")
+        ] == []
 
 
 @pytest.mark.django_db

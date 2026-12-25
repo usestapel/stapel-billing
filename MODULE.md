@@ -1283,7 +1283,7 @@ written:
 | a `Wallet` row | a `Subscription` row | the merge-versus-webhook cycle |
 | a `CreditLot` or `CreditDebt` row | a `Wallet` row | the wallet lock is what serialises lots |
 | a `ProviderGrant` of scope `invoice`, `checkout_session` or `plan_checkout` | a `Subscription` row | these claims are taken under the subscription lock |
-| any of these rows | the account's advisory lock (`account_links.lock_accounts`) | an erasure takes it exclusively, a webhook and a merge shared, before the first row |
+| any of these rows | the account's advisory lock (`account_links.lock_accounts`) | an erasure takes it exclusively, a webhook and a merge shared, before the first row. PostgreSQL only; there is no account lock on MySQL |
 | anything else of this lane | the `StripeWebhookEvent` row of the event being handled | it is taken first (`apply_stored_event`) |
 
 Everything not listed is allowed, in particular wallet → grant for the
@@ -1956,14 +1956,20 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
   names, or that a stored event says has ended, is not asked about. A duplicate
   that nothing here attributes is read at the provider; another account's is
   left alone, one that names nobody gets its cancel at the period end.
-- **A closure that crashed.** The record that the closure turned the renewal
-  off can be rolled back after the provider answered. The retry then goes by
-  the time of the cancel (`canceled_at`, else the local `cancelled_at`): since
-  the closure started it was the closure's; more than two minutes before, the
-  customer's; otherwise a cancelled closure logs an ERROR line for a person.
+- **Whose cancel it was** is decided by records, never by times. The intent
+  (`closure_renewal_intent`) is committed before the provider is asked, the
+  confirmation (`closure_renewal_off`) after its answer, each in a transaction
+  of its own on a second connection, so a rollback of the relay's batch keeps
+  them. Confirmed: a cancelled closure turns the renewal on again. An intent
+  alone (the answer was lost): an ERROR line for a person, nothing is resumed.
+  Neither: the customer's own, left alone. If the intent cannot be written, the
+  provider is not asked. SQLite has one writer: the records share the caller's
+  transaction there, and a renewal found off without one gets the ERROR line.
 - **Logs.** A step that waits logs the row, the kind of failure and the HTTP
   status; the provider's message and the traceback may hold ids and are left
-  out.
+  out. The Stripe adapter drops what the loggers `stripe`,
+  `urllib3.connectionpool` and `httpx` emit during its calls. `STRIPE_LOG` and
+  `stripe.log` print to stderr past them: leave both unset.
 - **The calls are short.** Core runs an erasure inside a database
   transaction, and its outbox relay runs handlers while it holds the rows of
   the batch. This module locks no row of its own before the provider has
@@ -1976,8 +1982,8 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
   as before, and a NULL id stays NULL.
 - An erased row whose cancel was confirmed reads `status = "cancelled"` (with
   `period_end`: `cancel_at_period_end = True`).
-- The records behind it are `ProviderGrant` rows of scopes `closure_renewal_off`
-  (the subscription id) and `closure_cancelled` (`"<user id>:<unix ms>"`);
+- The records behind it are `ProviderGrant` rows of scopes
+  `closure_renewal_intent` and `closure_renewal_off` (the subscription id) and `closure_cancelled` (`"<user id>:<unix ms>"`);
   the erasure deletes them.
 
 ### Events after an erasure (`erased_subjects.py`)
@@ -2002,7 +2008,8 @@ decides before it stores anything:
   checkout: it names an existing user, or nobody, and its period is parked.
 - An erasure and the webhooks of the same account exclude each other
   (`account_links.lock_accounts`, an advisory lock per account on PostgreSQL;
-  SQLite has one writer): the handler either has committed and is erased, or
+  SQLite has one writer; on MySQL there is no account lock and they can run
+  beside each other): the handler either has committed and is erased, or
   waits and then finds the digests before it writes. An event row stored
   meanwhile is removed by the view's second look or the erasure's sweep.
   A row that was already stored keeps its event id with an erased payload.

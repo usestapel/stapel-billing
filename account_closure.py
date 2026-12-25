@@ -23,11 +23,12 @@ writes a row, and through ``PaymentProvider.bounded_calls``.
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
-from django.db import transaction
+from django.db import DatabaseError, connections, router, transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -222,9 +223,9 @@ def _provider_subscription_of(user_id) -> Optional[Subscription]:
 
 # ─── Records ───────────────────────────────────────────────
 #
-# ProviderGrant rows under PROVIDER_LOCAL; all leave with the erasure. They are
-# written in the caller's transaction (the outbox relay holds one), so a crash
-# after the provider's answer loses them: _whose_ending reads it back.
+# ProviderGrant rows under PROVIDER_LOCAL; all leave with the erasure. Written
+# in the caller's transaction, except the two that say whether the closure
+# turned a renewal off: those survive its rollback (_apart).
 
 
 def _records(scope: str):
@@ -237,10 +238,73 @@ def _renewal_off(sub: Subscription):
     )
 
 
-def _renewal_unknown(sub: Subscription):
-    return _records(ProviderGrant.SCOPE_CLOSURE_RENEWAL_UNKNOWN).filter(
+def _renewal_intent(sub: Subscription):
+    return _records(ProviderGrant.SCOPE_CLOSURE_RENEWAL_INTENT).filter(
         external_id=sub.stripe_subscription_id
     )
+
+
+def _shares_the_transaction() -> bool:
+    """SQLite has one writer: a second connection would wait for the first."""
+    return connections[router.db_for_write(ProviderGrant)].vendor == "sqlite"
+
+
+def _apart(sub: Subscription, work):
+    """Run *work* in a transaction of its own, committed when this returns.
+
+    On a second connection when the caller is inside a transaction (the outbox
+    relay holds one around every handler). SQLite, and a test case that rolls
+    itself back, use the caller's.
+    """
+    connection = connections[router.db_for_write(ProviderGrant)]
+
+    def run():
+        with transaction.atomic(using=connection.alias):
+            return work()
+
+    def run_and_close():
+        own = connections[connection.alias]
+        try:
+            with transaction.atomic(using=own.alias):
+                if own.vendor == "postgresql":
+                    with own.cursor() as cursor:
+                        cursor.execute("SET LOCAL lock_timeout = '5s'")
+                return work()
+        finally:
+            own.close()
+
+    blocks = connection.atomic_blocks
+    inline = not blocks or _shares_the_transaction() or blocks[0]._from_testcase
+    try:
+        if inline:
+            return run()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(run_and_close).result()
+    except DatabaseError as exc:
+        raise _pending(sub.pk, "the closure's own record", _name(exc)) from None
+
+
+def _keep(sub: Subscription, scope: str) -> None:
+    _apart(sub, lambda: ProviderGrant.objects.get_or_create(
+        provider=ProviderGrant.PROVIDER_LOCAL, scope=scope,
+        external_id=sub.stripe_subscription_id,
+    ))
+
+
+def _turned_off_by_us(sub: Subscription) -> Optional[bool]:
+    """Did a closure turn the renewal off? None: it asked, the answer is not known."""
+    asked, confirmed = _apart(
+        sub, lambda: (_renewal_intent(sub).exists(), _renewal_off(sub).exists())
+    )
+    return True if confirmed else None if asked else False
+
+
+def _forget_renewal(sub: Subscription) -> None:
+    def forget():
+        _renewal_off(sub).delete()
+        _renewal_intent(sub).delete()
+
+    _apart(sub, forget)
 
 
 def _record(scope: str, external_id: str) -> None:
@@ -314,41 +378,6 @@ def forget_waiting(user_id) -> None:
 # ─── Closure ───────────────────────────────────────────────
 
 
-#: Who turned a renewal off.
-CLOSURE = "closure"
-CUSTOMER = "customer"
-UNKNOWN = "unknown"
-#: Our clock and the provider's may differ by this much.
-CLOCK_TOLERANCE_MS = 120_000
-
-
-def _whose_ending(
-    sub: Subscription, measured, started_ms: Optional[int], until_ms: Optional[int] = None
-) -> str:
-    """Who turned the renewal of *sub* off, for a closure without a record of it.
-
-    By the time of the request: the provider's ``canceled_at``, else the local
-    ``cancelled_at``. Nobody can turn it off through this service while the
-    account is closing, so from *started_ms* (to *until_ms*, when the closure
-    was cancelled) it was the closure.
-    """
-    from .services import MEASURED, _epoch_to_datetime
-
-    moment = None
-    if measured.outcome == MEASURED:
-        moment = _epoch_to_datetime((measured.subscription or {}).get("canceled_at"))
-    if moment is None and sub.cancel_at_period_end:
-        moment = sub.cancelled_at
-    if moment is None or started_ms is None:
-        return UNKNOWN
-    at = int(moment.timestamp() * 1000)
-    if until_ms is not None and at > until_ms:
-        return CUSTOMER
-    if at >= started_ms:
-        return CLOSURE
-    return CUSTOMER if at < started_ms - CLOCK_TOLERANCE_MS else UNKNOWN
-
-
 def _tell_unknown(sub: Subscription) -> None:
     logger.error(
         "subscription row %s: its account closure was cancelled and it still ends at "
@@ -371,61 +400,60 @@ def closure_started(user_id, started_ms: Optional[int] = None) -> None:
     if sub is None:
         return
     if _cancelled_since(user_id, started_ms):
-        _undo_unrecorded(sub, user_id, started_ms)
+        _undo(sub)
+        _forget_renewal(sub)
         return
     _note(ProviderGrant.SCOPE_CLOSURE_OPEN, user_id)
-    ours = []
+    asked = []
 
     def before_period_end():
-        ours.append(True)
-        _record(ProviderGrant.SCOPE_CLOSURE_RENEWAL_OFF, sub.stripe_subscription_id)
+        _keep(sub, ProviderGrant.SCOPE_CLOSURE_RENEWAL_INTENT)
+        asked.append(True)
 
-    state, sent, measured = _stop(
+    state, sent, _measured = _stop(
         sub, "CLOSURE_SUBSCRIPTION_CANCEL", before_period_end=before_period_end
     )
-    if state == ENDING and not ours and not _renewal_off(sub).exists():
-        whose = _whose_ending(sub, measured, started_ms)
-        if whose == CLOSURE:
-            before_period_end()
-        elif whose == UNKNOWN:
-            _record(ProviderGrant.SCOPE_CLOSURE_RENEWAL_UNKNOWN, sub.stripe_subscription_id)
-    if not sent and not ours:
+    if asked:
+        _keep(sub, ProviderGrant.SCOPE_CLOSURE_RENEWAL_OFF)
+    ours = state == ENDING and (bool(asked) or _turned_off_by_us(sub) is True)
+    if not sent and not (ours and not sub.cancel_at_period_end):
         return
     _write(sub, _stopped_fields(sub, state))
     logger.info("subscription row %s: %s after an account closure", sub.pk, state)
-    if state == ENDING and ours and _cancelled_since(user_id, started_ms):
+    if ours and _cancelled_since(user_id, started_ms):
         # Cancelled while the provider was being asked.
         _resume(sub)
 
 
-def _undo_unrecorded(sub: Subscription, user_id, started_ms: Optional[int]) -> None:
-    """The closure is already cancelled: did a lost delivery turn the renewal off?"""
+def _undo(sub: Subscription, *, first: bool = False) -> None:
+    """Turn the renewal on again if the closure turned it off.
+
+    Only its own confirmed cancel is undone; an unconfirmed one goes to a
+    person. *first*: this is the cancellation itself, not a late closure event.
+    """
     from .services import MEASURED, MISSING
 
-    if _renewal_off(sub).exists():
+    ours = _turned_off_by_us(sub)
+    if ours:
         _resume(sub)
+        return
+    if ours is False and not (first and _shares_the_transaction()):
+        logger.info("subscription row %s: the closure turned no renewal off", sub.pk)
         return
     measured = _measure(sub, "the provider resume")
     if measured.outcome == MISSING or (
         measured.outcome == MEASURED and (not measured.is_live or measured.is_renewing)
     ):
-        logger.info("subscription row %s: that closure is already cancelled", sub.pk)
+        # The record stays: the cancel of a delivery that still runs may land.
         return
-    until_ms = min(
-        ms for ms in _cancellation_moments(user_id) if ms >= started_ms
-    )
-    whose = _whose_ending(sub, measured, started_ms, until_ms)
-    if whose == CLOSURE:
-        _record(ProviderGrant.SCOPE_CLOSURE_RENEWAL_OFF, sub.stripe_subscription_id)
-        _resume(sub)
-    elif whose == UNKNOWN:
+    if ours is None or measured.outcome == MEASURED or sub.cancel_at_period_end:
         _tell_unknown(sub)
+        _forget_renewal(sub)
 
 
 def closure_cancelled(user_id, cancelled_at: datetime) -> None:
     """Undo what :func:`closure_started` did. Idempotent; raises to be retried."""
     from .erased_subjects import _account
-    from .services import MEASURED, MISSING
 
     user_id = _account(user_id)
     _forget_notes(user_id, ProviderGrant.SCOPE_CLOSURE_OPEN)
@@ -434,15 +462,7 @@ def closure_cancelled(user_id, cancelled_at: datetime) -> None:
         return
     moment = f"{user_id}:{int(cancelled_at.timestamp() * 1000)}"
     _record(ProviderGrant.SCOPE_CLOSURE_CANCELLED, moment)
-    if _renewal_off(sub).exists():
-        _resume(sub)
-    elif _renewal_unknown(sub).exists():
-        measured = _measure(sub, "the provider resume")
-        if measured.outcome != MISSING and not (
-            measured.outcome == MEASURED and (not measured.is_live or measured.is_renewing)
-        ):
-            _tell_unknown(sub)
-    _renewal_unknown(sub).delete()
+    _undo(sub, first=True)
 
 
 def _resume(sub: Subscription) -> None:
@@ -457,7 +477,7 @@ def _resume(sub: Subscription) -> None:
             "subscription row %s: it has ended at the provider and cannot be "
             "resumed after the cancelled closure", sub.pk,
         )
-        _renewal_off(sub).delete()
+        _forget_renewal(sub)
         return
     if not measured.is_renewing:
         try:
@@ -473,12 +493,12 @@ def _resume(sub: Subscription) -> None:
                 raise _pending(sub.pk, what, f"{why}: resume it at the provider") from None
             _require_release(sub.pk, sub.stripe_subscription_id, what, why)
             # The row is left as it is: what the operator did is not known here.
-            _renewal_off(sub).delete()
+            _forget_renewal(sub)
             return
         except Exception as exc:  # noqa: BLE001 — any failure means "not confirmed"
             raise _pending(sub.pk, what, _name(exc)) from None
     _write(sub, {"cancel_at_period_end": False, "cancelled_at": None})
-    _renewal_off(sub).delete()
+    _forget_renewal(sub)
     logger.info("subscription row %s renews again: the closure was cancelled", sub.pk)
 
 
@@ -942,7 +962,7 @@ def detach_erased_subscription(sub: Subscription, stopped: dict, pseudonym: str)
     if sub.stripe_subscription_id:
         fields.update(_stopped_fields(sub, seen.state))
         _renewal_off(sub).delete()
-        _renewal_unknown(sub).delete()
+        _renewal_intent(sub).delete()
         fields["stripe_subscription_id"] = ""
     if sub.stripe_customer_id:
         fields["stripe_customer_id"] = ""

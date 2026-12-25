@@ -45,7 +45,8 @@ _SCOPES = (
 def lock_accounts(user_ids: Iterable, *, exclusive: bool) -> None:
     """Until the transaction ends: an erasure alone, or webhooks together.
 
-    Taken before any row lock. PostgreSQL only; SQLite has one writer.
+    Taken before any row lock. PostgreSQL only: SQLite has one writer, and on
+    MySQL there is no account lock.
     """
     if connection.vendor != "postgresql":
         return

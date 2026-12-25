@@ -71,6 +71,27 @@ def _does_not_exist(exc: BaseException) -> bool:
 #: Set inside :meth:`StripeProvider.bounded_calls`.
 _bounded = contextvars.ContextVar("stapel_billing_stripe_bounded", default=False)
 
+#: The SDK logs every request path, the HTTP clients under it too: the path,
+#: and at DEBUG the body, hold provider ids.
+_HTTP_LOGGERS = ("stripe", "urllib3.connectionpool", "httpx")
+_unlogged = contextvars.ContextVar("stapel_billing_stripe_unlogged", default=False)
+
+
+def _is_logged(record: logging.LogRecord) -> bool:
+    return not _unlogged.get()
+
+
+@contextlib.contextmanager
+def _no_http_log():
+    """Drop what the SDK logs in this context; the host's own calls keep theirs."""
+    for name in _HTTP_LOGGERS:
+        logging.getLogger(name).addFilter(_is_logged)  # adding it again is a no-op
+    token = _unlogged.set(True)
+    try:
+        yield
+    finally:
+        _unlogged.reset(token)
+
 
 class StripeProvider(PaymentProvider):
     name = "stripe"
@@ -136,6 +157,7 @@ class StripeProvider(PaymentProvider):
 
     # ── checkout ───────────────────────────────────────────
 
+    @_no_http_log()
     def create_checkout_session(
         self,
         *,
@@ -226,6 +248,7 @@ class StripeProvider(PaymentProvider):
             f"cs_dev_{slug}",
         )
 
+    @_no_http_log()
     def expire_checkout_session(self, session_id: str) -> str:
         """Expire an open session; on a refusal, read the session to say why.
 
@@ -282,6 +305,7 @@ class StripeProvider(PaymentProvider):
         )
         return CHECKOUT_PAID
 
+    @_no_http_log()
     def checkout_session_state(self, session_id: str) -> str:
         """``GET /v1/checkout/sessions/{id}``."""
         from .base import (
@@ -308,6 +332,7 @@ class StripeProvider(PaymentProvider):
 
     # ── portal ─────────────────────────────────────────────
 
+    @_no_http_log()
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
         stripe = self._configured_stripe()
         if not stripe:
@@ -392,6 +417,7 @@ class StripeProvider(PaymentProvider):
         with watch:
             return operator.attrgetter(path)(client)(object_id, params=params or {})
 
+    @_no_http_log()
     def customer_exists(self, customer_id: str) -> bool:
         """``GET /v1/customers/{id}``; a deleted one is an object with ``deleted``."""
         stripe = self._configured_stripe()
@@ -412,6 +438,7 @@ class StripeProvider(PaymentProvider):
             raise ProviderUnavailable("the answer is not the customer that was asked for")
         return True
 
+    @_no_http_log()
     def cancel_subscription(self, subscription_id: str) -> None:
         stripe = self._configured_stripe()
         if not stripe:
@@ -429,6 +456,7 @@ class StripeProvider(PaymentProvider):
             stripe, "update", subscription_id, {"cancel_at_period_end": True}
         )
 
+    @_no_http_log()
     def cancel_subscription_now(self, subscription_id: str) -> None:
         """``DELETE /v1/subscriptions/{id}``: no proration, no final invoice.
 
@@ -453,6 +481,7 @@ class StripeProvider(PaymentProvider):
                 f"the cancelled subscription is still {answer['status']!r}"
             )
 
+    @_no_http_log()
     def resume_subscription(self, subscription_id: str) -> None:
         stripe = self._configured_stripe()
         if not stripe:
@@ -462,6 +491,7 @@ class StripeProvider(PaymentProvider):
             stripe, "update", subscription_id, {"cancel_at_period_end": False}
         )
 
+    @_no_http_log()
     def fetch_subscription(self, subscription_id: str) -> Optional[dict]:
         """Re-read a Stripe subscription. ``None`` when it no longer exists.
 
@@ -599,6 +629,7 @@ class StripeProvider(PaymentProvider):
             raise ProviderUnavailable("invoice payments lookup: out of time")
         return response.status_code, bytes(body)
 
+    @_no_http_log()
     def fetch_invoice_payments(self, *, payment_intent: str) -> list[dict]:
         """``GET /v1/invoice_payments`` filtered by one payment intent.
 

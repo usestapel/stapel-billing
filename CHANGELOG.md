@@ -105,15 +105,19 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   into it, and a row whose user was deleted before the erasure ran. All are
   tried; one that is not confirmed holds the erasure.
 - The erasure and the webhooks of one account no longer run beside each other
-  (PostgreSQL: an advisory lock per account). A renewal that crossed an erasure
+  on PostgreSQL (an advisory lock per account). A renewal that crossed an erasure
   could leave ledger rows with provider ids and give the wallet back to the
   erased user.
-- A closure whose process died between the provider's answer and the commit is
-  recognised on the retry by the time of the cancel, so a cancelled closure
-  still turns the renewal on again. If the time does not say whose cancel it
-  was, an ERROR line asks a person.
+- A cancelled closure turns the renewal on again only when a record says that
+  the closure turned it off. The intent is committed before the provider is
+  asked and the confirmation after its answer, both apart from the caller's
+  transaction, so a crash or a rollback does not lose them. An intent without a
+  confirmation resumes nothing: an ERROR line asks a person. A renewal the
+  customer turned off is never turned on.
 - No provider id is written to the log by a closure or an erasure that waits,
-  nor by the Stripe adapter's checkout expiry.
+  nor by the Stripe adapter's checkout expiry. What the Stripe SDK and the HTTP
+  client under it log about the adapter's own calls is dropped at every level;
+  the host's own SDK calls are logged as before.
 - `subject_key` may be spelled in upper case.
 - The erasure deletes the claims (`ProviderGrant`) that hold an id of the
   account; its later events are recognised by their digests.
@@ -149,8 +153,19 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   another has no link to the survivor. It is found when a payment of it is on
   the ledger; otherwise the survivor's erasure cannot know of it, and `manage.py
   billing_audit_closed_accounts` lists it as `looks live`.
-- An adapter that can neither expire nor read a checkout session: its record is
-  dropped after 30 days, paid or not.
+- An adapter without `checkout_session_state`, even one that has
+  `expire_checkout_session`: a session's record is dropped after 30 days, paid
+  or not.
+- MySQL has no account lock: an erasure and a webhook of the same account can
+  run beside each other there.
+- A closure's two records need a second database connection for a moment.
+  SQLite has one writer, so there they roll back with the caller; a renewal
+  found off without a record then gets the ERROR line.
+- A customer who, during the closure, turns the renewal on at the provider and
+  off again, or turns it off between our read and our cancel (seconds), is not
+  told apart from the closure: a cancelled closure turns the renewal on.
+- With `STRIPE_LOG` or `stripe.log` set, the SDK prints its lines, ids
+  included, to stderr past the logging module.
 - A duplicate subscription recorded by hand that names no user, neither here
   nor at the provider, is only set to end at its period end by an erasure.
 - The salt lives in the database. A restored backup brings the salt and the

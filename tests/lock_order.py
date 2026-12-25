@@ -80,7 +80,7 @@ GRANT_SCOPES = frozenset({
     "closure_open",
     "closure_renewal_off",
     "closure_cancelled",
-    "closure_renewal_unknown",
+    "closure_renewal_intent",
     "duplicate_subscription",
     "duplicate_subscription_cancelled",
     "account_row",

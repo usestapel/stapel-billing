@@ -822,7 +822,7 @@ class ProviderGrant(models.Model):
     #: completed or expired: ``external_id`` = ``"<user id>:<session id>"``.
     SCOPE_PLAN_CHECKOUT_SESSION = "plan_checkout_session"
 
-    #: A renewal turned off because the account is closing, not by the
+    #: A renewal the provider confirmed the closure turned off, not the
     #: customer (``account_closure``): ``external_id`` = the subscription.
     #: Only such a renewal is turned on again when the closure is cancelled.
     SCOPE_CLOSURE_RENEWAL_OFF = "closure_renewal_off"
@@ -838,9 +838,10 @@ class ProviderGrant(models.Model):
     #: (``erased_subjects``). ``billing_release_erasure`` acts on no other.
     SCOPE_ERASURE_WAITING = "erasure_waiting"
     SCOPE_CLOSURE_OPEN = "closure_open"
-    #: A renewal found turned off when a closure was handled, with nothing to
-    #: say by whom: ``external_id`` = the subscription.
-    SCOPE_CLOSURE_RENEWAL_UNKNOWN = "closure_renewal_unknown"
+    #: Committed before the closure asks the provider to turn a renewal off:
+    #: ``external_id`` = the subscription. Without ``closure_renewal_off``
+    #: beside it, the answer is not known.
+    SCOPE_CLOSURE_RENEWAL_INTENT = "closure_renewal_intent"
     #: What belongs to an account whose id no longer finds it: see
     #: ``account_links``.
     SCOPE_ACCOUNT_ROW = "account_row"
