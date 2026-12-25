@@ -12,7 +12,6 @@ from unittest.mock import patch
 
 import pytest
 from django.core.management import call_command
-from django.db import transaction
 
 from stapel_core.comm.registry import action_registry
 from stapel_core.gdpr import register_gdpr_owner
@@ -1327,17 +1326,30 @@ class TestClosureCancelled:
         _close(user)
         assert STATE.effects == []
 
-    def test_a_cancellation_handled_during_the_cancel_wins(self, user, subscription):
+    def test_a_cancellation_handled_before_the_cancel_lands_wins(
+        self, user, subscription, monkeypatch
+    ):
+        real = ClosingProvider.cancel_subscription
+
+        def cancel(provider, ref):
+            _reopen(user)
+            return real(provider, ref)
+
+        monkeypatch.setattr(ClosingProvider, "cancel_subscription", cancel)
+        _close(user)
+        assert STATE.subscriptions[SUB]["cancel_at_period_end"] is False
+
+    def test_one_handled_before_the_answer_goes_to_a_person(
+        self, user, subscription, caplog
+    ):
         def reopened():
             STATE.on_cancel = None
-            with transaction.atomic():
-                ProviderGrant.objects.filter(
-                    scope=ProviderGrant.SCOPE_CLOSURE_RENEWAL_OFF).delete()
-                _reopen(user)
+            _reopen(user)
 
         STATE.on_cancel = reopened
         _close(user)
-        assert STATE.subscriptions[SUB]["cancel_at_period_end"] is False
+        assert STATE.ops("resume") == [] and "is not known" in caplog.text
+        assert not ProviderGrant.objects.filter(scope__startswith="closure_renewal").exists()
 
     def test_a_second_closure_works_like_the_first(self, user, subscription):
         _close(user)

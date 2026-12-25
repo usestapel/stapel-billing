@@ -1957,18 +1957,24 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
   that nothing here attributes is read at the provider; another account's is
   left alone, one that names nobody gets its cancel at the period end.
 - **Whose cancel it was** is decided by records, never by times. The intent
-  (`closure_renewal_intent`) is committed before the provider is asked, the
-  confirmation (`closure_renewal_off`) after its answer, each in a transaction
-  of its own on a second connection, so a rollback of the relay's batch keeps
-  them. Confirmed: a cancelled closure turns the renewal on again. An intent
-  alone (the answer was lost): an ERROR line for a person, nothing is resumed.
-  Neither: the customer's own, left alone. If the intent cannot be written, the
-  provider is not asked. SQLite has one writer: the records share the caller's
+  (`closure_renewal_intent`) is committed before the provider is asked; the
+  answer turns that row into `closure_renewal_off`, or writes nothing if an
+  erasure has deleted it. Both, and the moment a closure was cancelled
+  (`closure_cancelled`), are committed in a transaction of their own on a second
+  connection, so a rollback of the relay's batch keeps them and another worker
+  sees them at once. Confirmed: a cancelled closure turns the renewal on again.
+  An intent (the answer was lost, or is not there yet while the renewal is
+  already off): an ERROR line for a person, nothing is resumed. No row: the
+  customer's own, left alone. The row belongs to the closure that wrote it; one
+  left by an earlier closure resumes nothing. If the intent cannot be written,
+  the provider is not asked: a pool of one connection keeps the closure
+  pending. SQLite has one writer: the records share the caller's
   transaction there, and a renewal found off without one gets the ERROR line.
 - **Logs.** A step that waits logs the row, the kind of failure and the HTTP
   status; the provider's message and the traceback may hold ids and are left
-  out. The Stripe adapter drops what the loggers `stripe`,
-  `urllib3.connectionpool` and `httpx` emit during its calls. `STRIPE_LOG` and
+  out. The Stripe adapter drops what the SDK and the HTTP client under it log
+  during its calls (`_HTTP_LOGGERS`: `stripe`, three of `urllib3`, `httpx`, two
+  of `httpcore`). `STRIPE_LOG` and
   `stripe.log` print to stderr past them: leave both unset.
 - **The calls are short.** Core runs an erasure inside a database
   transaction, and its outbox relay runs handlers while it holds the rows of
@@ -1983,7 +1989,8 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
 - An erased row whose cancel was confirmed reads `status = "cancelled"` (with
   `period_end`: `cancel_at_period_end = True`).
 - The records behind it are `ProviderGrant` rows of scopes
-  `closure_renewal_intent` and `closure_renewal_off` (the subscription id) and `closure_cancelled` (`"<user id>:<unix ms>"`);
+  `closure_renewal_intent` and `closure_renewal_off`
+  (`"<subscription>:<start of the closure, unix ms>"`) and `closure_cancelled` (`"<user id>:<unix ms>"`);
   the erasure deletes them.
 
 ### Events after an erasure (`erased_subjects.py`)

@@ -112,8 +112,10 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   the closure turned it off. The intent is committed before the provider is
   asked and the confirmation after its answer, both apart from the caller's
   transaction, so a crash or a rollback does not lose them. An intent without a
-  confirmation resumes nothing: an ERROR line asks a person. A renewal the
-  customer turned off is never turned on.
+  confirmation resumes nothing: an ERROR line asks a person. The record belongs
+  to one closure and counts for no later one. A closure and its cancellation
+  may be handled by two workers at once. An erasure that finishes while the
+  closure waits for the provider leaves no row behind.
 - No provider id is written to the log by a closure or an erasure that waits,
   nor by the Stripe adapter's checkout expiry. What the Stripe SDK and the HTTP
   client under it log about the adapter's own calls is dropped at every level;
@@ -158,12 +160,15 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   or not.
 - MySQL has no account lock: an erasure and a webhook of the same account can
   run beside each other there.
-- A closure's two records need a second database connection for a moment.
-  SQLite has one writer, so there they roll back with the caller; a renewal
-  found off without a record then gets the ERROR line.
+- A closure's records need a second database connection for a moment. With a
+  connection pool of one (`max_size` 1) the closure stays pending. SQLite has
+  one writer, so there the records roll back with the caller; a renewal found
+  off without a record then gets the ERROR line.
 - A customer who, during the closure, turns the renewal on at the provider and
-  off again, or turns it off between our read and our cancel (seconds), is not
-  told apart from the closure: a cancelled closure turns the renewal on.
+  off again, or turns it off between our read and our cancel, is not told apart
+  from the closure: a cancelled closure turns the renewal on. That gap is
+  seconds, but with an adapter that cannot read a subscription it lasts until
+  the provider's webhook has told us of the customer's cancel.
 - With `STRIPE_LOG` or `stripe.log` set, the SDK prints its lines, ids
   included, to stderr past the logging module.
 - A duplicate subscription recorded by hand that names no user, neither here

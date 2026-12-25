@@ -73,7 +73,11 @@ _bounded = contextvars.ContextVar("stapel_billing_stripe_bounded", default=False
 
 #: The SDK logs every request path, the HTTP clients under it too: the path,
 #: and at DEBUG the body, hold provider ids.
-_HTTP_LOGGERS = ("stripe", "urllib3.connectionpool", "httpx")
+_HTTP_LOGGERS = (
+    "stripe",
+    "urllib3.connectionpool", "urllib3.poolmanager", "urllib3.util.retry",
+    "httpx", "httpcore.http11", "httpcore.http2",
+)
 _unlogged = contextvars.ContextVar("stapel_billing_stripe_unlogged", default=False)
 
 
