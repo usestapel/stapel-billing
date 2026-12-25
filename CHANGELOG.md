@@ -2,77 +2,95 @@
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-25
+
 Migration `0017_erasure_salt_and_release` (two new tables, additive).
 
 ### Upgrade
 
-- **A payment adapter of your own that sells subscriptions** implements four
-  optional methods first; without them an account waits instead of being
-  closed or erased:
-  - `customer_exists(customer_id)`: without it a subscription the provider does
-    not know always waits for `billing_release_erasure`;
-  - `cancel_subscription_now(subscription_id)`: without it the erasure of a
-    subscribed account waits (or set `ERASURE_SUBSCRIPTION_CANCEL =
-    "period_end"`);
-  - `resume_subscription(subscription_id)`: without it a cancelled closure
-    waits, with an ERROR line, until the subscription is resumed at the
-    provider or released;
-  - `checkout_session_state(session_id)`: without it (and without
-    `expire_checkout_session`) an account that opened a checkout waits for
-    `billing_release_erasure`.
-- **Old and new workers during a rollout**: a worker of 0.29.2 or earlier
-  still erases without cancelling, and its webhooks do not wait for an erasure.
-  Stop the old workers that handle erasures before the new ones start, or hold
-  erasures back until the rollout is over; then run the audit below.
-- **If the provider account is shared with another product**: a webhook whose
-  `metadata.user_id` names no user of this service is now answered with 200
-  and `{"status": "dropped"}`. It is not stored, and no handler runs, your own
-  `STRIPE_WEBHOOK_HANDLERS` included. Watch the counter
-  `billing_webhook_events_dropped_total{why="unknown"}`, or the WARNING line
-  beside it (neither names anybody), and do not put a foreign id in
-  `metadata.user_id` of events handled here. Events of an erased account are
-  dropped the same way (`why="erased"`).
-- Run the migration before the new code takes traffic: every webhook reads
-  the new salt table.
-- Nothing to subscribe: the library itself now handles
-  `user.deletion_initiated` and `user.deletion_cancelled`. A service that
-  receives events through a bus consumer must consume both topics.
-- New settings, with these defaults:
-  - `CLOSURE_SUBSCRIPTION_CANCEL = "period_end"`: when an account closure
-    starts, the subscription stops renewing. `"immediate"` ends it at once,
-    which a cancelled closure cannot undo.
-  - `ERASURE_SUBSCRIPTION_CANCEL = "immediate"`: before an erasure blanks the
-    provider ids, the subscription is ended. `"period_end"` only turns the
-    renewal off.
-  Any other value fails `manage.py check` with `stapel_billing.E116`.
-- An erasure of a subscribed account now waits until the provider confirmed
-  the cancel, so the process that handles erasures needs a working payment
-  provider. With `PAYMENT_PROVIDER = None` or no provider key, an erasure
-  whose row still names a provider subscription waits.
-- Run `manage.py billing_audit_closed_accounts` once. Rows erased by 0.29.2
-  and earlier have no provider id left. Unless the row says the subscription
-  had stopped, the command counts it as `cannot be judged`, and it has to be
-  checked at the provider.
-- Accounts erased by 0.29.2 and earlier left no digest. Their late events are
-  recognised only by `metadata.user_id`, once that user is gone.
-- The subscription calls of a closure or an erasure make one attempt with an
-  8-second deadline on their own HTTP session. A host that must use its own
-  `stripe.default_http_client` sets `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`, as
-  for the invoice-payment lookup.
-- An erasure or closure whose provider knows neither the subscription (or
-  checkout session) nor the customer waits. Check that the key belongs to the
-  right account, then run `manage.py billing_release_erasure <row> --actor
-  <user id> --reason "<why>"`; the ERROR line names the row. The command only
-  reads the provider; `--expire` expires an open checkout session. It refuses
-  a row of an account without a waiting erasure or closure.
-- The default of `PaymentProvider.expire_checkout_session` raises
-  `NotImplementedError` instead of answering `"expired"`. With an adapter that
-  does not implement it, a plan checkout still creates its new session and
-  logs a WARNING.
-- The hourly `settle_plan_checkouts` now asks the provider about checkout
-  sessions past their lifetime (at most 200 per run) before it drops their
-  records. An ERROR line counts the paid ones whose event never arrived: send
-  their `checkout.session.completed` again from the provider.
+Take the steps in this order.
+
+1. **A payment adapter of your own that sells subscriptions** implements four
+   optional methods first; without them an account waits instead of being
+   closed or erased:
+   - `customer_exists(customer_id)`: without it a subscription the provider does
+     not know always waits for `billing_release_erasure`;
+   - `cancel_subscription_now(subscription_id)`: without it the erasure of a
+     subscribed account waits (or set `ERASURE_SUBSCRIPTION_CANCEL =
+     "period_end"`);
+   - `resume_subscription(subscription_id)`: without it a cancelled closure
+     waits, with an ERROR line, until the subscription is resumed at the
+     provider or released;
+   - `checkout_session_state(session_id)`: without it (and without
+     `expire_checkout_session`) an account that opened a checkout waits for
+     `billing_release_erasure`.
+
+   The default of `PaymentProvider.expire_checkout_session` raises
+   `NotImplementedError` instead of answering `"expired"`. With an adapter that
+   does not implement it, a plan checkout still creates its new session and
+   logs a WARNING.
+2. **Choose the new settings**; the first new worker already acts on them:
+   - `CLOSURE_SUBSCRIPTION_CANCEL = "period_end"` (default): when an account
+     closure starts, the subscription stops renewing. `"immediate"` ends it at
+     once, which a cancelled closure cannot undo.
+   - `ERASURE_SUBSCRIPTION_CANCEL = "immediate"` (default): before an erasure
+     blanks the provider ids, the subscription is ended. `"period_end"` only
+     turns the renewal off.
+
+   Any other value fails `manage.py check` with `stapel_billing.E116`.
+3. **The process that handles erasures and closures needs a working payment
+   provider.** An erasure of a subscribed account now waits until the provider
+   confirmed the cancel. With `PAYMENT_PROVIDER = None` or no provider key, an
+   erasure whose row still names a provider subscription waits. The
+   subscription calls of a closure or an erasure make one attempt with an
+   8-second deadline on their own HTTP session. A host that must use its own
+   `stripe.default_http_client` sets `STRIPE_LOOKUP_USES_SDK_HTTP_CLIENT`, as
+   for the invoice-payment lookup. Leave `STRIPE_LOG` and `stripe.log` unset:
+   the SDK then prints its lines, ids included, to stderr past the logging
+   module.
+4. **Allow a second database connection per closure worker** (a pool with
+   `max_size` of at least 2): a closure's records need it for a moment, and
+   with a pool of one the closure stays pending. The per-account lock between
+   erasures and webhooks is PostgreSQL only: there is none on MySQL, and SQLite
+   has one writer.
+5. **If the provider account is shared with another product**: a webhook whose
+   `metadata.user_id` names no user of this service is now answered with 200
+   and `{"status": "dropped"}`. It is not stored, and no handler runs, your own
+   `STRIPE_WEBHOOK_HANDLERS` included. Do not put a foreign id in
+   `metadata.user_id` of events handled here.
+6. **Hold erasures, or stop the old workers that handle them, then run the
+   migration** (`0017_erasure_salt_and_release`) before the new code takes
+   traffic: every webhook reads the new salt table. A worker of 0.29.2 or
+   earlier still erases without cancelling, and its webhooks do not wait for an
+   erasure.
+7. **Start the new code, then resume erasures.** The library itself now handles
+   `user.deletion_initiated` and `user.deletion_cancelled`: there is nothing to
+   subscribe, but a service that receives events through a bus consumer must
+   consume both topics.
+8. **After the rollout**:
+   - Run `manage.py billing_audit_closed_accounts` once. Rows erased by 0.29.2
+     and earlier have no provider id left. Unless the row says the subscription
+     had stopped, the command counts it as `cannot be judged`, and it has to be
+     checked at the provider. Accounts erased by 0.29.2 and earlier left no
+     digest: their late events are recognised only by `metadata.user_id`, once
+     that user is gone.
+   - Watch the ERROR lines. An erasure or closure whose provider knows neither
+     the subscription (or checkout session) nor the customer waits. Check that
+     the key belongs to the right account, then run `manage.py
+     billing_release_erasure <row> --actor <user id> --reason "<why>"`; the
+     ERROR line names the row. The command only reads the provider; `--expire`
+     expires an open checkout session. It refuses a row of an account without a
+     waiting erasure or closure.
+   - The hourly `settle_plan_checkouts` now asks the provider about checkout
+     sessions past their lifetime (at most 200 per run) before it drops their
+     records. An ERROR line counts the paid ones whose event never arrived:
+     send their `checkout.session.completed` again from the provider.
+   - Watch the counter `billing_webhook_events_dropped_total{why="unknown"}`,
+     or the WARNING line beside it (neither names anybody). Events of an erased
+     account are dropped the same way (`why="erased"`).
+
+**Rollback:** roll back the code only and leave the migration in place;
+reversing `0017` drops the erasure salt and the release audit.
 
 ### Fixed — an erased account's subscription is cancelled at the provider
 
@@ -173,6 +191,9 @@ Migration `0017_erasure_salt_and_release` (two new tables, additive).
   turns the renewal on and off again, the next cancellation turns it on.
 - A cancelled closure stamped before the closure on record (two clocks, or an
   old event delivered again) turns nothing on: the ERROR line asks a person.
+- When a closure and its undo are handled at the same instant by two workers,
+  the plan renews correctly but an ERROR line saying it still ends at its
+  period end may be logged; check the provider before acting on it.
 - With `STRIPE_LOG` or `stripe.log` set, the SDK prints its lines, ids
   included, to stderr past the logging module.
 - A duplicate subscription recorded by hand that names no user, neither here
