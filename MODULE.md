@@ -1737,7 +1737,8 @@ and stores nothing.
   |---|---|---|
   | set to end, ended, or no such subscription | 200 | none; no cancel is sent |
   | renewing (a resume whose webhook was lost) | 200 | cancelled again; `cancelled_at` is the new time, the stored survey keeps the first one |
-  | not measured: the read failed, or the provider has no `fetch_subscription` | 502 | none |
+  | the adapter has no `fetch_subscription` | the cancel's own | the cancel is sent again (it is idempotent); `cancelled_at` stays |
+  | the read failed | 502 | none |
 
 - **The first answer wins.** Two first requests at the same moment may both
   reach the provider, where the second cancel changes nothing; the answer of
@@ -1754,6 +1755,13 @@ and stores nothing.
   A host reads it with `billing.get_cancellation_survey`; a copy it forwards
   elsewhere is beyond this module's export and erasure.
 - **Retention.** Surveys are kept until the account is erased.
+
+- **During an account closure** a confirmed cancel, a repeat included, is the
+  customer's own: `account_closure.customer_cancelled` deletes the closure's
+  `closure_renewal_*` rows before the subscription is marked, so a cancelled
+  closure does not resume it. If they cannot be deleted the answer is 502 and
+  a retry does it. A repeat stores no survey here either: the closure already
+  set the row to end.
 
 **Only this endpoint asks.** The provider's customer portal and dashboard,
 webhooks, dunning, a duplicate subscription the library cancels, admin edits
@@ -2053,7 +2061,8 @@ bare `except Exception: pass`, so it raised on every wallet and reported success
   sees them at once. Confirmed: a cancelled closure turns the renewal on again.
   An intent (the answer was lost, or is not there yet while the renewal is
   already off): an ERROR line for a person, nothing is resumed. No row: the
-  customer's own, left alone. The row belongs to the closure that wrote it; one
+  customer's own, left alone; a cancel through `POST subscription/cancel`
+  deletes the row. The row belongs to the closure that wrote it; one
   left by an earlier closure resumes nothing, and a cancellation stamped before
   the closure on record gets the ERROR line. If the intent cannot be written,
   the provider is not asked: a pool of one connection keeps the closure

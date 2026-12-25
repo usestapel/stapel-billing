@@ -67,6 +67,9 @@ class RecordingProvider(PaymentProvider):
             raise RuntimeError("provider is down")
         cls.state = SET_TO_END
 
+    def cancel_subscription_now(self, subscription_id):
+        type(self).state = ENDED
+
     def fetch_subscription(self, subscription_id):
         cls = type(self)
         cls.reads.append(subscription_id)
@@ -507,8 +510,8 @@ def test_a_repeat_changes_nothing_when_the_provider_will_not_renew(
 @pytest.mark.django_db
 @pytest.mark.parametrize("survey, body", REPEATS)
 @pytest.mark.parametrize("state", [
-    RuntimeError("timeout"), NotImplementedError("no re-read"), "not an object",
-], ids=["failed", "unsupported", "unreadable"])
+    RuntimeError("timeout"), "not an object",
+], ids=["failed", "unreadable"])
 def test_a_repeat_is_not_confirmed_unmeasured(
     authed_client, user, sub, provider, settings, events, state, survey, body
 ):
@@ -525,8 +528,32 @@ def test_a_repeat_is_not_confirmed_unmeasured(
 
 
 @pytest.mark.django_db
-def test_a_repeat_whose_cancel_fails_changes_nothing(authed_client, user, sub, provider):
+@pytest.mark.parametrize("survey, body", REPEATS)
+def test_a_repeat_sends_the_cancel_again_when_the_adapter_cannot_read(
+    authed_client, user, sub, provider, settings, events, survey, body
+):
+    """The cancel is idempotent; its answer is the only evidence there is."""
+    if survey:
+        survey_on(settings, required=True)
+    stamp = _cancelled_yesterday(user, sub, survey=survey)
+    provider.state = NotImplementedError("no re-read")
+    response = post(authed_client, body)
+    assert response.status_code == 200
+    assert response.json()["cancelled_at"] == stamp.isoformat()
+    assert provider.cancelled == ["sub_1"] and events == []
+    sub.refresh_from_db()
+    assert sub.cancel_at_period_end is True and sub.cancelled_at == stamp
+    assert surveys().count() == int(survey)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("state", [
+    RENEWING, NotImplementedError("no re-read")], ids=["renewing", "unsupported"])
+def test_a_repeat_whose_cancel_fails_changes_nothing(
+    authed_client, user, sub, provider, state
+):
     _cancelled_yesterday(user, sub, survey=False)
+    provider.state = state
     provider.fail = True
     before = Subscription.objects.filter(pk=sub.pk).values().get()
     assert post(authed_client).status_code == 502
@@ -679,10 +706,13 @@ def _resumed_after_a_keyed_cancel(authed_client, sub, provider, settings):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("state", [
+    RENEWING, NotImplementedError("no re-read")], ids=["renewing", "unsupported"])
 def test_a_replayed_key_cancels_again_after_a_resume(
-    authed_client, sub, provider, settings, events
+    authed_client, sub, provider, settings, events, state
 ):
     body = _resumed_after_a_keyed_cancel(authed_client, sub, provider, settings)
+    provider.state = state
     replay = post(authed_client, body)
     assert replay.status_code == 200
     assert replay.json()["cancel_at_period_end"] is True

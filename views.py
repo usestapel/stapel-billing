@@ -53,7 +53,7 @@ from stapel_core.django.api.permissions import (
 )
 from stapel_core.django.openapi.schemas import StapelErrorSerializer
 
-from . import cancellation, erased_subjects, redirects, services
+from . import account_closure, cancellation, erased_subjects, redirects, services
 from .catalog import CREDIT_PACKAGES, PLANS
 from .dto import (
     SimulatedCheckoutResponse,
@@ -565,8 +565,8 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
             "plan is not a subscription and has nothing to cancel. "
             "Repeating it is safe: a subscription already set to end is "
             "re-read at the provider and answers 200 unchanged, is "
-            "cancelled again if it renews there, and answers 502 if it "
-            "cannot be read; the body is not read. The body is the "
+            "cancelled again if it renews there, and answers 502 if the "
+            "read fails; the body is not read. The body is the "
             "cancellation survey that capabilities `cancel_survey` "
             "describes; it is ignored while the survey is off. An answer "
             "the survey does not accept is refused with 400 "
@@ -627,19 +627,28 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
         answer stays.
         """
         measured = services.measure_subscription(sub.stripe_subscription_id)
-        if measured.outcome not in (services.MEASURED, services.MISSING):
-            logger.error(
-                "repeated cancel: subscription %s not measured (%s)",
-                measured.subscription_id, measured.outcome,
-            )
+        if measured.outcome == services.UNAVAILABLE:
+            logger.error("repeated cancel: the subscription of row %s was not measured", sub.pk)
             return self._provider_failed()
-        if measured.is_renewing:
-            return self._cancel(sub, None, set())
+        # An adapter that cannot read is sent the cancel again: it is
+        # idempotent, and its answer is the only evidence there is.
+        if measured.is_renewing or measured.outcome == services.UNSUPPORTED:
+            return self._cancel(sub, None, set(), renewed=measured.is_renewing)
+        if not self._is_the_customers(sub):
+            return self._provider_failed()
         if measured.outcome == services.MEASURED and not sub.cancel_at_period_end:
             sub = cancellation.record_cancel(sub, None, set())
         return self._answer(sub)
 
-    def _cancel(self, sub, answer, known):
+    def _is_the_customers(self, sub) -> bool:
+        """An account closure that is cancelled later must not resume it."""
+        try:
+            account_closure.customer_cancelled(sub)
+        except account_closure.SubscriptionCancelPending:
+            return False  # logged there; the client's retry clears it
+        return True
+
+    def _cancel(self, sub, answer, known, *, renewed=False):
         # `is_paid` guarantees a provider id, so this call is unconditional
         # now: there is no "cancel locally only" branch left to take.
         try:
@@ -659,7 +668,11 @@ class SubscriptionCancelView(SerializerSeamMixin, GuestDeniedMixin, APIView):
         # customer off from service they have already bought. The webhook
         # confirms the same two fields a moment later; this write is so the
         # RESPONSE to the click already tells the truth.
-        return self._answer(cancellation.record_cancel(sub, answer, known))
+        if not self._is_the_customers(sub):
+            return self._provider_failed()
+        return self._answer(
+            cancellation.record_cancel(sub, answer, known, renewed=renewed)
+        )
 
     def _provider_failed(self):
         return StapelResponse(  # noqa: R006

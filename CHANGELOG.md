@@ -31,10 +31,16 @@ New required member: `BillingCapabilities.cancel_survey` (`GET capabilities`).
   subscription at the provider (`fetch_subscription`) instead of sending the
   cancel again. Set to end, ended or unknown there: 200, and `cancelled_at`
   stays. Renewing there (a resume whose webhook was lost): it is cancelled
-  again and `cancelled_at` moves. Not readable: 502, nothing changes. A
-  provider class without `fetch_subscription`, and an unconfigured provider
-  under `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER`, therefore answer 502 to every
-  repeat; the first cancel is unaffected.
+  again and `cancelled_at` moves. The read failed: 502, nothing changes; an
+  unconfigured provider under `ALLOW_UNCONFIGURED_PAYMENT_PROVIDER` therefore
+  answers 502 to every repeat. A provider class without `fetch_subscription`
+  is sent the cancel again, as before, and `cancelled_at` stays.
+- A customer who cancels through `POST subscription/cancel` while their account
+  closure is open keeps that cancel when the closure is cancelled, with the
+  survey off too: the endpoint clears the closure's record of the renewal it
+  turned off. If the record cannot be cleared the answer is 502, and a retry
+  clears it. A cancel made at the provider (its portal) is told apart as in
+  0.30.0.
 - `POST subscription/cancel` is opted out of `ATOMIC_REQUESTS`.
 - A service that wants the answers consumes
   `subscription.cancellation_surveyed` and reads the comment with

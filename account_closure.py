@@ -393,6 +393,17 @@ def _forget_renewal(sub: Subscription, at_ms: Optional[int]) -> None:
     _apart(sub, forget)
 
 
+def customer_cancelled(sub: Subscription) -> None:
+    """The customer cancelled *sub* themselves, and the provider confirmed it.
+
+    Whatever a closure did before, the end of the renewal is now the customer's
+    decision: no cancelled closure turns it on again. An answer the closure
+    still waits for confirms nothing afterwards (:func:`_confirm`). Raises
+    :class:`SubscriptionCancelPending` when the records cannot be cleared.
+    """
+    _forget_renewal(sub, None)
+
+
 def _record(scope: str, external_id: str) -> None:
     from .services import claim_provider_object
 
